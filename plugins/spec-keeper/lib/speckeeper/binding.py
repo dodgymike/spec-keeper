@@ -43,6 +43,7 @@ own fields only label.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -67,6 +68,7 @@ MAX_PENDING_BYTES = 64 * 1024
 MAX_STORE_BYTES = 4 * 1024 * 1024
 MAX_BINDINGS = 2000
 MAX_EVENTS_PER_BINDING = 200
+MAX_STOPS = 64  # SubagentStop times kept per context (a subagent resumed more often folds its oldest segments)
 
 
 def new_nonce() -> str:
@@ -235,11 +237,44 @@ def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, 
 
 
 # --------------------------------------------------------------------------------- the binding store
+def _ts_ok(v) -> bool:
+    """A finite, non-boolean number: a planted NaN or Infinity never reaches a run summary (security gate, CCPLUGIN-9)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _note_segment_start(s: dict, stop: float, first_after) -> None:
+    """Record ``seg_starts[repr(stop)]``: the time of the first row after ``stop``'s byte offset, read once."""
+    starts = s.get("seg_starts") if isinstance(s.get("seg_starts"), dict) else {}
+    offs = s.get("stop_bytes") if isinstance(s.get("stop_bytes"), dict) else {}
+    key = repr(stop)
+    off = offs.get(key)
+    if key in starts or first_after is None or not isinstance(off, int) or isinstance(off, bool):
+        return
+    try:
+        t = first_after(off)
+    except Exception:  # noqa: BLE001 - a hint only: the lookback fallback still bounds the segment
+        t = None
+    if _ts_ok(t) and t > stop - 60:
+        starts[key] = float(t)
+        s["seg_starts"] = starts
+
+
+def _resumed_needed(s) -> bool:
+    """True when a seen context has stopped and no hook has marked it active since its last stop."""
+    stops = s.get("stops") if isinstance(s, dict) and isinstance(s.get("stops"), list) else []
+    last = max((t for t in stops if _ts_ok(t)), default=None)
+    rs = [t for t in (s.get("resumes") if isinstance(s.get("resumes"), list) else []) if _ts_ok(t)]
+    if _ts_ok(s.get("resumed")):
+        rs.append(s["resumed"])
+    return last is not None and not any(r > last for r in rs)
+
+
 def _valid_binding(b) -> bool:
-    num = (int, float)
     return (isinstance(b, dict) and isinstance(b.get("task"), str) and isinstance(b.get("context"), str)
             and isinstance(b.get("nth"), int) and isinstance(b.get("events"), list)
-            and isinstance(b.get("bound_at"), num) and (b.get("unbound_at") is None or isinstance(b["unbound_at"], num))
+            and _ts_ok(b.get("bound_at")) and (b.get("unbound_at") is None or _ts_ok(b["unbound_at"]))
+            and isinstance(b.get("events_dropped", 0), int)
+            and all(_ts_ok(e.get("at")) for e in b["events"] if isinstance(e, dict))
             and (b.get("agent") is None or isinstance(b["agent"], str)) and isinstance(b.get("source"), str)
             and "unbound_at" in b and (b.get("run_id") is None or isinstance(b.get("run_id"), str)) and "run_id" in b
             and all(isinstance(e, dict) for e in b["events"]))
@@ -292,7 +327,10 @@ class Bindings:
         keep = set(map(id, open_ + (closed[-keep_closed:] if keep_closed else [])))
         d["bindings"] = [b for b in d["bindings"] if id(b) in keep]
         for b in d["bindings"]:
-            b["events"] = b["events"][-MAX_EVENTS_PER_BINDING:]
+            over = len(b["events"]) - MAX_EVENTS_PER_BINDING
+            if over > 0:  # counted, so a run's event total and event ids never move when old events are trimmed
+                b["events_dropped"] = int(b.get("events_dropped", 0) or 0) + over
+                b["events"] = b["events"][-MAX_EVENTS_PER_BINDING:]
         raw = json.dumps(d, separators=(",", ":")).encode()
         while len(raw) > MAX_STORE_BYTES * 3 // 4:  # stay well under the read cap: drop the oldest CLOSED bindings
             closed = [b for b in d["bindings"] if b["unbound_at"] is not None]
@@ -362,7 +400,8 @@ class Bindings:
             return touched
 
     def adopt(self, context: str, agent_type: str | None, at: float | None = None,
-              parent: str = MAIN) -> list[dict]:
+              parent: str = MAIN, note_active: bool = False, start: bool = True, first=None,
+              first_after=None) -> list[dict]:
         """``context`` is seen. At its FIRST sighting only, a context of ``agent_type`` with no binding of its own
         (open or closed) adopts the waiting binding for that agent, if exactly ONE is waiting and it was made
         before this sighting. Later sightings never adopt (a worker that finished its task must not take a claim
@@ -371,14 +410,23 @@ class Bindings:
         if context in (MAIN, AWAITING, SESSION):
             return []
         at = time.time() if at is None else float(at)
-        if context in self._load().get("seen", {}):  # lock-free fast path: atomic_write means a whole old or new file
+        seen0 = self._load().get("seen", {}).get(context)  # lock-free: atomic_write means a whole old or new file
+        if seen0 is not None:
+            if note_active and _resumed_needed(seen0):
+                self._note_resumed(context, at, first_after)
             return []
         with locked(self.path):
             d = self._load(may_reset=True)
             bs, seen = d["bindings"], d.setdefault("seen", {})
             if context in seen:
                 return []
-            seen[context] = {"at": at, "parent": parent, "agent": agent_type}
+            # "start": this sighting is the subagent's SubagentStart, so nothing of it came before ``at``; a later first
+            # sighting (a PostToolUse) is not, and the metric hooks never clip a lifetime to it (CCPLUGIN-9)
+            seen[context] = {"at": at, "parent": parent, "agent": agent_type, "start": bool(start)}
+            if not start:  # a late first sighting: the subagent's first row bounds its start instead (CCPLUGIN-9)
+                f = first() if callable(first) else first
+                if _ts_ok(f):
+                    seen[context]["first"] = float(f)
             waiting = [b for b in bs if b["context"] == AWAITING and b["unbound_at"] is None
                        and b.get("agent") == agent_type and b["bound_at"] <= at]
             if agent_type is None or any(b["context"] == context for b in bs) or len(waiting) != 1:
@@ -435,6 +483,118 @@ class Bindings:
             if n:
                 self._save(d)
             return n
+
+    def abort_open(self, at: float | None = None) -> int:
+        """At SessionEnd (CCPLUGIN-9): every open binding of a real context (main or a subagent) is closed with an
+        ``aborted`` event marked ``by: session-end``, so its run is posted as ``aborted``. Waiting and session-level
+        bindings are left to ``close_unadopted`` and the orphan sweep. A resumed session re-opens main's
+        (``reopen_aborted``)."""
+        from speckeeper.fsutil import locked
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            n = 0
+            for b in d["bindings"]:
+                if b["unbound_at"] is None and b["context"] not in (AWAITING, SESSION):
+                    b["unbound_at"] = at
+                    b["events"].append({"event": "aborted", "at": at, "by": "session-end"})
+                    n += 1
+            if n:
+                self._save(d)
+            return n
+
+    def reopen_aborted(self, at: float | None = None) -> int:
+        """At a ``resume`` SessionStart (CCPLUGIN-9): each main-context task whose LATEST binding was closed by
+        ``abort_open`` gets a NEW binding (the next ``nth``, so a new run id: the aborted run is frozen on the
+        server). Idempotent: a re-fired resume finds the task open and opens nothing."""
+        from speckeeper.fsutil import locked
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            bs = d["bindings"]
+            latest: dict[str, dict] = {}
+            for b in bs:
+                if b["context"] == MAIN:
+                    latest[b["task"]] = b  # bindings are appended in order: the last one wins
+            n = 0
+            for task, b in latest.items():
+                ev = b["events"][-1] if b["events"] else {}
+                if b["unbound_at"] is not None and ev.get("event") == "aborted" and ev.get("by") == "session-end":
+                    nb = self._open_binding(bs, MAIN, task, at, b["source"], b.get("agent"), d)
+                    nb["events"].append({"event": "started", "at": at, "by": "resume"})
+                    n += 1
+            if n:
+                self._save(d)
+            return n
+
+    def _note_resumed(self, context: str, at: float, first_after=None) -> None:
+        """A stopped subagent fired a hook again (CCPLUGIN-9): it was resumed, so its runs get a new open segment. The
+        segment's START is measured, not guessed: ``first_after(offset)`` gives the time of the first row written after
+        the last stop's byte offset (``seg_starts``). A resume time at or before the last stop is a race with that stop
+        and is ignored (reviewer and reliability gates)."""
+        from speckeeper.fsutil import locked
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            s = d.get("seen", {}).get(context)
+            if not (isinstance(s, dict) and _resumed_needed(s)):
+                return
+            stops = [t for t in s.get("stops", []) if _ts_ok(t)] if isinstance(s.get("stops"), list) else []
+            if stops and at <= stops[-1]:
+                return
+            rs = [t for t in s.get("resumes", []) if _ts_ok(t)] if isinstance(s.get("resumes"), list) else []
+            # one per kept stop plus the open segment's: never fewer than the segments that can need one
+            s["resumes"] = (rs + [at])[-(MAX_STOPS + 1):]
+            if stops:
+                _note_segment_start(s, stops[-1], first_after)
+            self._save(d)
+
+    def mark_stopped(self, context: str, at: float | None = None, first=None, size=None, first_after=None) -> None:
+        """At SubagentStop (CCPLUGIN-9): append when ``context`` stopped to ``seen[context]["stops"]``, so its runs end
+        there instead of staying open while the session lives, and a RESUMED subagent's later work is a new segment
+        (a new child run), never lost. A context never seen gets ``at: None``, ``start: False`` and, when known,
+        ``first`` (its first row's time), and can never adopt a claim: it has finished. Past ``MAX_STOPS`` the oldest
+        stops are folded into ``folded`` (how many) and ``fold_at`` (the newest folded), so segment numbers, and the
+        run ids made from them, never shift (reviewer gate)."""
+        from speckeeper.fsutil import locked
+        if context in (MAIN, AWAITING, SESSION):
+            return
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            seen = d.setdefault("seen", {})
+            if context not in seen:
+                seen[context] = {"at": None, "parent": MAIN, "agent": None, "start": False}
+                f = first() if callable(first) else first
+                if _ts_ok(f):
+                    seen[context]["first"] = float(f)
+            s = seen[context]
+            stops = [t for t in s.get("stops", []) if _ts_ok(t)] if isinstance(s.get("stops"), list) else []
+            if stops and first_after is not None:
+                _note_segment_start(s, stops[-1], first_after)  # a resume no hook saw: measured at its stop
+            if not stops or at > stops[-1]:
+                stops.append(at)
+                if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+                    offs = s.get("stop_bytes") if isinstance(s.get("stop_bytes"), dict) else {}
+                    offs[repr(at)] = size  # where this stop left the file: the next segment's rows start after it
+                    s["stop_bytes"] = offs
+            over = len(stops) - MAX_STOPS
+            if over > 0:
+                folded = s.get("folded", 0) if isinstance(s.get("folded"), int) and not isinstance(
+                    s.get("folded"), bool) else 0
+                s["folded"], s["fold_at"] = folded + over, stops[over - 1]
+                stops = stops[over:]
+                if isinstance(s.get("resumes"), list):
+                    s["resumes"] = [t for t in s["resumes"] if _ts_ok(t) and t > s["fold_at"]]
+                for key in ("stop_bytes", "seg_starts"):  # keep only the kept stops and the newest folded one
+                    if isinstance(s.get(key), dict):
+                        keepk = {repr(t) for t in stops} | {repr(s["fold_at"])}
+                        s[key] = {k: v for k, v in s[key].items() if k in keepk}
+            s["stops"] = stops
+            self._save(d)
+
+    def snapshot(self) -> dict:
+        """The whole store as last saved (``bindings``, ``seen``, ``nth``), read without the lock."""
+        return self._load()
 
     def counts(self) -> dict:
         """The durable ``"<context>|<task>" -> bindings opened`` counter (never trimmed)."""

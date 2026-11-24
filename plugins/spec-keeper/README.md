@@ -5,10 +5,11 @@ duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE
 were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
 marketplace (H-P8).
 
-**Status: skeleton, auth, CLI and binder.** The plugin installs and loads. Its hooks export the session id
-(CCPLUGIN-5), guard the token cache, the credentials file and the approved-origins file (CCPLUGIN-6), and bind a
-session or subagent to the task a `speckeeper` verb named (CCPLUGIN-8); `speckeeper` has the task verbs (CCPLUGIN-7).
-The metrics hooks arrive in CCPLUGIN-9 onwards. In a project without
+**Status: skeleton, auth, CLI, binder and metrics hooks.** The plugin installs and loads. Its hooks export the session id
+(CCPLUGIN-5), guard the token cache, the credentials file and the approved-origins file (CCPLUGIN-6), bind a
+session or subagent to the task a `speckeeper` verb named (CCPLUGIN-8), and queue each run's agent-run summary for the
+detached sender at task events, `Stop`, `SubagentStop` and `SessionEnd` (CCPLUGIN-9); `speckeeper` has the task verbs
+(CCPLUGIN-7). The hook-side opt-in prompt text (H-P1 b) and the read side arrive in later tasks. In a project without
 `.claude/speckeeper.json` it does nothing at all.
 
 The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
@@ -21,7 +22,8 @@ The observed hook and transcript behaviour these libraries rely on is recorded i
 plugins/spec-keeper/
   .claude-plugin/plugin.json               # name "spec-keeper", semver; bump with scripts/plugin_release.py
   bin/speckeeper                           # sh shim: python3 -I lib/speckeeper/__main__.py "$@"
-  hooks/hooks.json                         # SessionStart -> speckeeper hook SessionStart (timeout 5)
+  hooks/hooks.json                         # each event -> speckeeper hook <Event> (timeout 5): SessionStart, PreToolUse,
+                                           # PostToolUse(+Failure), SubagentStart, Stop, SubagentStop, SessionEnd
   skills/spec-keeper/SKILL.md              # the claim / renew / complete / reserve protocol
   lib/speckeeper/                          # the stdlib package
 ```
@@ -42,8 +44,46 @@ plugins/spec-keeper/
   - **H-4:** one process-wide 3.5 s budget, armed first in `main`, covers the stdin read, dispatch and logging
     inside the 5 s hook timeout.
   - **H-5:** `fsutil.atomic_write` writes 0600 files by temp file and rename, and `fsutil.locked` takes a `flock`.
-  - **H-6:** nothing is sent yet. The local log (`$CLAUDE_PLUGIN_DATA/log`) records only the time, the event name
-    and a short code.
+  - **H-6:** a hook sends nothing itself: it queues run summaries in the spool and the detached sender posts them
+    (below). A summary carries counts, ids, model labels, timestamps and the prompt's SHA-256 and length only (H-P1 a),
+    never a path, a command, tool input or output, or prompt text. The local log (`$CLAUDE_PLUGIN_DATA/log`) records
+    only the time, the event name and a short code.
+  - **Run summaries (CCPLUGIN-9, `metrics.py`).** Each hook below calls `metrics.report`, which builds one agent-run v1
+    body per run that has new facts and queues it with `spool.put_and_kick`:
+    - *When.* A task event (a claim, bind, complete, release, block, unblock seen by `PostToolUse`), a worker adopting a
+      waiting binding (`SubagentStart`), a terminal state, `SubagentStop` of that context, `Stop` with an empty
+      `background_tasks`, `SessionEnd` and the `SessionStart` sweep post unthrottled. Any other `Stop` posts a run at
+      most once per 60 s. A `SubagentStop` with an empty `agent_type` (the compaction agent) is skipped.
+    - *Which run.* Per agent context (main or a subagent), time with exactly one open binding goes to that binding's
+      run; with several open, to an unattributed run (`task_id` null); a subagent with no binding of its own and a parent
+      bound to one task gets a child run (`parent_run_id`). Each run reads only its own transcript file.
+    - *`seq`* is `2 x (bytes of the run's transcript consumed + human prompts counted + events its binding ever had +
+      spool drops since the run began)`, plus 1 when the body is terminal. The events term is durable (it counts
+      trimmed events too). Every term only grows, and a re-fired hook with nothing new rebuilds the same body and
+      `seq` (an equal `seq` is a no-op in the spool and on the server).
+    - *Subagents end at their stop.* `SubagentStop` records the subagent's stop and never adopts a binding. Each stop
+      ends one segment of the subagent's lifetime, and a child run is one per (parent binding, segment): it ends at
+      its segment's stop or when the parent binding closes, so a resumed subagent's later work is a new child run. The
+      open segment after the last stop exists only once a hook saw the subagent active again. Every segment start is
+      bounded: the `SubagentStart` sighting, else for a late first sighting the subagent's first row (else an hour
+      before). A segment after a stop starts at the time of the first row written after that stop's byte offset, read
+      once by the hook that sees the resume or, if none did, at the next stop (a 6 hour lookback is only the fallback
+      when that row cannot be read); past 64 stops the oldest fold, so run ids never shift.
+    - *Selection.* A run is due when its own file or the human prompts inside its own windows moved, or it must post
+      (first sighting, an event, its end). At most 8 runs per hook, 64 at `SessionEnd` and in the sweep. A terminal
+      run whose file never reads to the end is posted terminal after 30 tries.
+    - *Terminal only when complete.* A closed run (`completed`, `released`, or `aborted`) is posted terminal only once its
+      file was read to the end; until then it is posted `running` or `blocked` without the terminal event and retried by
+      later hooks. After a terminal body is queued the run is not posted again.
+    - *`SessionEnd`* posts every run still open as `aborted`. On `SessionStart` with `source: resume`, main's tasks that
+      `SessionEnd` aborted are bound again, each as a new run (the aborted one is frozen on the server).
+    - *Killed sessions.* `SessionEnd` does not fire on SIGKILL. Each `SessionStart` flushes the spool and re-parses up to
+      two other sessions that still have runs to report (not active in the last 60 s, not older than 7 days) and posts
+      what is new. The sweep reads at most the 20 newest session records, skips sessions unchanged since a clean sweep,
+      and deletes records and parser state untouched for 7 days, but never while the session's binding store or
+      transcript was written within those 7 days; a run that was due but not handled keeps its session open for the
+      sweep. It never ends a run: the server's reaper closes an
+      open run of a killed session as `aborted`.
 - **SessionStart** writes `export SPECKEEPER_SESSION_ID='<id>'` to `$CLAUDE_ENV_FILE`.
   - On Claude Code 2.1.329 each SessionStart hook gets its OWN env file (`…/sessionstart-hook-<n>.sh`), and the
     file does not exist when the hook runs. The hook creates it (`O_EXCL|O_NOFOLLOW`, 0600), or appends only to a
@@ -526,8 +566,8 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
 
 ### `spool.py` — the telemetry outbox and detached sender (CCPLUGIN-10)
 
-A hook never talks to the network. It puts the run's current cumulative agent-run v1 summary into a local spool, and
-a detached sender posts it to `POST /projects/{slug}/agent-runs/batch` (AGENTS_API.md → "Report agent-run telemetry").
+A hook never talks to the network. It puts the run's current cumulative agent-run v1 summary into a local spool (the
+`metrics.report` calls of the hooks, CCPLUGIN-9, listed under "H-6" above), and a detached sender posts it to `POST /projects/{slug}/agent-runs/batch` (AGENTS_API.md → "Report agent-run telemetry").
 
 - **Where.** `${CLAUDE_PLUGIN_DATA}/spool/` (mode 0700); with no `CLAUDE_PLUGIN_DATA`, `~/.local/state/speckeeper/spool`
   (or under `$XDG_STATE_HOME`). One `<run_id>.json` per run, written atomically (temp file, fsync, rename), plus
@@ -555,6 +595,8 @@ a detached sender posts it to `POST /projects/{slug}/agent-runs/batch` (AGENTS_A
   AGENTS_API.md, with these refinements:
   - 200/201 drains the run; a network failure, 429, 5xx, a per-run 503 or a Cloudflare WAF page retries with
     jittered exponential backoff (`Retry-After` honoured);
+  - a per-run 409 `run_frozen` for a TERMINAL entry is drained without counting a drop (the run is already closed on
+    the server); for an open entry it is a counted drop;
   - a per-run 404, 409, 413 or 422, a per-run 500 `internal`, or a whole-request 4xx not listed here drops it;
   - a whole-request 404 retries slowly (15 min), because a deleted project and a server that does not have the route
     yet look the same (a deleted project's runs expire after 7 days, counted);

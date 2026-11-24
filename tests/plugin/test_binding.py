@@ -1542,9 +1542,9 @@ def test_the_first_sighting_is_rechecked_under_the_lock_against_a_racing_duplica
 def test_the_first_sighting_records_when_by_whom_and_under_which_parent(tmp_path):
     s = B.Bindings(str(tmp_path), SID)
     s.adopt("cw", "w", at=2.5, parent="cp")
-    assert json.loads(open(s.path).read())["seen"] == {"cw": {"at": 2.5, "parent": "cp", "agent": "w"}}
+    assert json.loads(open(s.path).read())["seen"] == {"cw": {"at": 2.5, "parent": "cp", "agent": "w", "start": True}}
     s.adopt("cn", None, at=3.5)                                            # no agent type: still sighted, parent main
-    assert json.loads(open(s.path).read())["seen"]["cn"] == {"at": 3.5, "parent": "main", "agent": None}
+    assert json.loads(open(s.path).read())["seen"]["cn"] == {"at": 3.5, "parent": "main", "agent": None, "start": True}
 
 
 def test_a_claim_made_at_the_very_instant_of_the_sighting_is_adoptable(tmp_path):

@@ -15839,3 +15839,75 @@ project to `enforced` may still need `reconcile_epic_markers.py --apply` first, 
   conditional shard segmentation). A contract note on CCPLUGIN-9 (`priority`, own-file summaries, `human`, `consumed`,
   `OSError` from `summarize`, no terminal post while `complete` is false).
 - Code only: not merged to main, not deployed.
+
+## 2026-11-24 — feature-runner: CCPLUGIN-9 metric hooks post agent-run summaries (task 563ca0b3-804e-4e6c-aa33-65a5e8002f88)
+
+- **Branch** `agent/ccplugin-9-hooks-563ca0b3`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-9b`, stacked on
+  `agent/ccplugin-28-shard-f70f3d94` @ `d2d7c0f`. Commits: `b094550` (feature), `ea6e7b9`, `caa4be2`, `d42c5ca`,
+  `0273c11` (gate rounds 1-4 fixes), `bf02c44` (test-engineer's round-5 tests, tests only), plus `546ae9e`, a merge of
+  `main` @ `ce56244` (CCPLUGIN-28 landing, no content change). Never rebased. **Deviation from "one logical commit per
+  task":** the gates went five rounds and the brief forbids rebasing, so the fixes are separate commits; treat
+  `d2d7c0f..bf02c44` as the task.
+- **Chain:** spec-keeper moved CCPLUGIN-9 blocked → in_progress (owner `feature-runner`, owner PATCH, no lease) after
+  checking CCPLUGIN-8/10/26/27/28 and TELEM-2 done; feature-runner implemented; documentation wrote the plugin README and
+  the AGENTS_API.md line in five rounds; reviewer, security, reliability-reviewer, test-engineer and
+  performance-reviewer (listed on the task) gated every round, each re-verifying its own CHANGES-REQUESTED and the final
+  edit. spec-keeper filed the follow-ups and completes the task.
+- **Changed:** `plugins/spec-keeper/lib/speckeeper/metrics.py` (new), `hooks.py`, `binding.py`, `spool.py` (a terminal
+  entry's per-run 409 `run_frozen` drains without counting a drop), `plugins/spec-keeper/hooks/hooks.json`
+  (SubagentStop), `tests/plugin/test_metrics_hooks.py` (new, 64 tests), `tests/plugin/test_spool.py` (+1),
+  `tests/plugin/test_binding.py` (the `seen` record gains `start`), `plugins/spec-keeper/README.md`, `AGENTS_API.md`,
+  `DECISIONS.md` (entry "2026-11-24 — CCPLUGIN-9 (563ca0b3)").
+- **Gate verdicts (final sha `bf02c44` for every gate; `bf02c44` adds tests only over `0273c11`):**
+  - reviewer: r1 CR `b094550` (P1 child run ended when its subagent bound its own task; P1 seq stalled past 64 events;
+    dirty tree); r2 CR `ea6e7b9` (P1 resumed subagent's usage lost; P2 missed SubagentStart clipped the lifetime);
+    r3 CR `caa4be2` (P2 segment ids shift past MAX_STOPS); r4 CR `d42c5ca` (P2 resumes cap at the fold); r5 APPROVED
+    `0273c11`; **final APPROVED `bf02c44`**.
+  - security: r1 APPROVED `b094550` (4 P2s, fixed in r2); r2 APPROVED `ea6e7b9`; r3 APPROVED `caa4be2` (P2 unvalidated
+    transcript path in `_forget`, fixed in r4); r4 APPROVED `d42c5ca`; r5 APPROVED `0273c11`; **final APPROVED
+    `bf02c44`**.
+  - reliability-reviewer: r1 CR `b094550` (P1 quadratic plan; terminal re-post drop; sweep starvation; unbounded
+    retries; no GC); r2 CR `ea6e7b9` (lifetime clip lost usage; `open` dropped due runs); r3 CR `caa4be2` (P1 an unknown
+    start made planning quadratic); r4 CR `d42c5ca` (P2 a 30 min resume lookback cut off non-Bash work); r5 APPROVED
+    `0273c11`; **final APPROVED `bf02c44`** (mutation-checked the three new tests).
+  - performance-reviewer: r1 CR `b094550` (P0 selection stuck, fast path never re-armed; one prompt changed 3,506
+    bodies); r2 CR `ea6e7b9` (record prune re-posted forever past 2,000 runs); r3 CR `caa4be2` (P0 closing scan 3 s at
+    2,000 x 3,505); r4 CR `d42c5ca` (P0 closing index per child; P1 window width); r5 APPROVED `0273c11` (plan 0.25 s at
+    2,000 x 3,505, closed/idle resumes exact, 1 post per prompt, no duplicate posts); **final APPROVED `bf02c44`**.
+  - test-engineer: r1 APPROVED `b094550` (+4 tests); r2 APPROVED `ea6e7b9` (found the P1-1 test did not catch its
+    regression; fixed in r3); r3 CR `caa4be2` (+1 test for the open tail); r4 APPROVED `d42c5ca`; r5 CR `0273c11`
+    (3 surviving mutants, +3 tests); **final APPROVED `bf02c44`** (382 passed on both backends; m2/m3/m4 each killed).
+  - Gate disagreement, resolved: reliability (round 4) wanted a long resume lookback (a resume is only seen at its first
+    Bash call), performance a short one (each parent binding in the window is a child run). Neither constant was
+    taken: a resumed segment's start is now measured (the first row after the stop's byte offset). Both gates approved
+    that.
+- **Process incident:** in round 2 the test-engineer's mutation checks reverted library files in this worktree while a
+  full-suite run was reading it (the reviewer noticed). That run was discarded; from round 3 every gate brief required
+  an archive copy, never the worktree.
+- **Tests:** `tests/plugin` on both backends at `0273c11`: 2424 passed, 1 skipped. Full suite, unsharded, both
+  backends (own Postgres `cc9-pg` on :55909, own DynamoDB Local `cc9-ddb` `-inMemory -sharedDb` on :8909, 3-hour cap):
+  `0273c11` 8221 passed, 464 skipped, 0 failed (1:02:26); **`bf02c44` 8222 passed, 464 skipped, 2 failed (0:52:03)**. The two
+  failures are `tests/test_model_prices_post.py::test_a_replay_through_storage_with_the_http_serializer_withholds_money`
+  `[postgres]` and `[dynamodb]`. That is a **pre-existing flaky assertion** outside this task (TELEM commit `35582ee`):
+  it asserts the string `"100"` does not occur in the replay body, which holds random UUIDs and timestamps. This run's
+  body contained the id fragment `...494c1d3a1007`. The file passes on rerun on both backends (73 passed, 2 skipped),
+  and the same test passed in the `0273c11` full run; this branch changes no server code. Filed as a follow-up (below). Earlier full runs on `b094550`,
+  `ea6e7b9`, `caa4be2` and `d42c5ca` were stopped once a gate superseded the sha (and `ea6e7b9`'s was contaminated).
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)": the H-6 bullet now begins
+    "**H-6:** a hook sends nothing itself: it queues run summaries in the spool and the detached sender posts them", with
+    the sub-bullet "**Run summaries (CCPLUGIN-9, `metrics.py`).**" under it; the Status paragraph and the `hooks.json`
+    tree line were updated; in "`spool.py` — the telemetry outbox and detached sender" the bullet "a per-run 409
+    `run_frozen` for a TERMINAL entry is drained without counting a drop".
+  - `AGENTS_API.md` → existing section "Report agent-run telemetry (agent-run v1)": the paragraph beginning
+    "*Producer: the spec-keeper Claude Code plugin (CCPLUGIN-9).*", and in its spool table the 409 `run_frozen`
+    sentence.
+- **Reserved:** `task-key-CCPLUGIN` 39-43 (spec-keeper, for the follow-ups). No migration number.
+- **Follow-ups filed:** CCPLUGIN-39 `589d7689-590a-4a26-96ff-1264e78b1d23` (P2, open-tail plan cost, run-record write
+  reserve, does SubagentStop fire on interrupt), CCPLUGIN-40 `d02babdd-b72b-4ce2-8caa-27cb5f1dee70` (P3, measured-start
+  hardening), CCPLUGIN-41 `7e6ef970-f582-4ac1-a2bd-2f4eff4d7a36` (P3, `binding.run_for` vs `metrics.plan`, binding-store
+  trim), CCPLUGIN-42 `c4747f6a-5311-4dd1-bd77-502930cd89aa` (P3, data GC, locked sweep, symlink test), CCPLUGIN-43
+  `f62754d0-dfbc-4ff3-ace6-8aa3cdbc8f2b` (P3, spool_dropped per run, transcript rewrite, /clear, log codes). Reviewer
+  nit for CCPLUGIN-40: assert the segment list is non-empty in
+  `test_every_kept_segment_keeps_its_own_resume_time_past_the_fold`.
+- Code only: not merged to main, not deployed. CCPLUGIN-12/13 not started.

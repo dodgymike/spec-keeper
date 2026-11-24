@@ -995,3 +995,17 @@ def test_the_sender_clears_its_hard_cap_alarm(sp):
     import signal
     spool.sender_main(budget=0, root=sp.root)
     assert signal.alarm(0) == 0
+
+
+def test_a_terminal_state_the_server_already_froze_drains_without_counting_a_drop(sp):
+    """CCPLUGIN-9 (reliability gate): a terminal state re-queued after a hook was killed between its spool write
+    and its own record draws 409 run_frozen; it is drained, not counted in ``dropped``."""
+    rid = str(uuid.uuid4())
+    sp.put(API, "proj", run(seq=9, rid=rid, status="completed"))
+    frozen = FakeClient(lambda runs: (200, {"results": [{"index": 0, "run_id": rid, "status_code": 409,
+                                                         "code": "run_frozen"}]}, {}))
+    sp.send_due(client_for=lambda a, p: frozen)
+    assert sp.run_ids() == [] and sp.dropped() == 0
+    sp.put(API, "proj", run(seq=11, rid=rid))  # an OPEN state refused as frozen is still a counted drop
+    sp.send_due(client_for=lambda a, p: frozen)
+    assert sp.run_ids() == [] and sp.dropped() == 1

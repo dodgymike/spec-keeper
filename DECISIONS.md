@@ -6407,3 +6407,68 @@ project. Existing settings migrate so nothing visible changes.
   shard) raises `OSError` for that session until that one shard is deleted.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as a technical design choice delegated by the
   orchestrator. Gates: listed in `AGENT_LOG.md`.
+
+## 2026-11-24 — CCPLUGIN-9 (563ca0b3): what a metric-hook run summary counts, its seq, and how a run ends
+
+- **Context.** CCPLUGIN-9 wires the transcript parser (CCPLUGIN-3/27/28), the binder (CCPLUGIN-8) and the spool
+  (CCPLUGIN-10) into the `Stop`, `SubagentStop`, `SessionEnd`, `SessionStart`, `SubagentStart` and `PostToolUse` hooks
+  (`plugins/spec-keeper/lib/speckeeper/metrics.py`). Five choices go beyond the deep-dive's text.
+- **Runs are planned per context from the binding intervals.** Where exactly one of a context's own bindings is open,
+  its time goes to that binding's run; where two or more are open, to an unattributed run (`task_id` null) of that
+  context, one per stretch of overlap; where a subagent has none and main has exactly one, to a child run
+  (`parent_run_id`), whose id is `uuid5("<session>|<context>|child|<parent run_id>")`. Usage is counted in half-open
+  windows `[start, end)`, so a message sits in exactly one run and the runs of a session sum to its deduped total.
+  Every binding still gets a run (for its events) even when none of its time is its own.
+- **seq = 2 × (bytes of the run's own file consumed + human prompts counted + events its binding ever had + spool
+  drops since the run began) + 1 when terminal.** The event term counts the binding's whole history
+  (`events_dropped` keeps what the store trimmed), not the 64 events a body carries, so it never stalls (reviewer gate);
+  the spool-drop term is kept non-decreasing across a lost spool state. The deep-dive's `2 × bytes + terminal` alone would let a `blocked` event, or a human
+  prompt in main counted by a subagent run, change the body without raising `seq`; the spool and the server would then
+  keep the OLDER body. Each added term only grows and is read from persisted state, so `seq` stays monotonic and a
+  re-fired hook with nothing new rebuilds the identical body and `seq`. (`shared_prompts` is not sent, because no
+  monotonic term covers it; rollups count distinct `prompt_ids` anyway.)
+- **SessionEnd closes the bindings it aborts** (`Bindings.abort_open`, event `aborted`, `by: session-end`), so their
+  runs post `aborted`. A `resume` SessionStart binds main's aborted tasks again with the next `nth`
+  (`Bindings.reopen_aborted`): a NEW run, because a producer-aborted run is frozen on the server.
+- **A killed session is never ended by the plugin.** Each SessionStart re-parses up to two other sessions that still
+  have runs to report (from the transcript path and offsets their own hooks saved under `<data dir>/runs/`) and
+  posts what is new, non-terminally. The server's TELEM-3 reaper closes a run 12 hours after its last post as
+  `aborted` with `source=reaped`, a soft freeze that a later post from its owner reopens. That is the "long idle
+  threshold, reversible" that DECISIONS.md "2026-11-21 — CCPLUGIN-2" asks for. It is used instead of the first
+  CCPLUGIN-9 note's "mark them aborted when the transcript has gone quiet", because a producer `aborted` is a hard
+  freeze that a resumed session could never reopen.
+- **A terminal state is posted only when its file was read to the end** (`complete`). Until then the run is posted
+  open, without its terminal event, and every later hook of the session (and the next SessionStart's sweep) retries.
+  Once a terminal body is queued and recorded the run is never posted again. A hook killed between the spool write and
+  its own record can re-queue the terminal state at a higher `seq`; the spool then gets `409 run_frozen` for a
+  terminal entry and drains it without counting a drop. After `MAX_TERMINAL_ATTEMPTS` (30) tries a run whose file
+  never reads to the end is posted terminal anyway, best effort.
+- **A subagent's runs end at its stop, one segment per stop.** `SubagentStop` appends the stop to the binding store's
+  `seen[ctx]["stops"]` (`Bindings.mark_stopped`) and never adopts a claim. A subagent's lifetime is cut into segments
+  at its stops, and a child run is one per (parent binding, segment): it ends at its segment's stop or when its parent
+  binding closes (a binding of the subagent's own in between only cuts a gap), so later human prompts in main no
+  longer change it, and a RESUMED subagent's later work is a new child run, never lost into a frozen one. The open
+  segment after the last stop exists only once a hook saw the subagent active again (`seen[ctx]["resumed"]`).
+  Every segment start is BOUNDED, never open-ended (an open start overlapped every parent binding and made planning
+  quadratic): the first segment starts at the SubagentStart sighting, or for a late first sighting at the subagent's
+  first row (read once, `seen.first`), else an hour before; a segment after a stop starts at the MEASURED time of
+  the first row written after that stop's byte offset (`seen.stop_bytes`, `seen.seg_starts`), read once by the hook
+  that sees the resume or, for a resume no hook saw, at the next stop. A fixed lookback (6 hours) is only the
+  fallback when that row cannot be read. This settles a disagreement between gates: reliability wanted a long
+  lookback (a resume is only seen at its first Bash call, so 30 minutes cut off work), performance a short one (each
+  parent binding inside the window is a child run); measuring the start satisfies both. Past 64 stops the oldest
+  fold into `folded`/`fold_at`, so segment numbers (and run ids) never shift. A file the parser has not reached yet is never taken for an empty one.
+  Planning uses a sweep line and bisection over the overlapping parent bindings: 2,000 bindings plan well under
+  0.3 s (the first cut was quadratic: 200 bindings took 3.3 s). A child's status is `aborted` only when the binding
+  that closed AT its end was aborted.
+- **Selection is per run.** A run is due when its own file offset or the human prompts inside its own windows moved,
+  or it must post; at most 8 per hook (64 at SessionEnd and in the sweep) under a time guard that budgets a cold shard
+  restore and the closing writes. The sweep reads at most 20 of the newest records, skips a session whose transcripts
+  did not change since a clean sweep, and deletes records and parser state untouched for 7 days (never while the
+  session's binding store or transcript was written within those 7 days; the record is deleted last). A run that was
+  due but not handled keeps its session open for the sweep. The run record never forgets a run the current plan still
+  has unless it must; a closed run is just its id in `done`. It is always written under what `load` accepts: over
+  the bound it drops unplanned records, then never-posted marks, then the oldest closed ids (that run is posted once
+  more and the spool drains its 409), and the call is then not reported clean.
+- **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical design choices within H-P1…H-P11. Gates:
+  listed in `AGENT_LOG.md`.

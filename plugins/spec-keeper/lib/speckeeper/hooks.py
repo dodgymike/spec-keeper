@@ -41,6 +41,11 @@ LOG_NAME = "log"
 MAX_LOG_BYTES = 256 * 1024
 
 
+#: When this hook's watchdog fires, on the ``time.monotonic()`` clock (set by ``run``): the ``deadline_at`` the metric
+#: hooks hand to ``transcript.update_state`` (CCPLUGIN-27/28 contract).
+_deadline_at = 0.0
+
+
 class _Deadline(BaseException):
     """Raised by the watchdog; a BaseException so a broad ``except Exception`` in a handler cannot swallow it."""
 
@@ -172,15 +177,21 @@ def on_post_tool_use(payload: dict, cfg) -> None:
     store = binding.Bindings(d, sid)
     ctx = binding.context_of(payload)
     ctype = _context_agent(binding, payload, ctx)
+    touched = []
     if ctx != binding.MAIN:
-        store.adopt(ctx, ctype)  # only acts at this context's first sighting (normally SubagentStart got it)
+        # adopts only at this context's first sighting (normally SubagentStart got it); a stopped subagent seen again
+        # is marked resumed, so its later work opens a new segment (CCPLUGIN-9)
+        touched += store.adopt(ctx, ctype, note_active=True, start=False, first=_first_row(payload, sid, ctx),
+                               first_after=_first_row_after(payload, sid, ctx))
     for n in binding.find_nonces(payload):
         rec = binding.claim_intent(d, n, sid)  # another session's intent is left pending, never consumed here
         if rec is None or rec.get("session") not in (None, sid):
             continue
         # claim time, not the intent's own "at": a forged or stale value must not reorder the adoption queue
-        store.apply(ctx, rec, context_agent=ctype)
+        touched += store.apply(ctx, rec, context_agent=ctype)
         binding.done_intent(rec.get("_claimed"))  # only now: a hook killed before this leaves it to recover
+    if touched:  # a task event: its runs are posted now, unthrottled (CCPLUGIN-9)
+        _report(payload, cfg, sid, event_runs={b["run_id"] for b in touched if b.get("run_id")}, force=True, ctx=ctx)
 
 
 def on_subagent_start(payload: dict, cfg) -> None:
@@ -189,7 +200,10 @@ def on_subagent_start(payload: dict, cfg) -> None:
     from speckeeper.fsutil import data_dir
     sid = _session_of(payload)
     if sid is not None:
-        binding.Bindings(data_dir(), sid).adopt(binding.context_of(payload), binding.agent_type_of(payload))
+        ctx = binding.context_of(payload)
+        made = binding.Bindings(data_dir(), sid).adopt(ctx, binding.agent_type_of(payload))
+        if made:  # the worker took up a waiting claim: post its run's "started" (CCPLUGIN-9)
+            _report(payload, cfg, sid, event_runs={b["run_id"] for b in made}, force=True, ctx=ctx)
 
 
 def on_stop(payload: dict, cfg) -> None:
@@ -207,14 +221,98 @@ def on_stop(payload: dict, cfg) -> None:
                           older_than=binding.ORPHAN_AFTER_SECONDS if end else binding.STOP_ORPHAN_AFTER_SECONDS)
     if end:
         store.close_unadopted()
+        # final parse; every run still open is posted aborted (Bindings.abort_open inside metrics.report)
+        _report(payload, cfg, sid, force=True, final=True, unthrottled=True)
+    else:
+        # throttled per run, except when nothing is left running in the background (DECISIONS.md, CCPLUGIN-2 row 11)
+        bg = payload.get("background_tasks")
+        _report(payload, cfg, sid, unthrottled=isinstance(bg, list) and not bg)
+
+
+def on_subagent_stop(payload: dict, cfg) -> None:
+    """SubagentStop (CCPLUGIN-9): record the stop, then post the subagent's runs from its own transcript, unthrottled
+    (a child run ends at its subagent's stop). The compaction agent
+    (``agent_type`` empty, no SubagentStart, its transcript path does not exist) is skipped, never treated as a
+    subagent end. The run file is ``agent_transcript_path`` normalised to the spelling the session listing builds."""
+    from speckeeper import binding, metrics
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    ctx = binding.context_of(payload)
+    if sid is None or ctx == binding.MAIN or payload.get("agent_type") in (None, ""):
+        return
+    main = metrics.main_transcript(payload, sid)
+    if main is None:
+        return
+    if metrics.normalise_agent_transcript(main, ctx, payload.get("agent_transcript_path")) is None:
+        log("SubagentStop", "transcript-path")  # not this session's file for agent_id: summarised by its listing
+    # its runs end here (not at SessionEnd), so later prompts in main no longer change them. It never ADOPTS a waiting
+    # claim: a finished subagent must not take a claim meant for the next worker (reviewer gate P2-2)
+    binding.Bindings(data_dir(), sid).mark_stopped(ctx, first=_first_row(payload, sid, ctx),
+                                                   size=_file_size(payload, sid, ctx),
+                                                   first_after=_first_row_after(payload, sid, ctx))
+    _report(payload, cfg, sid, contexts={ctx}, ctx=ctx)
+
+
+def _first_row(payload: dict, sid: str, ctx: str):
+    """A callable giving the subagent transcript's first-row time: read only when a context is first seen late (a
+    missed SubagentStart), so the metric hooks can bound its start (reliability gate round 3)."""
+    def first():
+        from speckeeper import metrics
+        main = metrics.main_transcript(payload, sid)
+        return metrics.first_row_ts(metrics.context_file(main, ctx)) if main else None
+    return first
+
+
+def _first_row_after(payload: dict, sid: str, ctx: str):
+    """``offset -> time of the first row after it`` in the subagent's transcript: the measured start of a resumed
+    segment (CCPLUGIN-9, round 4)."""
+    def first_after(offset):
+        from speckeeper import metrics
+        main = metrics.main_transcript(payload, sid)
+        return metrics.first_row_ts(metrics.context_file(main, ctx), offset) if main else None
+    return first_after
+
+
+def _file_size(payload: dict, sid: str, ctx: str):
+    from speckeeper import metrics
+    main = metrics.main_transcript(payload, sid)
+    if main is None:
+        return None
+    try:
+        return os.lstat(metrics.context_file(main, ctx)).st_size
+    except OSError:
+        return None
+
+
+def _report(payload: dict, cfg, sid: str, ctx: str | None = None, **kw) -> None:
+    """Hand the session's runs to ``metrics.report`` with this hook's watchdog time and its own run file first in
+    ``priority``. A payload without this session's transcript path reports nothing."""
+    from speckeeper import binding, metrics
+    main = metrics.main_transcript(payload, sid)
+    if main is None:
+        return
+    own = metrics.context_file(main, ctx or binding.MAIN)
+    event = payload.get("hook_event_name") if isinstance(payload.get("hook_event_name"), str) else "hook"
+    metrics.report(event if _EVENT.fullmatch(event) else "hook", sid, main, cfg, _deadline_at,
+                   priority=[own] if own == main else [own, main], **kw)
 
 
 def on_session_start_all(payload: dict, cfg) -> None:
-    """SessionStart: export the session id, then honour ``SPECKEEPER_TASK`` (a headless run's explicit binding), once:
-    a re-fired SessionStart (resume, compact) never reopens it."""
+    """SessionStart, for every ``source`` (startup, resume, clear, compact, fork, or one not seen yet): export the
+    session id, then honour ``SPECKEEPER_TASK`` (a headless run's explicit binding), once: a re-fired SessionStart
+    (resume, compact) never reopens it. On ``resume``, main's tasks that the last SessionEnd aborted are bound again
+    (a new run each: the aborted one is frozen). Then the spool is flushed and other sessions killed without a
+    SessionEnd are re-parsed (CCPLUGIN-9)."""
     on_session_start(payload, cfg)
     task = os.environ.get("SPECKEEPER_TASK")
     sid = _session_of(payload)
+    if sid and payload.get("source") == "resume":
+        from speckeeper import binding
+        from speckeeper.fsutil import data_dir
+        try:
+            binding.Bindings(data_dir(), sid).reopen_aborted()
+        except OSError as e:  # never let it skip the explicit bind, the spool flush and the sweep below
+            log("SessionStart", "reopen:" + type(e).__name__)
     if task and sid:
         from speckeeper import binding
         from speckeeper.fsutil import data_dir
@@ -225,6 +323,11 @@ def on_session_start_all(payload: dict, cfg) -> None:
                     b["context"] == binding.MAIN and b["task"] == task for b in store.all()):
                 store.apply(binding.MAIN, {"event": "bound", "task": task}, source="explicit")
     _flush_spool()
+    from speckeeper import metrics
+    try:
+        metrics.sweep(sid or "", _deadline_at)
+    except (OSError, TimeoutError, ValueError, OverflowError) as e:
+        log("SessionStart", "sweep:" + type(e).__name__)
 
 
 def _flush_spool() -> None:
@@ -239,7 +342,7 @@ def _flush_spool() -> None:
 
 HANDLERS = {"SessionStart": on_session_start_all, "PostToolUse": on_post_tool_use,
             "PostToolUseFailure": on_post_tool_use, "SubagentStart": on_subagent_start, "Stop": on_stop,
-            "SessionEnd": on_stop}
+            "SubagentStop": on_subagent_stop, "SessionEnd": on_stop}
 
 
 def run(event: str, payload: dict, deadline: float = DEADLINE_SECONDS) -> None:
@@ -250,7 +353,9 @@ def run(event: str, payload: dict, deadline: float = DEADLINE_SECONDS) -> None:
     def _alarm(signum, frame):
         raise _Deadline()
 
+    global _deadline_at
     old = signal.signal(signal.SIGALRM, _alarm)
+    _deadline_at = time.monotonic() + max(0.01, deadline)
     signal.setitimer(signal.ITIMER_REAL, max(0.01, deadline))
     try:
         cfg = load_config(os.environ.get("CLAUDE_PROJECT_DIR"),
