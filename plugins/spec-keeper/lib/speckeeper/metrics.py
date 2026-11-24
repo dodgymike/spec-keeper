@@ -456,8 +456,9 @@ def plan(doc: dict, session: str, activity=None) -> list[Run]:
                 take(rid, lambda rid=rid: Run(rid, "unattributed", ctx,
                                               agent=_seen_agent(seen, ctx) if ctx != MAIN else None), a, z)
                 runs[rid].limit, runs[rid].soft = (INF, soft) if soft is not None else (hi, None)
-                runs[rid].closes_at = (_stretch_close(mine if len(mine) > 1 else theirs, hi, by_ctx.get(ctx, []),
-                                                      overlaps[pkey]) if soft is not None and z == hi else None)
+                runs[rid].closes_at = (_stretch_close(mine, par_open[i] if parent is not None else [], hi,
+                                                      by_ctx.get(ctx, []), overlaps[pkey])
+                                       if soft is not None and z == hi else None)
                 continue
             stretch = None
     for b in bs:  # every binding is a run, even one with no time of its own (all of it overlapped, or zero length)
@@ -520,20 +521,50 @@ def plan(doc: dict, session: str, activity=None) -> list[Run]:
     return out
 
 
-def _stretch_close(open_bs, bound, own_all, parent: "_Overlap"):
-    """When an unattributed stretch that reaches an open segment's ``bound`` ended (CCPLUGIN-39, reviewer gate):
-    at the close that left fewer than two of ``open_bs`` open, if they closed and no binding of the context or its
-    parent began between the bound and then (it could have carried the stretch on). None otherwise: still open."""
-    closes = sorted(b["unbound_at"] for b in open_bs if b["unbound_at"] is not None)
-    if len(open_bs) < 2 or len(closes) < len(open_bs) - 1:
-        return None
-    e = closes[len(open_bs) - 2]
-    if any(bound <= b["bound_at"] < e for b in own_all):
-        return None
-    i = bisect.bisect_left(parent.starts, bound)
-    if i < len(parent.starts) and parent.starts[i] < e:
-        return None
-    return float(e)
+def _stretch_close(own_open, par_open, bound, own_all, parent: "_Overlap"):
+    """When an unattributed stretch that reaches an open segment's ``bound`` ended (CCPLUGIN-39, reviewer and
+    reliability gates), or None while it may still be going. It replays the unbounded plan's rule past the bound:
+    starting from the bindings open there (``own_open`` of the context, ``par_open`` of its parent), every later
+    open and close of either, in time order, until neither two of the context's own nor (with none of its own) two
+    of its parent's are open. No row lies past the bound (it would have moved it), so the time is safe to end at."""
+    import heapq
+    own = {id(b) for b in own_open}
+    par = {id(b) for b in par_open}
+    closes = [(b["unbound_at"], 0, id(b)) for b in own_open if b["unbound_at"] is not None]
+    closes += [(b["unbound_at"], 1, id(b)) for b in par_open if b["unbound_at"] is not None]
+    heapq.heapify(closes)
+    later_own = sorted((b for b in own_all if b["bound_at"] >= bound), key=lambda b: b["bound_at"])
+    j, k = bisect.bisect_left(parent.starts, bound), 0
+
+    def going():
+        return len(own) > 1 or (not own and len(par) > 1)
+
+    while True:
+        nxt = [t for t in (closes[0][0] if closes else None,
+                           later_own[k]["bound_at"] if k < len(later_own) else None,
+                           parent.starts[j] if j < len(parent.starts) else None) if t is not None]
+        if not nxt:
+            return None  # nothing left that could end it: still going
+        t = min(nxt)
+        while closes and closes[0][0] <= t:
+            _, side, bid = heapq.heappop(closes)
+            (own if side == 0 else par).discard(bid)
+        for side, src in ((0, later_own), (1, parent.bs)):
+            while True:
+                i = k if side == 0 else j
+                if i >= len(src) or src[i]["bound_at"] > t:
+                    break
+                b = src[i]
+                if b["unbound_at"] is None or b["unbound_at"] > t:
+                    (own if side == 0 else par).add(id(b))
+                    if b["unbound_at"] is not None:
+                        heapq.heappush(closes, (b["unbound_at"], side, id(b)))
+                if side == 0:
+                    k += 1
+                else:
+                    j += 1
+        if not going():
+            return float(t)
 
 
 def _seen_agent(seen, ctx):

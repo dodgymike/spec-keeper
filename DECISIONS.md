@@ -6586,9 +6586,11 @@ project. Existing settings migrate so nothing visible changes.
 - **Terminal rules.**
   - The run that reaches the bound stays OPEN, not terminal, so later activity extends the same run.
   - A child whose parent binding closed after the bound ends at that close, with the same status as before.
-  - An unattributed stretch that reaches the bound ends where its bindings' closes left fewer than two open, if no
-    other binding began between the bound and then (one could have carried it on); otherwise it stays open. So
-    `SessionEnd` still posts it `aborted`, as in CCPLUGIN-9 (reviewer gate).
+  - An unattributed stretch that reaches the bound ends where the unbounded plan would have ended it: the opens and
+    closes of the context's and its parent's bindings after the bound are replayed until neither two of its own nor
+    (with none of its own) two of its parent's are open. Only while two are still open does it stay open. So
+    `SessionEnd` still posts it `aborted`, as in CCPLUGIN-9, however many tasks main bound later (reviewer and
+    reliability gates, rounds 1-2).
   - Both rules assume a row is on disk by the time a hook sees the binding that closed after it; a write lag of a
     fraction of a second after 30 idle minutes is the same accepted risk as `STOP_SLACK_SECONDS`.
 - **Write reserve.** The time guard reserves the closing run-record write in proportion to its size:

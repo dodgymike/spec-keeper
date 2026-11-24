@@ -1402,23 +1402,67 @@ def test_an_unattributed_stretch_of_a_dead_tail_is_aborted_at_session_end(tmp_pa
     assert metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID).load()["open"] == 0
 
 
-def test_a_stretch_another_binding_may_carry_on_stays_open():
-    """A binding that began between the bound and the closes could have kept the stretch going: not ended."""
+def test_a_stretch_past_the_bound_ends_where_the_unbounded_plan_would_end_it():
+    """The stretch is replayed past the bound: later bindings that keep two open carry it on (still open), and it
+    ends at the first point with fewer than two open (reliability gate round 2: a later binding no longer pins it)."""
     t0, g = time.time() - 10 ** 5, metrics.OPEN_SEGMENT_GRACE_SECONDS
-    doc = {"bindings": [], "nth": {}, "seen": {"apar0000000000002": {"at": t0, "parent": "main", "agent": "Explore",
-                                                                    "start": True}}}
-    for i, (a, z) in enumerate(((t0 - 10, t0 + 3 * g), (t0 - 10, t0 + 3 * g), (t0 + 2 * g, None))):
-        task = str(uuid.UUID(int=0xE100 + i))
-        doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
-                                "run_id": binding.run_id(SID, "main", task, 1), "bound_at": a, "unbound_at": z,
-                                "source": "cli", "events": [{"event": "started", "at": a}]})
-    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
-             if r.kind == "unattributed" and r.context != "main"]
-    assert not un.terminal
-    doc["bindings"].pop()
-    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
-             if r.kind == "unattributed" and r.context != "main"]
+
+    def doc_of(spans):
+        doc = {"bindings": [], "nth": {}, "seen": {"apar0000000000002": {"at": t0, "parent": "main",
+                                                                        "agent": "Explore", "start": True}}}
+        for i, (a, z) in enumerate(spans):
+            task = str(uuid.UUID(int=0xE100 + i))
+            doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
+                                    "run_id": binding.run_id(SID, "main", task, 1), "bound_at": a, "unbound_at": z,
+                                    "source": "cli", "events": [{"event": "started", "at": a}]})
+        (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
+                 if r.kind == "unattributed" and r.context != "main"]
+        return un
+
+    pair = [(t0 - 10, t0 + 3 * g), (t0 - 10, t0 + 3 * g)]
+    assert not doc_of(pair + [(t0 + 2 * g, None), (t0 + 2.5 * g, None)]).terminal      # two still open after 3 g
+    un = doc_of(pair + [(t0 + 2 * g, None)])                                            # one left at 3 g
     assert un.terminal and un.ended_at == t0 + 3 * g
+    un = doc_of(pair + [(t0 + 2 * g, t0 + 4 * g), (t0 + 3.5 * g, t0 + 5 * g)])          # the next opens too late
+    assert un.terminal and un.ended_at == t0 + 3 * g
+    un = doc_of(pair + [(t0 + 2 * g, t0 + 4 * g), (t0 + 2.5 * g, t0 + 5 * g)])          # carried on, then ends
+    assert un.terminal and un.ended_at == t0 + 4 * g
+    un = doc_of([(t0 - 10, t0 + g), (t0 - 10, t0 + 3 * g)])                            # ends at the first close
+    assert un.terminal and un.ended_at == t0 + g
+    assert not doc_of([(t0 - 10, None), (t0 - 10, None)]).terminal
+
+
+def test_a_stretch_of_the_subagents_own_bindings_ends_when_one_of_them_closes():
+    """Past the bound, the context's OWN bindings decide while it has any: one left open is its own run, even with
+    two parent bindings open (mutation: counting the parent's as well)."""
+    t0, g, ctx = time.time() - 10 ** 5, metrics.OPEN_SEGMENT_GRACE_SECONDS, "aownpair000000001"
+    doc = {"bindings": [], "nth": {}, "seen": {ctx: {"at": t0 - 20, "parent": "main", "agent": "Explore",
+                                                     "start": True}}}
+    for i, (c, z) in enumerate((("main", None), ("main", None), (ctx, t0 + 3 * g), (ctx, None))):
+        task = str(uuid.UUID(int=0xE200 + i))
+        doc["bindings"].append({"context": c, "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, c, task, 1), "bound_at": t0 - 10, "unbound_at": z,
+                                "source": "cli", "events": [{"event": "started", "at": t0 - 10}]})
+    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
+             if r.kind == "unattributed" and r.context == ctx]
+    assert un.terminal and un.ended_at == t0 + 3 * g
+
+
+def test_a_dead_tail_stretch_is_aborted_at_session_end_after_later_tasks(tmp_path):
+    """Reliability gate round 2 (probe p3b): main bound more tasks after the tail went quiet; SessionEnd still
+    ends the tail's unattributed run as aborted and the session closes."""
+    s = Session(tmp_path)
+    ctx, st, g = "adeadpair00000002", _store(), metrics.OPEN_SEGMENT_GRACE_SECONDS
+    t0 = time.time() - 10 * g
+    st.apply("main", {"event": "started", "task": T_A}, at=t0)
+    st.apply("main", {"event": "started", "task": T_B}, at=t0)
+    st.adopt(ctx, "Explore", at=t0 + 1)
+    _write(s, s.file(ctx), ctx, t0 + 5, 7)
+    st.apply("main", {"event": "started", "task": T_C}, at=t0 + 2 * g)
+    _report(s, "SessionEnd", force=True, final=True, unthrottled=True)
+    un = [b for b in _bodies().values() if b["agent_label"] == "Explore" and not b["parent_run_id"]]
+    assert [(b["status"], _sum_usage([b])) for b in un] == [("aborted", 7)]
+    assert metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID).load()["open"] == 0
 
 
 def test_a_touched_back_tail_never_shrinks_its_window_or_lowers_seq(tmp_path):
