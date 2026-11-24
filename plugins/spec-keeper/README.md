@@ -74,8 +74,8 @@ plugins/spec-keeper/
       `OPEN_SEGMENT_GRACE_SECONDS` (30 minutes) after its last observed activity, the latest of its transcript's
       mtime, the segment start, its sighting, first row and resumes, and its own bindings. The run that reaches the bound
       stays open, so later activity extends the same run; a child whose parent binding closed after the bound ends at
-      that close, and an unattributed stretch ends where its bindings' closes ended it (so `SessionEnd` still posts
-      both `aborted`). The largest activity time a hook saw is kept in the run record (never more than a minute past
+      that close, and an unattributed stretch ends where the bindings that kept it going stopped doing so (so
+      `SessionEnd` still posts both `aborted`). The largest activity time a hook saw is kept in the run record (never more than a minute past
       the hook's clock), so a file touched back, restored or deleted never shrinks a window. The hook re-reads the
       mtimes after parsing and re-plans only if a write passed the planned bound. Whether `SubagentStop` fires on an
       interrupt or kill is untested (it needs a real session); with none, the window is what bounds the segment.

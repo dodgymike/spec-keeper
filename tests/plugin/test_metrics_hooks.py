@@ -1581,3 +1581,149 @@ def test_concurrent_hooks_never_lower_a_kept_activity_time():
     assert m.load()["act"] == {"aconc000000000001": t - 100, "aconc000000000002": t - 50}
     m.update({}, {"act": {"aconc000000000002": t - 60}})   # a context no longer open is dropped
     assert m.load()["act"] == {"aconc000000000002": t - 50}
+
+
+def test_the_shared_parent_sweep_matches_the_replay_on_random_layouts():
+    """Performance gate round 3: the per-parent sweep that answers every tail is the replay's answer, on random
+    layouts with zero-length, open-ended and inverted bindings and starts and closes exactly at the bound."""
+    import random
+    rng = random.Random(39)
+    for _ in range(3000):
+        bs = []
+        for i in range(rng.randint(0, 12)):
+            a = float(rng.randint(0, 30))
+            z = rng.choice([None, a, a - 1, a + rng.randint(1, 15)])
+            bs.append({"bound_at": a, "unbound_at": z, "i": i})
+        bound = float(rng.randint(0, 30))
+        # open over the plan's last window before the bound: a close exactly at the bound is still open there
+        par_open = [b for b in bs if b["bound_at"] < bound
+                    and (b["unbound_at"] is None or b["unbound_at"] >= bound)]
+        ov = metrics._Overlap(bs)
+        want = metrics._stretch_replay([], par_open, bound, [], ov)
+        assert metrics._stretch_close([], par_open, bound, [], ov) == want, (bs, bound)
+
+
+def test_a_busy_main_with_many_dead_tails_plans_fast():
+    """Performance gate round 3: main keeps two or three bindings open across 2,000 of them, and 100 dead tails each
+    have a stretch at their bound; each stretch walks to the end, once per parent, not once per tail."""
+    t0 = time.time() - 10 ** 6
+    doc = {"bindings": [], "seen": {}, "nth": {}}
+    for i in range(binding.MAX_BINDINGS):
+        task = str(uuid.UUID(int=0xA000 + i))
+        doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, "main", task, 1), "bound_at": t0 + 100 * i,
+                                "unbound_at": t0 + 100 * i + 250, "source": "cli", "events": []})
+    for j in range(100):
+        doc["seen"]["adeadwalk%09d" % j] = {"at": t0 + 150 + j, "parent": "main", "agent": "Explore", "start": True}
+    t = time.monotonic()
+    runs = metrics.plan(doc, SID, activity=lambda c: None)
+    took = time.monotonic() - t
+    un = [r for r in runs if r.kind == "unattributed" and r.context != "main"]
+    assert un and all(r.terminal and r.ended_at == t0 + 100 * 1999 + 150 for r in un), un[:1]
+    assert took < 1.0, took
+
+
+# ------------------------------------------------------------------------------- CCPLUGIN-39 (test-engineer gate round 2)
+def _stretch_doc(parents, own=()):  # own: (bound_at, unbound_at) of the subagent itself
+    """A subagent context seen at T0 (never stopped), plus the given (bound_at, unbound_at) bindings of main and
+    of the subagent itself. Times are whole numbers so every boundary below is exact."""
+    t0 = 1.0e9
+    doc = {"bindings": [], "nth": {}, "seen": {"apar0000000000002": {"at": t0, "parent": "main", "agent": "Explore",
+                                                                    "start": True}}}
+    for i, (ctx, a, z) in enumerate([("main", a, z) for a, z in parents] + [("apar0000000000002", a, z) for a, z in own]):
+        task = str(uuid.UUID(int=0xE200 + i))
+        doc["bindings"].append({"context": ctx, "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, ctx, task, 1), "bound_at": a, "unbound_at": z,
+                                "source": "cli", "events": [{"event": "started", "at": a}]})
+    return t0, doc
+
+
+def _stretch(doc, t0):
+    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
+             if r.kind == "unattributed" and r.context != "main"]
+    return un
+
+
+G = metrics.OPEN_SEGMENT_GRACE_SECONDS
+
+
+def test_a_stretch_ends_at_the_close_that_leaves_fewer_than_two_bindings_open():
+    """Three parent bindings: the stretch ends at the SECOND close (one left), not the first or the last."""
+    t0 = 1.0e9
+    t0, doc = _stretch_doc([(t0 - 10, t0 + 2 * G + z) for z in (0, 100, 5000)])
+    un = _stretch(doc, t0)
+    assert un.terminal and un.ended_at == t0 + 2 * G + 100
+
+
+def test_a_stretch_with_one_binding_still_open_ends_at_the_only_close():
+    """Two bindings, one closed and one never: one open binding no longer makes an unattributed stretch."""
+    t0 = 1.0e9
+    t0, doc = _stretch_doc([(t0 - 10, t0 + 2 * G), (t0 - 10, None)])
+    un = _stretch(doc, t0)
+    assert un.terminal and un.ended_at == t0 + 2 * G
+
+
+def test_a_stretch_with_two_bindings_still_open_stays_open():
+    t0 = 1.0e9
+    t0, doc = _stretch_doc([(t0 - 10, t0 + 2 * G), (t0 - 10, None), (t0 - 10, None)])
+    assert not _stretch(doc, t0).terminal
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_parent_bindings_beginning_around_the_bound_carry_the_stretch_only_while_two_are_open(delta):
+    """The bound is the activity plus the grace (T0 + 50 + G here). Parent bindings that begin just before, exactly
+    at or after it are replayed as the unbounded plan would: two of them carry the stretch past the pair's close to
+    their own close; one alone does not (a single open binding is a child run). (Rewritten from the round-2 carry-on
+    rule, which kept the stretch open for any later start; the replay is exact.)"""
+    t0 = 1.0e9
+    end, at = t0 + 3 * G, t0 + 50 + G + delta
+    t0, doc = _stretch_doc([(t0 - 10, end), (t0 - 10, end), (at, end + 500), (at, end + 900)])
+    un = _stretch(doc, t0)
+    assert un.terminal and un.ended_at == end + 500
+    t0, doc = _stretch_doc([(t0 - 10, end), (t0 - 10, end), (at, None)])
+    un = _stretch(doc, t0)
+    assert un.terminal and un.ended_at == end
+    t0, doc = _stretch_doc([(t0 - 10, end), (t0 - 10, end), (at, None), (at, None)])
+    assert not _stretch(doc, t0).terminal
+
+
+def test_a_parent_binding_beginning_exactly_when_the_stretch_ends_does_not_carry_it():
+    t0 = 1.0e9
+    end = t0 + 3 * G
+    t0, doc = _stretch_doc([(t0 - 10, end), (t0 - 10, end), (end, None)])
+    un = _stretch(doc, t0)
+    assert un.terminal and un.ended_at == end
+
+
+def test_activity_map_keeps_only_well_formed_entries():
+    """The persisted ``act`` is untrusted input (a planted or damaged record): only context-named finite numbers stay."""
+    ok = "aactmap000000001"
+    raw = {ok: 12.5, "n": 3, "../escape": 1.0, "": 2.0, "x" * 129: 1.0, 7: 1.0, "nan0": float("nan"),
+           "inf0": float("inf"), "str0": "9", "bool0": True, "none0": None, "list0": [1]}
+    assert metrics._activity_map(raw) == {ok: 12.5, "n": 3.0}
+    for bad in (None, [], [ok], "x", 5, True):
+        assert metrics._activity_map(bad) == {}
+
+
+@pytest.mark.parametrize("old,new,expect", [
+    (None, None, False),                                  # the file is gone: nothing moved
+    (None, 5.0, True),                                    # no bound was planned from the file: any write needs one
+    (1000.0, None, False),
+    (1000.0, 1000.0, False),
+    (1000.0, 1000.0 + G, False),                          # at the planned bound exactly: its rows are inside
+    (1000.0, 1000.0 + G + 0.001, True),                   # a write past it
+    (1000.0, 1000.0 - 50, False),                         # touched back
+])
+def test_replan_needed_only_for_a_write_past_the_planned_bound(old, new, expect):
+    assert metrics._replan_needed(old, new) is expect
+
+
+def test_the_clamp_on_a_kept_activity_time_is_about_a_minute():
+    """Pins the margin itself (the test above only compares against the constant it mutates)."""
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    ctx, now = "aclamp0000000001", time.time()
+    m.update({}, {"act": {ctx: now + 3600}})
+    kept = m.load()["act"][ctx]
+    assert now <= kept <= time.time() + 61
+
+

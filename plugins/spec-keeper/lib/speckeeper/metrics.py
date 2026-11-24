@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -226,6 +227,29 @@ class _Overlap:
         i = bisect.bisect_right(self.maxend, lo)  # before i every binding ended at or before lo
         z = bisect.bisect_left(self.starts, hi)
         return [b for b in self.bs[i:z] if b["unbound_at"] is None or b["unbound_at"] > lo]
+
+    def first_below_two(self, t) -> float | None:
+        """The first open or close time at or after ``t`` after which fewer than two of these bindings are open
+        (open at x: ``bound_at <= x < unbound_at``), or None. One sweep per context, shared by every tail that asks
+        (performance gate round 3: a replay per tail cost 0.8 s at 2,000 bindings x 100 tails)."""
+        if not hasattr(self, "_below"):
+            delta: dict = {}
+            for b in self.bs:
+                z = b["unbound_at"]
+                if z is not None and z <= b["bound_at"]:
+                    delta.setdefault(b["bound_at"], 0)  # never open, but still a time the replay looks at
+                    continue
+                delta[b["bound_at"]] = delta.get(b["bound_at"], 0) + 1
+                if z is not None:
+                    delta[z] = delta.get(z, 0) - 1
+            below, n = [], 0
+            for x in sorted(delta):
+                n += delta[x]
+                if n < 2:
+                    below.append(x)
+            self._below = below
+        i = bisect.bisect_left(self._below, t)
+        return float(self._below[i]) if i < len(self._below) else None
 
 
 def _closing_status(b) -> str:
@@ -526,14 +550,23 @@ def _stretch_close(own_open, par_open, bound, own_all, parent: "_Overlap"):
     reliability gates), or None while it may still be going. It replays the unbounded plan's rule past the bound:
     starting from the bindings open there (``own_open`` of the context, ``par_open`` of its parent), every later
     open and close of either, in time order, until neither two of the context's own nor (with none of its own) two
-    of its parent's are open. No row lies past the bound (it would have moved it), so the time is safe to end at."""
-    import heapq
+    of its parent's are open. No row lies past the bound (it would have moved it), so the time is safe to end at.
+
+    With no binding of its own open at the bound or begun after it (the usual tail), only the parent's timeline
+    decides, so the parent's shared sweep answers it (``_Overlap.first_below_two``); the replay is the general case."""
+    later_own = sorted((b for b in own_all if b["bound_at"] >= bound), key=lambda b: b["bound_at"])
+    if not own_open and not later_own:
+        return parent.first_below_two(bound)
+    return _stretch_replay(own_open, par_open, bound, later_own, parent)
+
+
+def _stretch_replay(own_open, par_open, bound, later_own, parent: "_Overlap"):
+    """``_stretch_close`` by replaying every open and close after the bound (``later_own`` sorted by start)."""
     own = {id(b) for b in own_open}
     par = {id(b) for b in par_open}
     closes = [(b["unbound_at"], 0, id(b)) for b in own_open if b["unbound_at"] is not None]
     closes += [(b["unbound_at"], 1, id(b)) for b in par_open if b["unbound_at"] is not None]
     heapq.heapify(closes)
-    later_own = sorted((b for b in own_all if b["bound_at"] >= bound), key=lambda b: b["bound_at"])
     j, k = bisect.bisect_left(parent.starts, bound), 0
 
     def going():

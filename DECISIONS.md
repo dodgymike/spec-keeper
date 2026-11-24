@@ -6590,7 +6590,10 @@ project. Existing settings migrate so nothing visible changes.
     closes of the context's and its parent's bindings after the bound are replayed until neither two of its own nor
     (with none of its own) two of its parent's are open. Only while two are still open does it stay open. So
     `SessionEnd` still posts it `aborted`, as in CCPLUGIN-9, however many tasks main bound later (reviewer and
-    reliability gates, rounds 1-2).
+    reliability gates, rounds 1-2). A tail with no binding of its own at or after the bound (the usual case; its own
+    starts raise the bound) depends on the parent's timeline only, so one sweep per parent of "the times fewer than
+    two are open" answers every tail by bisection; replaying per tail cost 0.8 s at 2,000 bindings x 100 tails
+    (performance gate round 3).
   - Both rules assume a row is on disk by the time a hook sees the binding that closed after it; a write lag of a
     fraction of a second after 30 idle minutes is the same accepted risk as `STOP_SLACK_SECONDS`.
 - **Write reserve.** The time guard reserves the closing run-record write in proportion to its size:
