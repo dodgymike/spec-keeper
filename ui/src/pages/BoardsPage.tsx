@@ -41,6 +41,11 @@
  * (`POST .../sprints/{key}/start` with `If-Match`). Close is SPRINT-9: the
  * header takes an `onClose` hook, not passed until that route exists.
  *
+ * New sprint / Edit sprint (SPRINT-22): a writer gets "New sprint" in the
+ * header and "Edit sprint" on an iteration's header (`PlanFormDialog`). A new
+ * sprint is chosen at once, and its header offers Start (saying first when
+ * another sprint holds the single active slot).
+ *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
  * no `dangerouslySetInnerHTML` (CSP).
@@ -65,7 +70,10 @@ import { NewTaskDialog } from "../components/NewTaskDialog";
 import { AdvisoryNotice, advisorySpeech } from "../components/AdvisoryNotice";
 import { useSprintList, useSprints } from "../hooks/useSprints";
 import { SprintHeader } from "../components/SprintHeader";
-import { closeSprint, getSprint, sprintOf, startSprint, type Sprint } from "../api/sprints";
+import { closeSprint, createSprint, getSprint, sprintOf, startSprint, updateSprint, type Sprint } from "../api/sprints";
+import { PlanFormDialog } from "../components/PlanFormDialog";
+import { useMilestoneOptions } from "../hooks/useMilestoneOptions";
+import { sprintSpec } from "../lib/planForm";
 import {
   SPRINT_PARAM,
   closeFailure,
@@ -351,6 +359,23 @@ export function BoardsPage() {
   const { choices: sprints, reloadSprints } = useSprints(slug, reload);
   // SPRINT-18: every sprint (the picker and the header).
   const sprintList = useSprintList(slug, reload);
+  // SPRINT-22: the open New/Edit sprint form (edit: the sprint as read), and the sprint this page just created.
+  const [sprintForm, setSprintForm] = useState<{ sprint?: Sprint } | null>(null);
+  const [justCreatedSprint, setJustCreatedSprint] = useState<string | null>(null);
+  const [focusSprintTrigger, setFocusSprintTrigger] = useState<string | null>(null);
+  const newSprintButtonRef = useRef<HTMLButtonElement>(null);
+  const milestoneOptions = useMilestoneOptions(slug, sprintForm !== null);
+  useEffect(() => {
+    setSprintForm(null);
+    setJustCreatedSprint(null);
+  }, [slug]);
+  useEffect(() => {
+    if (focusSprintTrigger === null) return;
+    // Back to what opened the form: Edit sprint, else New sprint, else the heading (never <body>).
+    const edit = focusSprintTrigger ? document.querySelector<HTMLElement>(`[data-sprint-edit="${CSS.escape(focusSprintTrigger)}"]`) : null;
+    (edit ?? newSprintButtonRef.current ?? document.querySelector<HTMLElement>(".boards-page__title"))?.focus();
+    setFocusSprintTrigger(null);
+  }, [focusSprintTrigger]);
   const [createdNote, setCreatedNote] = useState<{ subject: string; advisories: ReadonlyArray<Advisory> } | null>(null);
   useEffect(() => setCreatedNote(null), [slug]);
   // BOARDUI-11: the open "New task" form; `before`/`since` let a lost answer be checked (findCreatedTask).
@@ -1068,6 +1093,27 @@ export function BoardsPage() {
     },
     [slug, replaceSprint, reloadSprints, reloadSprintList, refresh],
   );
+  // --- sprint create / edit (SPRINT-22) ----------------------------------------
+  const { add: addSprintToList } = sprintList;
+  const onSprintSaved = useCallback(
+    (saved: Sprint, created: boolean) => {
+      setSprintForm(null);
+      if (created) addSprintToList(saved, slug);
+      else replaceSprint(saved);
+      // The pickers' open list and the server's order.
+      reloadSprints();
+      reloadSprintList();
+      if (created) {
+        setJustCreatedSprint(saved.key);
+        updateParams((p) => p.set(SPRINT_PARAM, saved.key));
+      } else {
+        announce(`Sprint ${saved.key} saved.`);
+        setFocusSprintTrigger(saved.key);
+      }
+    },
+    [slug, addSprintToList, replaceSprint, reloadSprints, reloadSprintList, updateParams, announce],
+  );
+
   const unfinishedHere =
     state.status === "ready" && sprintParam !== null && state.sprint === sprintParam
       ? state.tasks.filter((t) => t.status !== "done" && t.status !== "cancelled" && t.status !== "superseded").length
@@ -1087,6 +1133,11 @@ export function BoardsPage() {
           {canWrite && state.status === "ready" && (
             <button ref={newTaskButtonRef} type="button" className="boards-page__button boards-page__button--primary" onClick={openNewTask}>
               New task
+            </button>
+          )}
+          {canWrite && (
+            <button ref={newSprintButtonRef} type="button" className="boards-page__button" onClick={() => setSprintForm({})}>
+              New sprint
             </button>
           )}
           {lastUpdated !== null && (
@@ -1126,6 +1177,8 @@ export function BoardsPage() {
         onSelect={(key) => updateParams((p) => (key ? p.set(SPRINT_PARAM, key) : p.delete(SPRINT_PARAM)))}
         onStart={canWrite ? onStartSprint : undefined}
         onClose={canWrite ? onCloseSprint : undefined}
+        onEdit={canWrite ? (sprint) => setSprintForm({ sprint }) : undefined}
+        justCreated={justCreatedSprint}
         milestoneHref={(key) => `/projects/${encodeURIComponent(slug)}/milestones?milestone=${encodeURIComponent(key)}`}
         // Unknown (null: a target is then always required) when the board is capped at TASK_FETCH_LIMIT rows, or
         // filtered by `?client=` (it lists only that client's tasks, so "none unfinished here" proves nothing).
@@ -1224,6 +1277,41 @@ export function BoardsPage() {
             setFocusNewTask(true);
           }}
           onRecovery={onNewTaskRecovery}
+        />
+      )}
+
+      {sprintForm && (
+        <PlanFormDialog
+          key={sprintForm.sprint?.key ?? "__new_sprint__"}
+          spec={sprintSpec}
+          item={sprintForm.sprint}
+          existingKeys={(sprintList.sprints ?? []).map((x) => x.key)}
+          create={(body) => createSprint(slug, body)}
+          update={(seen, patch) => updateSprint(slug, seen, patch)}
+          reload={(key) => getSprint(slug, key)}
+          options={{
+            milestone:
+              milestoneOptions.options.status === "ready"
+                ? {
+                    ...milestoneOptions.options,
+                    whenEmpty: (
+                      <>
+                        No open milestones. A sprint needs one:{" "}
+                        <Link to={`/projects/${encodeURIComponent(slug)}/milestones`}>create a milestone first</Link>.
+                      </>
+                    ),
+                  }
+                : milestoneOptions.options,
+          }}
+          onReloadOptions={milestoneOptions.reload}
+          createNote="New sprints start planned. Nothing happens on their dates: you start and close them."
+          onDone={onSprintSaved}
+          onCancel={() => {
+            const key = sprintForm.sprint?.key ?? "";
+            setSprintForm(null);
+            setFocusSprintTrigger(key);
+          }}
+          onReadOnly={() => setForcedReadOnly(true)}
         />
       )}
 

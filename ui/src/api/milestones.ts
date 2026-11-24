@@ -14,6 +14,7 @@
  */
 import { ApiError, requestWithHeaders } from "./client";
 import { nextLink, safeNextPath } from "./sprints";
+import { ifMatchFor, writeJson } from "./tasksWrite";
 
 /** `app/schemas.py` `MilestoneOut`. */
 export interface Milestone {
@@ -142,4 +143,42 @@ export async function getMilestoneProgress(slug: string, key: string): Promise<M
   const { data } = await requestWithHeaders<unknown>(`/api/v1/projects/${segment(slug)}/milestones/${segment(key)}/progress`);
   if (!isMilestoneProgress(data)) throw new ApiError(200, "Malformed progress response.", undefined);
   return data;
+}
+
+/** `POST .../milestones` body (`app/schemas.py` `MilestoneIn`); the dashboard never sends `state` on create. */
+export interface MilestoneCreateBody {
+  key: string;
+  title: string;
+  description?: string;
+  due_date?: string;
+}
+
+/** `PATCH .../milestones/{key}` body (`MilestonePatch`): any other field is 422. */
+export interface MilestonePatchBody {
+  title?: string;
+  description?: string | null;
+  due_date?: string | null;
+  state?: "open" | "closed";
+}
+
+/** `GET .../milestones/{key}`. */
+export async function getMilestone(slug: string, key: string): Promise<Milestone> {
+  const { data } = await requestWithHeaders<Milestone>(`/api/v1/projects/${segment(slug)}/milestones/${segment(key)}`);
+  return data;
+}
+
+/** `POST .../milestones` (SPRINT-22): 201; a duplicate key is a 409 with the numeric `code`. */
+export async function createMilestone(slug: string, body: MilestoneCreateBody): Promise<Milestone> {
+  return writeJson<Milestone>("POST", `/api/v1/projects/${segment(slug)}/milestones`, body);
+}
+
+/**
+ * `PATCH .../milestones/{key}` (SPRINT-22) with `If-Match` from the version
+ * read, ALWAYS (without it the server skips the check). 412 stale; 409
+ * `milestone_has_open_sprints` when closing a milestone a planned, active or
+ * closing sprint still targets.
+ */
+export async function updateMilestone(slug: string, seen: Pick<Milestone, "key" | "version">, patch: MilestonePatchBody): Promise<Milestone> {
+  const path = `/api/v1/projects/${segment(slug)}/milestones/${segment(seen.key)}`;
+  return writeJson<Milestone>("PATCH", path, patch, ifMatchFor(seen.version));
 }

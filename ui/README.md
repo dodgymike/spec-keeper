@@ -186,7 +186,20 @@ URL so it survives reload and can be shared:
   A 429 says the count is rate-limited and to reload the page in a minute (no
   retry button); a 503 offers "Try again"; a malformed answer is never shown.
   If the tasks fail to load, the cards show no counts (never a false "No
-  tasks") and an alert offers "Try again". Read access is enough.
+  tasks") and an alert offers "Try again". Read access is enough to see all of
+  this.
+  Writing (SPRINT-22): a writer also gets "New milestone" in the page header
+  (key, title, due date, description) and, on each card, "Edit" plus "Close
+  milestone…" / "Reopen milestone…" (a confirmed `PATCH` of `state`; a 409
+  `milestone_has_open_sprints` names the planned, active or closing sprints that
+  block closing). On an open milestone the card also has "New sprint" with that
+  milestone preselected; after a sprint is created a notice explains that only
+  one sprint can be active and links "Start <key> on the sprint board" (or
+  "Open <key> on the sprint board" while another sprint is active).
+  The forms are one dialog (`src/components/PlanFormDialog.tsx`, rules and
+  messages in `src/lib/planForm.ts`) shared with the sprint board; how they
+  save is described under "Sprint picker and header" below. A reader never sees
+  these controls.
 - **Client** (CLIENT-8, read-only): when the project has a client, the header
   shows "Client: <name>" under the slug. An epic card whose epic has a client
   shows it under the title with where it comes from: "Set on this epic" (the
@@ -371,6 +384,31 @@ planned sprint. It asks first ("Start <key>? It becomes the active sprint. …";
 "View <key>" button. A 412, a `sprint_not_planned` or a lost answer re-reads
 the sprint, and the message follows its state now. A reader gets the picker and
 header but no Start or Close.
+
+New and edit (SPRINT-22). A writer gets "New sprint" in the board header and
+"Edit sprint" on an iteration's header (never on the backlog). One dialog
+(`src/components/PlanFormDialog.tsx`, pure rules in `src/lib/planForm.ts`) serves
+New/Edit sprint and New/Edit milestone, on the epic form's pattern. Sprint
+fields: key, name, milestone (open milestones only), start and end date, goal.
+Create writes at once ("Create sprint"; `POST /projects/{slug}/sprints`).
+Edit goes "Review changes" (lists each change) then "Save changes", a `PATCH`
+with `If-Match` from the version read. A 412 re-reads the item, keeps the
+user's edits and shows "Now saved: <value>" under each field both writers
+changed; a lost answer is settled by a re-read that compares every field sent
+before saying whether it landed. Rules shown in the form: the keys `backlog`,
+`none` and `active` are reserved (any case) and a key can't change later; dates
+can be edited only while the sprint is planned or active, the milestone only
+while planned (otherwise the field is read-only and says why). Server refusals
+are mapped to copy: 409 `sprint_not_open`, `sprint_not_planned`,
+`sprint_is_backlog`, `milestone_closed`, and 422 (end before start, reserved
+key, unknown field). An edge-firewall 403 (non-JSON) says to edit the text; a
+permission 403 says you have no write access. Dates are `YYYY-MM-DD` calendar
+days, sent as typed and shown in UTC so they never shift with the browser's
+time zone. A new sprint is selected at once; its header announces it and moves
+focus to "Start sprint". A planned sprint's header says when another sprint is
+already active (the `sprint_active_exists` case) before Start is tried. The
+Milestones page opens the same dialog for milestones (key, title, due date,
+description; the key is create-only).
 
 Close (SPRINT-9 server, SPRINT-18 board). A writer gets "Close sprint…" on an
 active sprint, and "Finish closing…" on one left `closing`. It asks first
@@ -1310,6 +1348,9 @@ Milestones (SPRINT-19) live in `src/api/milestones.ts`: `listMilestones(slug)`
 (follows the `Link` header like `listSprints`) and `getMilestoneProgress(slug, key)`
 (the server's count: costly and rate-limited, so the Milestones page calls it
 at most once per milestone per page load; a body of the wrong shape is refused).
+SPRINT-22 adds `getMilestone(slug, key)`, `createMilestone(slug, body)` and
+`updateMilestone(slug, {key, version}, patch)` (sends `If-Match`; `patch` may
+carry `state` to close or reopen).
 
 Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:
 `setTaskStatus(slug, task, status, note?, { reopen? })`, `releaseTask(slug, task, resetTo?)`,
@@ -1339,6 +1380,8 @@ from the sprint's `version` and no body (SPRINT-18). `closeSprint(slug,
 sprint, carryOverTo?)` posts `.../sprints/{key}/close` with `If-Match` and
 `{"carry_over_to"}` (no body when `carryOverTo` is omitted); `sprintOf(result)`
 strips a close answer's per-request counts to leave the `Sprint` to store.
+`createSprint(slug, body)` (no `If-Match`: nothing to match yet) and
+`updateSprint(slug, {key, version}, patch)` (always `If-Match`) write a sprint (SPRINT-22).
 `writeJson`
 in `tasksWrite.ts` now supports `DELETE` with no body, and strips a 2xx
 response's `advisories` from the record (see `src/lib/advisories.ts`).
