@@ -16012,3 +16012,52 @@ project to `enforced` may still need `reconcile_epic_markers.py --apply` first, 
   `2f3aaf19-2746-430c-9319-0021c2af53be` (P2, keyset cursor), CCPLUGIN-48 `422a0759-6baf-4bf3-8ae3-b62a348dbbbb` (P2 infra,
   alarms on the read path), CCPLUGIN-49 `35b35d0b-cc94-4215-8032-255b461fcab2` (P3, small hardening items).
 - Code only: not merged to `main`, not deployed. CCPLUGIN-39 not started (see the report).
+
+## 2026-11-24 — feature-runner: SPRINT-22 UI to create and edit milestones and sprints (task 0c5f0cdc-a0e8-4d8c-9405-f6b629976682)
+
+- **Task:** filed by spec-keeper in epic SPRINT (key from reservation `task-key-SPRINT` = 22), claimed by
+  `feature-runner` via `claim-next` (epic SPRINT, component ui). Restated: give writers a dashboard way to create and
+  edit milestones (close/reopen included) and sprints, on the milestones page and the sprint board, UI only.
+- **Branch / base:** `feature/sprint-create-ui`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-create-ui`, base
+  `main@34df011` (main did not move during the task). Commits `5e1fa1e` (feature), `dc9e0bc` (gate round-1 fixes),
+  then this close-out commit. Pre-flight passed before each commit.
+- **What changed (ui/ only):** `src/lib/planForm.ts` (pure specs, server lock rules, reserved keys
+  backlog/none/active, UTC-safe dates, failure copy); `src/components/PlanFormDialog.tsx` (one dialog, BOARDUI-13
+  pattern: create at once, edit Review → Save with If-Match, 412 rebase with "Now saved", lost answer settled by a
+  re-read); `src/hooks/useMilestoneOptions.ts`; `src/hooks/useSprints.ts` (slug-guarded `add`); API helpers
+  `createMilestone`/`updateMilestone`/`getMilestone`, `createSprint`/`updateSprint`; `MilestonesPage` (New milestone,
+  Edit, Close/Reopen, New sprint per open milestone, start offer); `BoardsPage` + `SprintHeader` (New sprint, Edit
+  sprint, new sprint selected with focus on Start, active-slot hint); `BoardsPage.css` buttons 44px.
+- **Tests (proof):**
+  - Container, whole repo mounted (`node:20-slim`, `-v <worktree>:/repo -w /repo/ui`, own uid): `npx vitest run`
+    **68 files, 1245 passed**; `npx tsc --noEmit` exit 0; `npx vite build` OK (at `dc9e0bc`).
+  - Headless Chromium over CDP against a same-origin mock of the contract serving the production CSP header, per-run
+    HTTP + CDP ports (harness outside the repo: `/mnt/sdb4/claude-tmp/sprint-create-ui-browser`, `FLOW=flow22.mjs
+    ./run.sh`): **flow22 81/81** (dialogs at 375/768/1280 light+dark, focus, validation, half-typed date, 409/412/422,
+    WAF vs permission 403, lost answers landed and not landed, locks, UTC−8 and UTC+14 dates, padded-text no-op
+    PATCH, zero CSP violations); regressions **flow18 64/64**, **flow19 30/30**. Reviewer re-ran flow22 81/81
+    independently under load.
+- **Gates (all spawned as independent agents; each CHANGES-REQUESTED re-verified by the same gate):**
+  - reviewer: r1 CHANGES-REQUESTED on `5e1fa1e` (P1 untouched padded fields re-sent on every PATCH; P2 sprint-list
+    upsert could leak another project's sprint after a project switch; P3s) → fixed in `dc9e0bc` → **r2 APPROVE,
+    all findings VERIFIED**.
+  - security: r1 **APPROVE** on `5e1fa1e` with two P2 notes (lost create claimed only at version 1; neutral copy) →
+    applied in `dc9e0bc` → **r2 APPROVE**, both confirmed, no new risk.
+  - ui-reviewer: r1 CHANGES-REQUESTED on `5e1fa1e` (P1 focus to `<body>` after a 403; P1 half-typed native date sent
+    as "no date"; P2 locked select, busy focus, 36px button, primary-styled actions known to be refused; copy table)
+    → fixed in `dc9e0bc` (one accepted deviation: the post-create link says "Start <key>" when nothing else is active,
+    "Open <key>" otherwise) → **r2 APPROVE, all findings VERIFIED**.
+  - Final code `dc9e0bc` is the sha every gate approved; this close-out commit touches only `AGENT_LOG.md`.
+- **Consumer surface:** `ui/README.md`
+  - existing bullet "- **Milestones** (SPRINT-19)" (line 168): added under it (line 191) "Writing (SPRINT-22): a writer
+    also gets "New milestone" in the page header";
+  - existing paragraph "Sprint picker and header (SPRINT-18)" (line 376): added (line 388) "New and edit (SPRINT-22). A
+    writer gets "New sprint" in the board header and";
+  - existing API paragraphs for `src/api/milestones.ts` (line 1351, "SPRINT-22 adds `getMilestone(slug, key)`…") and
+    `src/api/sprints.ts` (line 1383, "`createSprint(slug, body)` (no `If-Match`…").
+- **Decisions:** none new (follows BOARDUI-13's dialog pattern and the published contract).
+- **Reserved:** `task-key-SPRINT` 22 (this task), 23 and 24 (follow-ups). No migration.
+- **Follow-ups filed:** SPRINT-23 `8251e7c9-02a1-465d-b717-af31d4048450` (P3, pre-existing: milestones page `today()`
+  is the UTC day); SPRINT-24 `02fe11b2-7a20-4fbf-8f04-a6d49038566f` (P3, non-blocking gate polish: start-refusal copy,
+  heading focus ring, narrow milestone option label, shared active-slot predicate).
+- Code only: not merged to `main`, not deployed.
