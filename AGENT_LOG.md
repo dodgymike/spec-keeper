@@ -15911,3 +15911,35 @@ project to `enforced` may still need `reconcile_epic_markers.py --apply` first, 
   nit for CCPLUGIN-40: assert the segment list is non-empty in
   `test_every_kept_segment_keeps_its_own_resume_time_past_the_fold`.
 - Code only: not merged to main, not deployed. CCPLUGIN-12/13 not started.
+
+## 2026-11-24 — feature-runner: TELEM-4 deterministic money assertion in the model-prices replay test (task 5d24bbf7-a167-4e85-8e56-b32af383f69e)
+
+- **Branch** `agent/telem-4-flaky-5d24bbf7`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-12` (this close-out
+  commit from `/mnt/sdb4/claude-tmp/worktrees/ccplugin-12-t4`), stacked on `agent/ccplugin-9-hooks-563ca0b3` @
+  `36ccb75` (CCPLUGIN-9 not yet on `main`; `main` @ `ce56244` is its ancestor). Commits: `e678420` (fix), `e635709`
+  (gate round 1 fix). Never rebased.
+- **Change:** `tests/test_model_prices_post.py::test_a_replay_through_storage_with_the_http_serializer_withholds_money`
+  asserted the substring `"100"` never occurs in a stringified replay body that holds random UUIDs (flaky: seen in the
+  CCPLUGIN-9 full run). It now walks the body structurally: no money key (`currency`, `per_mtok_minor`,
+  `per_request_minor`) at any depth, with JSON-encoded string leaves decoded and walked; the posted amount 139 absent
+  as an int or float leaf and as a whole number in the body text (a regex no hex run can match); `"USD"` absent from
+  the body text (a uuid4 is hex, so that substring check was never the flaky half). Test-only.
+- **Chain:** spec-keeper moved TELEM-4 todo → in_progress (owner `feature-runner`, owner PATCH); feature-runner
+  implemented; reviewer and security gated (both required by the brief). No documentation gate: no consumer-facing
+  surface (a test assertion only).
+- **Gate verdicts (final sha `e635709`):**
+  - reviewer: r1 CHANGES-REQUESTED `e678420` (dropping the `"USD"` substring check lost coverage: a `"139 USD"`
+    label leak passed; the amount checked only as an int leaf); **r2 APPROVED `e635709`** (label mutation now fails;
+    fuzzed 500,000 synthetic bodies, 0 false hits; the file passed 4 times on both backends).
+  - security: r1 CHANGES-REQUESTED `e678420` (P1 currency tripwire weaker: money in a JSON string, "USD" in a longer
+    string or as a key; P2 amount int-only); **r2 APPROVED `e635709`** (7 mutants, every one fails on both backends;
+    informational P2: a JSON string with leading whitespace is not decoded; not taken).
+- **Mutation checks** (archive copies, never the worktree): no-op `withhold_money` fails it; `amt: 139` under a renamed
+  key fails it; `label = "139 USD"` and a JSON-encoded `per_mtok_minor` string fail it (2 failed each, both backends).
+- **Tests:** `tests/test_model_prices_post.py` 73 passed, 2 skipped (both backends). Full suite, unsharded, both
+  backends (own Postgres `cc12-pg` :55912 per-run database, own DynamoDB Local `cc12-ddb2` `-inMemory -sharedDb`
+  :8913, 3-hour cap) on `e635709`: **8224 passed, 464 skipped, 0 failed** (1:03:24). A full run on `e678420` was
+  stopped when the gates superseded it.
+- **Consumer surface:** none. A test assertion changed; no route, field, status code, parameter or flag.
+- **Reserved:** nothing. No migration.
+- Code only: not merged to `main`, not deployed.
