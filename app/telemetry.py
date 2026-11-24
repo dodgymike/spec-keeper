@@ -101,9 +101,13 @@ def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> l
     (``skip``): the skipped runs are never read (performance gate). Filtered,
     every run is read and tested in order. The epic filter first checks the
     epic exists (an unknown one is an empty page after one read, never a scan),
-    then looks each task up once per request, at least 100 unseen tasks per
-    lookup (rows are held until then, so the order is unchanged)."""
-    from .storage.errors import NotFound
+    then looks each task up once per request: rows are held until 100 unseen
+    tasks, one chunk of rows, or enough rows to fill the page, whichever comes
+    first, so the page ends as soon as it is full however few tasks the runs
+    name; and a refusal from the stream (the bound, the deadline) first tests
+    the rows already held (reviewer, reliability and data-reviewer round 3).
+    The order is unchanged."""
+    from .storage.errors import BackendUnavailable, NotFound, RunReadTooLarge
     filtered = f.agent is not None or f.model is not None or f.epic is not None
     skip = 0 if filtered else offset
     want = limit + 1 + (offset - skip)
@@ -112,8 +116,9 @@ def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> l
                                      chunk=chunk, omit=AR.LIST_OMIT,
                                      max_rows=MAX_RUNS_READ, skip=skip)  # resolves the project
     if f.epic is not None:
+        AR.check_deadline()
         try:
-            storage.get_epic(slug, f.epic)
+            storage.get_epic(slug, f.epic, consistent=True)  # parity: Postgres always is
         except NotFound:
             return []
     epics: dict = {}
@@ -121,7 +126,8 @@ def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> l
     held: list = []
 
     def drain() -> bool:
-        unseen = {r["task_id"] for r in held if r["task_id"] and r["task_id"] not in epics}
+        unseen = ({r["task_id"] for r in held if r["task_id"] and r["task_id"] not in epics}
+                  if f.epic is not None else ())   # no epic filter: never a task lookup
         if unseen:
             found = storage.agent_run_task_epics(slug, unseen, check_project=False)
             epics.update({t: found.get(t) for t in unseen})
@@ -133,10 +139,22 @@ def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> l
         held.clear()
         return False
 
-    for rows in stream:
+    pulls = iter(stream)
+    while True:
+        try:
+            rows = next(pulls)
+        except StopIteration:
+            break
+        except (RunReadTooLarge, BackendUnavailable):
+            # The adapter yields every in-bound row before refusing: the rows
+            # held may already fill the page (data-reviewer round 3).
+            if drain():
+                return matched[offset - skip:]
+            raise
         held.extend(rows)
-        if f.epic is not None and len({r["task_id"] for r in held if r["task_id"]
-                                        and r["task_id"] not in epics}) < EPIC_BATCH:
+        if (f.epic is not None and len(held) < CHUNK and len(matched) + len(held) < want
+                and len({r["task_id"] for r in held
+                         if r["task_id"] and r["task_id"] not in epics}) < EPIC_BATCH):
             continue
         if drain():
             return matched[offset - skip:]

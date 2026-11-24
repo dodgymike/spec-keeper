@@ -6522,7 +6522,15 @@ project. Existing settings migrate so nothing visible changes.
     - An unfiltered list skips `offset` at the index (`skip`), so skipped runs are never read.
     - DynamoDB reads pointers 1,000 per Query, and runs at most 100 per BatchGetItem, as the consumer
       needs them.
-    - The epic filter looks each task up once per request.
+    - The epic filter checks that the epic exists first, so an unknown one is an empty page after one
+      read (a consistent read, for parity). It then looks each task up once per request, holding rows
+      until 100 unseen tasks, one chunk of rows, or enough rows to fill the page, whichever comes first.
+      A refusal from the stream (the bound, the deadline) first tests the rows already held. So the page
+      ends as soon as it is full, however few tasks the runs name: reviewer, reliability and
+      data-reviewer caught an earlier cut that held rows until 100 tasks, read to the bound, and so
+      turned a served page into a 422. A list with no epic filter never looks tasks up.
+    - DynamoDB reads run items through the PLAIN client and converts only the run item's types inline
+      (`dynamo._wire_item`), skipping the resource layer's per-attribute deserialiser.
     - The summary reads only the ten fields it aggregates (`agent_runs.SUMMARY_READ`), because the
       parse cost scales with the attribute count.
     - The summary body is encoded once, and the same bytes are measured and sent.

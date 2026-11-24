@@ -482,6 +482,26 @@ def _pyify(v):
     return v
 
 
+def _wire_value(v: dict):
+    """One low-level (wire-format) attribute value as plain Python: the run
+    item's types (S, N, BOOL, NULL) inline, anything else through the
+    TypeDeserializer; a number is an int when integral (as ``_pyify``)."""
+    if "S" in v:
+        return v["S"]
+    if "N" in v:
+        n = v["N"]
+        return int(n) if n.lstrip("-").isdigit() else _pyify(_deser.deserialize(v))
+    if "BOOL" in v:
+        return v["BOOL"]
+    if "NULL" in v:
+        return None
+    return _pyify(_deser.deserialize(v))
+
+
+def _wire_item(raw: dict) -> dict:
+    return {k: _wire_value(v) for k, v in raw.items()}
+
+
 def _strip_none(item: dict) -> dict:
     return {k: v for k, v in item.items() if v is not None}
 
@@ -10521,10 +10541,12 @@ class DynamoBackend:
 
     # ----- agent-run reads (CCPLUGIN-12/13) ------------------------------ #
     @staticmethod
-    def _run_item_view(it) -> dict:
+    def _run_item_view(it, *, native: bool = False) -> dict:
         """A ``get_agent_run`` dict off a RUN# item (JSON fields parsed); an
-        attribute left out by a projection reads as None."""
-        it = _pyify(it)
+        attribute left out by a projection reads as None. ``native``: the item
+        is already plain Python (``_wire_item``), so ``_pyify`` is skipped."""
+        if not native:
+            it = _pyify(it)
         out = {f: it.get(f) for f in AR.READ_FIELDS}
         for f in AR.JSON_FIELDS:
             if out.get(f) is not None:
@@ -10537,7 +10559,10 @@ class DynamoBackend:
     def _batch_get_run_items(self, slug: str, run_ids, *, projection=None) -> dict:
         """ConsistentRead BatchGetItem of RUN# items by id, chunks of 100, a
         bounded jittered retry of UnprocessedKeys then a retryable 503.
-        ``projection``: attribute names to read (aliased). -> {run_id: item}."""
+        ``projection``: attribute names to read (aliased). -> {run_id: item},
+        items as PLAIN Python (``_wire_item``): the low-level client, so the
+        resource layer's per-attribute TypeDeserializer pass is skipped
+        (performance gate: deserialisation dominated the summary)."""
         spec = {"ConsistentRead": True}
         if projection:
             names = {f"#p{i}": a for i, a in enumerate(projection)}
@@ -10546,8 +10571,10 @@ class DynamoBackend:
         out = {}
         ids = list(dict.fromkeys(run_ids))
         slept = 0.0
+        client = self._client  # the plain client: the resource's own injects (de)serialisers
+        pk = {"S": K.pk(slug)}
         for i in range(0, len(ids), 100):
-            pending = [{"PK": K.pk(slug), "SK": K.run_sk(r)} for r in ids[i:i + 100]]
+            pending = [{"PK": pk, "SK": {"S": K.run_sk(r)}} for r in ids[i:i + 100]]
             for attempt in range(5):
                 if attempt:
                     pause = random.uniform(0, min(1.0, 0.05 * 2 ** attempt))
@@ -10557,11 +10584,12 @@ class DynamoBackend:
                     slept += pause
                 AR.check_deadline()
                 try:
-                    resp = self._resource.batch_get_item(RequestItems={
+                    resp = client.batch_get_item(RequestItems={
                         self.table_name: {"Keys": pending, **spec}})
                 except (ClientError, BotoCoreError) as exc:  # pragma: no cover
                     raise BackendUnavailable(type(exc).__name__) from None
-                for it in resp.get("Responses", {}).get(self.table_name, []):
+                for raw in resp.get("Responses", {}).get(self.table_name, []):
+                    it = _wire_item(raw)
                     out[it["run_id"]] = it
                 pending = (resp.get("UnprocessedKeys", {})
                            .get(self.table_name, {}).get("Keys", []))
@@ -10642,7 +10670,7 @@ class DynamoBackend:
                 it = items.get(p["run_id"])
                 if it is None or it.get("project_public_id") != ppid:
                     continue
-                v = self._run_item_view(it)
+                v = self._run_item_view(it, native=True)
                 # Belt and braces: the shared order and range, exactly.
                 if start is not None and v["started_at"] < start:
                     continue

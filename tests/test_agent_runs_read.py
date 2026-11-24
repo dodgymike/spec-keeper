@@ -583,3 +583,52 @@ def test_an_unknown_epic_is_an_empty_page_without_reading_runs(app, client, proj
     r = client.get(RUNS + "?epic=NOPE")
     assert _ok(r) == [] and r.headers["X-Has-More"] == "false"
     assert calls["n"] == 0
+
+
+def test_an_epic_naming_few_tasks_still_ends_its_page_early(app, client, project, monkeypatch):
+    """Reviewer and reliability round 3: the epic lookup is batched, but a page that is
+    full must not wait for 100 distinct tasks (here: one task) and read to the bound."""
+    t = _now() - timedelta(hours=4)
+    _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E1", "title": "E"}), 201)
+    task = _ok(client.post("/api/v1/projects/demo/tasks",
+                           json={"title": "T", "epic_key": "E1"}), 201)["public_id"]
+    ids = [_post(client, _run(t + timedelta(minutes=i), task_id=task)) for i in range(15)]
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 10)
+    monkeypatch.setattr(TM, "CHUNK", 4)
+    r = client.get(RUNS + "?epic=E1&limit=2")
+    assert [x["run_id"] for x in _ok(r)] == [ids[14], ids[13]]
+    assert r.headers["X-Has-More"] == "true"
+
+
+def test_a_list_without_an_epic_filter_never_looks_tasks_up(app, client, project, monkeypatch):
+    """Performance round 3 P1-1: only the epic filter needs task epics."""
+    t = _now() - timedelta(hours=4)
+    task = _ok(client.post("/api/v1/projects/demo/tasks", json={"title": "T"}), 201)["public_id"]
+    for i in range(4):
+        _post(client, _run(t + timedelta(minutes=i), task_id=task, agent_label="security"))
+    calls = []
+    monkeypatch.setattr(app.storage, "agent_run_task_epics",
+                        lambda *a, **kw: calls.append(1) or {})
+    for q in ("", "?limit=2", "?agent=security", "?agent=nobody", "?model=claude-opus-5-5",
+              "?offset=2"):
+        _ok(client.get(RUNS + q))
+    assert calls == []
+
+
+@pytest.mark.parametrize("chunk", [1000, 4])
+def test_an_epic_page_the_bound_cuts_short_is_still_served(app, client, project, monkeypatch, chunk):
+    """Data-reviewer round 3: 8 runs of one epic task, a bound of 6, limit=1: the page is
+    full within the bound, so it is a 200 whatever the chunk, never too_many_runs."""
+    t = _now() - timedelta(hours=4)
+    _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E1", "title": "E"}), 201)
+    task = _ok(client.post("/api/v1/projects/demo/tasks",
+                           json={"title": "T", "epic_key": "E1"}), 201)["public_id"]
+    ids = [_post(client, _run(t + timedelta(minutes=i), task_id=task)) for i in range(8)]
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 6)
+    monkeypatch.setattr(TM, "CHUNK", chunk)
+    r = client.get(RUNS + "?epic=E1&limit=1")
+    assert [x["run_id"] for x in _ok(r)] == [ids[7]] and r.headers["X-Has-More"] == "true"
+    # A page the bound really cuts short is still the 422, never a partial page.
+    _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E2", "title": "E"}), 201)
+    r = client.get(RUNS + "?epic=E2&limit=1")
+    assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
