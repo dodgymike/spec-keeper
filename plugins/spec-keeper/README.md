@@ -85,17 +85,42 @@ saved = state.to_json()                       # persist between hook calls
 
 # In a hook, use the persisted-state entry point instead (CCPLUGIN-27):
 from speckeeper.transcript import mark_reported, update_state
-state = update_state(state_path, transcript_path, deadline_at=watchdog_at)  # None: nothing new, skip it all
+state = update_state(state_path, transcript_path, deadline_at=watchdog_at,  # None: nothing new, skip it all
+                     priority=[run_transcript_path, transcript_path])        # these files always get a slot
 if state is not None:
-    spool(state.summarize(since=parse_timestamp(bound_at)))
-    mark_reported(state_path, state)          # only now does a call with nothing new become the fast path
+    # Summarise THIS run's file only: summarising every file restores every shard (CCPLUGIN-28).
+    # Not [run_transcript_path, transcript_path]: that would count main's usage and time inside a subagent's run.
+    try:
+        summary = state.summarize(since=parse_timestamp(bound_at), paths=[run_transcript_path])  # usage, errors, time
+        humans = state.human([transcript_path], since=parse_timestamp(bound_at), until=None)   # prompts every open run counts
+        seq = state.consumed(run_transcript_path)   # take summary and seq from the SAME SessionState
+    except OSError:
+        ...                                         # handle it like an update_state error: spool nothing
+    else:
+        spool(summary, humans, seq)
+        mark_reported(state_path, state)      # only now does a call with nothing new become the fast path
 ```
 
-- **`update_state(state_path, main_transcript_path, budget=None, seconds=1.5, force=False, deadline_at=None)`**
+- **`update_state(state_path, main_transcript_path, budget=None, seconds=1.5, force=False, deadline_at=None, priority=None)`**
   is what a hook calls (CCPLUGIN-27). It returns `None` on the **stat-only fast path**: the `<state_path>.stat`
   sidecar holds `[size, mtime_ns, inode, ctime_ns]` for the main transcript and every `subagents/agent-*.jsonl`,
   plus the state file's own, and when every one matches nothing is restored, parsed, summarised or written.
-  Otherwise it restores the state, parses, writes the state, and returns it.
+  Otherwise it restores the shards of the files that grew, parses, writes them and the index, and returns a
+  `SessionState` (CCPLUGIN-28; see `summarize`/`merged` below). It also exposes `paths`, `known_paths()` and
+  `io_errors`. `priority=None` names the paths that take the first of the `MAX_SHARDS_PER_CALL` slots after a
+  deferred file; it defaults to the main transcript, and a hook passes its own run file, so a catch-up backlog
+  never freezes the files the hook is about to report.
+  - **The state is sharded per transcript file (CCPLUGIN-28).** `state_path` is a small index (per-file offset
+    hint, skip-scan position, deferred and waiting flags, a call counter). Each transcript's facts are a
+    `TranscriptState` in `<state_path>.shards/<sha256(path)[:40]>.json`. A call restores and rewrites only the
+    shards of files whose size moved, at most `MAX_SHARDS_PER_CALL` (16). The rest wait their turn oldest-first
+    and the call reports not done, so call again on the next hook. A shard's own offset is authoritative and the
+    index is a hint. A lost, corrupt or foreign shard (one holding another file's offsets) re-reads that file
+    from 0. A pre-sharding single-file state is read as a fresh index. The index also keeps `seen` (the size at
+    which each shard last reached a consumable end, so a file with a partial last line stops re-entering the work
+    set) and a copy of each file's human prompts (so `SessionState.human` restores no shard). A shard found behind
+    its index is healed: the index entry is lowered under the lock if the index is unchanged, and that result
+    cannot arm the fast path (`mark_reported` returns `False`).
   - **`mark_reported(state_path, state)` arms the fast path.** Call it after summarising and spooling the result.
     Until then, the next call does the full work again and returns the state, so a hook killed between the parse
     and its spool loses nothing. It writes nothing (and returns `False`) when the parse did not reach every file's
@@ -106,15 +131,22 @@ if state is not None:
     fires), the parse ends `TAIL_RESERVE_SECONDS` (1.2 s) before it, leaving time to persist and summarise; if
     less than that plus `MIN_PARSE_SECONDS` is left after the restore, it raises `TimeoutError` and writes nothing.
     Without `deadline_at` the parse gets at least `MIN_PARSE_SECONDS` (0.2 s), so a slow restore never starves
-    every call. With `deadline_at`, a restore that always overruns raises `TimeoutError` on every call and the state
-    stops advancing (nothing is corrupted); the way out is sharding the state (CCPLUGIN-28) or a call without it.
-  - **Crash-safe.** The work runs under `fsutil.locked(state_path)`, and both files are written with
-    `fsutil.atomic_write`. The sidecar is removed before the state is replaced and rewritten only by
-    `mark_reported`, so a crash or the hook watchdog at any point leaves either no sidecar (the next call does
-    the full work) or a matching pair.
+    every call. With `deadline_at`, restores also stop while the next one might eat the parse time (the remaining
+    shards wait for a later call); only a first restore that alone overruns raises `TimeoutError`, and then the
+    state stops advancing on every call (nothing is corrupted); the way out is a call without `deadline_at`.
+    Shard writes stop `PERSIST_STOP_SECONDS` (0.6 s) before the deadline; a shard not written keeps its old index
+    entry and is re-parsed on the next call.
+  - **Crash-safe.** The work runs under `fsutil.locked(state_path)`, and every file is written with
+    `fsutil.atomic_write`, with one fsync of the shard directory before the index write, and stale `.tmp-*` files
+    in the shard directory are swept. The sidecar is removed before anything is replaced and rewritten only by
+    `mark_reported`. Shards are written first and the index last, so a crash leaves either no sidecar (the next
+    call does the full work) or a matching set. A shard ahead of its index is re-checked and nothing is counted
+    twice.
   - **A saved state that cannot be read is never overwritten.** A missing state starts fresh; any other failure (an
-    I/O error, a non-regular file, a state over `MAX_STATE_BYTES`, 64 MiB) raises `OSError` and writes nothing.
-    Recovery is by hand: delete the state file (and its `.stat`), and the next call re-reads from offset 0.
+    I/O error, a non-regular file, a shard or index over `MAX_STATE_BYTES`, 64 MiB, which now applies per shard
+    and to the index) raises `OSError` and writes nothing. A symlinked or foreign-owned shard directory is
+    refused. Recovery by hand: delete the one shard that fails (and the `.stat` sidecar), and the next call
+    re-reads that file from offset 0. Deleting the index (and the `.shards` directory) starts the session over.
   - The stats are taken once, before the parse, so a file that grows during it does not match on the next call. A
     file that is added, removed, touched, chmod-ed or replaced also fails to match, and so does a missing, corrupt,
     mistyped or old-version sidecar. Any doubt costs one full call, never a missed line.
@@ -146,8 +178,42 @@ if state is not None:
     - a call after one appended line, including restore, parse, persist, `summarize` and `mark_reported`, takes
       1.4 s median and **1.65 s** worst. Restore is 0.6 s (the `_valid_state` loop went from 0.55 s to about
       0.15 s), `to_json` 0.3–0.36 s, the fsync'd write 0.05–0.1 s and `summarize` 0.23–0.36 s (it was 0.5–0.9 s).
-      It still grows with the session; sharding the state per transcript is CCPLUGIN-28.
+  - **With the sharded state (CCPLUGIN-28)**, on a synthetic session of 3,506 files (main 7,000 messages, 3,505
+    subagents of 30 messages each; 112k messages, 14.9 MB of shards, main shard 0.74 MB), measured by
+    `scripts/measure_transcript_state.py` (synthetic data only). Each figure is a hook-shaped call: `update_state`,
+    `summarize(paths=[the run's own file])` and `human([main])`, then `mark_reported`. 30 repeats on 8 cores with
+    12 busy processes, and other agents' load on top (load average 20-25):
+    - one line on main: median 2.20 s (p95 3.21 s, worst 3.88 s, 6 of 30 `TimeoutError`) before, **0.38 s** (p95
+      0.53 s, worst 0.58 s) after. At no load it is 0.12 s, against 1.03 s before;
+    - across four call shapes, 27 of 120 calls raised `TimeoutError` before and none after. The worst sharded call is
+      2.14 s: 16 shards written during a 1.6 s fsync stall;
+    - a cold catch-up of all 3,506 files takes 221 calls, each at most 1.77 s;
+    - the fast path is unchanged (median 0.03 s at load 0, 0.08 s at load 12);
+    - accepted limit: the cost now grows with the largest single transcript, not with the session. With a
+      50,000-message main (a 5.3 MB shard), steady state stays under 2.2 s, but a cold catch-up of that one file can
+      overrun the watchdog (p95 3.2 s). Such a call loses only its own spool, and the catch-up still advances. A
+      shard over `MAX_STATE_BYTES` raises `OSError` for that session until that shard is deleted. Splitting one
+      file's shard is not built.
   - `_time` is linear; the old version was quadratic and took 61 s at 20k segments.
+- **`SessionState.merged(paths=None)`, `merge_states(states)` and `summarize(paths=...)` (CCPLUGIN-28).**
+  `merge_states(states)` dedupes by `message.id` across several `TranscriptState`s, so a file
+  that replays another's ids, such as a fork, counts once. A repeated message is merged field by field: a refusal
+  is kept, the earlier timestamp is kept when the later row has none, and usage is never zeroed by a usage-less
+  row. `SessionState.merged(paths=None)` restores the shards
+  of `paths` (all known files when `None`) and returns the merged `TranscriptState`;
+  `SessionState.summarize(since=None, until=None, paths=None)` summarises that merge. A hook passes the files of
+  its own run, because `paths=None` restores every shard. A path the state does not know (for example another
+  spelling of a known path) summarises `complete: false`, never a complete zero.
+  - `SessionState.consumed(path)` returns the authoritative offset of one file, for a run's `seq`; take the
+    summary and the `seq` from the same `SessionState`.
+  - `SessionState.human(paths, since, until)` returns `{prompt_count, prompt_ids, complete}` from the index copy
+    of the prompts, restoring no shard.
+  - `merged`, `summarize` and `consumed` may restore shards outside the lock, so they can raise `OSError`; a hook
+    handles it like an `update_state` error. `merged` may take `fsutil.locked(state_path)` to heal a lagging
+    shard, so never call it while holding that lock (`flock` is per open file: the same process would deadlock).
+  - `complete` is the rule a terminal post relies on: a shard cut off by the persist deadline, a shard behind its
+    index (also on every later call on the same state), and a path the state does not know all report
+    `complete: false`. Never post a terminal summary while it is false; post it as running and retry.
 - **`summarize(since=None, until=None)`** returns:
   - `usage` per model, deduped by `message.id` with the last row winning, so a message split across rows
     counts once (a naive sum over-counts by about 63–74 %). The fields are `input`, `output`, `thinking`

@@ -6310,3 +6310,100 @@ project. Existing settings migrate so nothing visible changes.
   follow-ups: a server that accepts and never answers gets no backoff (the hard cap ends the sender before `settle`;
   the post is an idempotent SET), and a crash between the state save and the file removal can over-count `dropped`
   by one.
+
+## 2026-11-24 — CCPLUGIN-28 (f70f3d94): shard the transcript parser state per transcript file; dedupe at summarise time
+
+- **Context.** The CCPLUGIN-3 parser kept ONE state per session (offsets plus every message, prompt and error of
+  the main transcript and all its subagent transcripts). On the measured session (3,505 subagent files, 112k
+  messages) it was about 15 MB, and every hook call that had new data restored and rewrote all of it. After
+  CCPLUGIN-27 that cost still grew with the session, and at high load restore plus persist overran the 3 s hook
+  watchdog, so `update_state(deadline_at=...)` raised `TimeoutError` and the state stopped advancing.
+- **Options.** (a) Keep one global message-id dedupe and shrink the state. That helps by a constant factor; the
+  cost would still grow with the session. (b) Shard per transcript file, and key the dedupe per fork lineage.
+  (c) Shard per transcript file, and dedupe at summarise time across whichever shards are summarised together.
+- **Decision: (c).** It is the simplest layout that meets the budget. `state_path` now holds a small index
+  (per-file offset hint, skip-scan position, deferred and waiting flags, a call counter; 0.49 MB for 3,506 files).
+  Each transcript's facts are an ordinary `TranscriptState` in `<state_path>.shards/<sha256(path)[:40]>.json`. A
+  call restores and rewrites only the shards of files whose size moved, at most `MAX_SHARDS_PER_CALL` (16) of them.
+  Files past the cap wait their turn oldest-first, and the call reports not done. Every other shard stays on disk.
+  `SessionState.merged(paths)` / `summarize(paths=...)` and `merge_states` re-apply the `message.id` dedupe (last
+  state wins) across the shards that are summarised together.
+- **Why a per-file shard loses no dedupe that matters.** CCPLUGIN-2 row 13 found every cross-file duplicate id
+  main-to-main, across sessions. A fork is a new session with a new state, and the run's `bound_at` window is what
+  excludes its replayed prefix. Within one session, the files never shared an id in the scan. A run summarises its
+  OWN file (`summarize(paths=[run_file])`); a subagent run takes main's human prompts from `SessionState.human`
+  (served from the index, no shard restore), never by adding main to its `paths`, which would also count main's
+  usage and time in the child run (architecture gate). `merge_states` dedupes across whatever it is given, merging a
+  repeated message field by field exactly as one parse merges a repeated row (refusal kept, an earlier timestamp kept
+  when the later is missing, usage never zeroed by a usage-less row; reviewer gate). Index entries and shards of
+  transcripts that have since vanished are kept, so a run's facts outlive its file; the upgrade from the single-file
+  state drops the facts of transcripts already deleted (one-off). A file that
+  does replay another file's ids therefore still counts once, inside one session and across two. A test pins both
+  cases, using the CCPLUGIN-2 fork fixture. Option (b) would need a lineage key that the transcript does not carry,
+  because a fork's payload has no link to its parent (CCPLUGIN-2 row 4).
+- **Consistency.** A shard's own offset is authoritative; the index is only a hint about which files may need work.
+  Shards are written first and the index last, all under the existing `flock`, each by `fsutil.atomic_write`, with
+  the sidecar removed before any write. If a crash leaves a shard ahead of its index, the file is re-checked and
+  nothing is counted twice. A lost, corrupt or foreign shard (one holding another file's offsets) re-reads that file
+  from 0. A lost shard of an UNCHANGED file is found by one listing of the shard directory per call (test-engineer
+  gate). A corrupt one is found when it is restored, and its summary then reports `complete: false` instead of an
+  under-count, until the file grows and is re-read. A shard or index that exists but cannot be read raises `OSError`, and nothing is written. A symlinked or
+  foreign-owned shard directory is refused. A pre-sharding single-file state is read as a fresh index. The sidecar
+  version went from 2 to 3, so an old sidecar never matches.
+- **Gate round 1 rework (4ad3b31 → this commit).**
+  - *Priority slots* (reviewer P2, reliability F1, architecture P1-3): `update_state(priority=[...])`, by default the
+    main transcript, takes the first of the 16 slots after a deferred file, so a catch-up backlog (an upgrade, a lost
+    index) never freezes the files a hook is about to report.
+  - *A partial last line settles* (performance P1): the index keeps the size at which each shard last reached a
+    consumable end (`seen`), so a file whose last line is still being written stops re-entering the work set; before,
+    17 or more such files kept the fast path from ever arming.
+  - *Deadline-aware restore and persist* (reliability F3, performance P1): with `deadline_at`, restores stop while
+    the next could eat the parse time (the rest wait; only a first restore that alone overruns raises), and shard
+    writes stop `PERSIST_STOP_SECONDS` (0.6 s) before it; a shard not written keeps its old index entry and is re-parsed.
+  - *Healing* (reliability F2): a shard found behind its index lowers that entry under the lock (only if the index
+    is unchanged since), and that result cannot arm the fast path, so a finished file's corrupt shard is re-read.
+  - *Unknown paths* (architecture P1-2): a path the state does not know summarises incomplete, never as a complete
+    zero. *Accessors*: `human(paths, since, until)` and `consumed(path)` (the authoritative offset for a run's `seq`).
+  - *Durability* (reliability F4/F5): one fsync of the shard directory before the index (and of its parent on
+    creation); stale `.tmp-*` files in the shard directory are swept.
+  - *Gate round 2 (a37b6d7 → this commit).* A shard cut off by the persist deadline, and a healed shard on a second
+    `summarize` of the same state, both reported `complete: true` on stale facts (architecture P1, reliability N1
+    and N2). Both now keep the file behind. The index rollback of an unwritten shard is pinned whole (test-engineer),
+    and a merge that keeps the earlier usage keeps the earlier model too (reviewer nit).
+  - Left for CCPLUGIN-9: `merged`/`summarize`/`consumed` may raise `OSError` outside `update_state` (a hook handles it
+    the same way), and a terminal summary must not be posted while its file reports `complete: false`.
+- **Measured** with `scripts/measure_transcript_state.py`, on a synthetic session of 3,506 files (main 7,000
+  messages, 3,505 subagents of 30 messages each). That is 112k messages, 14.9 MB of shards in total, and the main
+  shard is 0.74 MB. Each figure is a hook-shaped call: `update_state(deadline_at=now+3)`, then `summarize(paths=[the
+  run's own file])` and `human([main])`, then `mark_reported`. Final code, 30 repeats per row, 8 cores, `--load 12`
+  (12 busy processes). Other agents raised the load average to about 20-25 during the runs, so these are harsh.
+
+  | Call (load 12) | Single-file state (before) | Sharded (this change) |
+  |---|---|---|
+  | One line on main | median 2.20 s, p95 3.21 s, worst 3.88 s, 6/30 `TimeoutError` | median 0.38 s, p95 0.53 s, worst 0.58 s |
+  | One line on one subagent | median 2.36 s, worst 3.26 s, 5/30 `TimeoutError` | median 0.29 s, p95 0.45 s, worst 0.68 s |
+  | Main + 8 subagents | median 2.33 s, worst 3.34 s, 7/30 `TimeoutError` | median 0.42 s, p95 0.62 s, worst 0.74 s |
+  | Main + 15 subagents (16 files, the cap) | median 2.34 s, worst 3.57 s, 9/30 `TimeoutError` | median 0.55 s, p95 1.85 s, worst 2.14 s |
+  | Cold catch-up of all 3,506 files | (one state: see CCPLUGIN-27) | 221 calls, median 0.46 s, p95 0.74 s, worst 1.77 s |
+  | Restore, worst | 1.48 s | 0.25 s |
+
+  Before, 27 of 120 calls raised `TimeoutError`; after, none did. The worst sharded call (2.14 s) is a 1.6 s fsync stall
+  on a loaded disk while writing 16 shards; the persist deadline (`PERSIST_STOP_SECONDS`) bounds how many shards are
+  written after such a stall. With no load, one line on main takes 0.12-0.13 s (it was 1.03 s). The fast path is
+  unchanged: median 0.03 s at load 0, and 0.08 s at load 12. The performance gate independently re-measured round 1:
+  0 of 160 sharded calls timed out against 9 of 40 before, with a worst of 1.56 s.
+- **Accepted limit.** The cost now grows with the largest single transcript, not with the session. With a 50,000-
+  message main (a 5.3 MB shard) and 2,000 subagents at load 12, steady state stays inside the watchdog: one line on
+  main has a worst of 2.18 s, and one line on a subagent has a worst of 0.25 s, because it restores no main shard.
+  A COLD catch-up of that one huge file does not stay inside: 138 calls, median 1.08 s, p95 3.20 s, worst 4.02 s.
+  Each such call restores, re-parses and rewrites the 5 MB main shard. A call killed after that shard's rename loses
+  only its own spool, because the shard is persisted before `summarize`, and the next call re-checks a shard ahead of
+  its index. A kill BEFORE the rename (inside the 5 MB write itself, which is always attempted, even past the persist
+  deadline) persists nothing for that call. If every call died there, the catch-up would not advance. The performance
+  gate tested exactly this, a cold catch-up under a real 3 s SIGALRM watchdog with 12 busy processes: 137 calls, 0
+  kills, 0 `TimeoutError`, worst 2.50 s, and main progressed on every call. Segmentation stays a follow-up that a
+  measured trigger starts (CCPLUGIN-38). Splitting one file's shard into segments is
+  the next step if that shape is seen for real. It is not built. A shard over `MAX_STATE_BYTES` (64 MiB, now per
+  shard) raises `OSError` for that session until that one shard is deleted.
+- **Who decided.** The CCPLUGIN lane runner (feature-runner), as a technical design choice delegated by the
+  orchestrator. Gates: listed in `AGENT_LOG.md`.
