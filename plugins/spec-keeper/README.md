@@ -74,11 +74,14 @@ plugins/spec-keeper/
       `OPEN_SEGMENT_GRACE_SECONDS` (30 minutes) after its last observed activity, the latest of its transcript's
       mtime, the segment start, its sighting, first row and resumes, and its own bindings. The run that reaches the bound
       stays open, so later activity extends the same run; a child whose parent binding closed after the bound ends at
-      that close; an unattributed stretch that reaches the bound stays open for the server's reaper. The hook re-reads
-      the mtimes after parsing and re-plans if one moved. Whether `SubagentStop` fires on an interrupt or kill is
-      untested (it needs a real session); with none, the window is what bounds the segment.
+      that close, and an unattributed stretch ends where its bindings' closes ended it (so `SessionEnd` still posts
+      both `aborted`). The largest activity time a hook saw is kept in the run record (never more than a minute past
+      the hook's clock), so a file touched back, restored or deleted never shrinks a window. The hook re-reads the
+      mtimes after parsing and re-plans only if a write passed the planned bound. Whether `SubagentStop` fires on an
+      interrupt or kill is untested (it needs a real session); with none, the window is what bounds the segment.
     - *Write reserve.* The time guard reserves the closing run-record write in proportion to its size:
-      `META_WRITE_SECONDS` (0.15 s) plus record bytes over `META_WRITE_BYTES_PER_SECOND` (4 MB/s).
+      `META_WRITE_SECONDS` (0.15 s) plus record bytes (at most the 8 MB cap) over `META_WRITE_BYTES_PER_SECOND`
+      (4 MB/s); with a 5 MB record a hook whose parse used its whole budget posts nothing and leaves it to the next.
     - *Selection.* A run is due when its own file or the human prompts inside its own windows moved, or it must post
       (first sighting, an event, its end). At most 8 runs per hook, 64 at `SessionEnd` and in the sweep. A terminal
       run whose file never reads to the end is posted terminal after 30 tries.

@@ -6574,16 +6574,32 @@ project. Existing settings migrate so nothing visible changes.
   usage of bindings that were active while the tail worked and closed before its last activity.
 - **Why mtime is the activity signal.** A row is written at or after its own timestamp, so the transcript's mtime is
   never earlier than the last row. Last activity is the latest of that mtime, the segment start, its sighting, first
-  row and resumes, and its own bindings. The hook re-reads the mtimes after parsing and re-plans if one moved, so a
-  row written during the parse is not left outside the window.
+  row and resumes, its own bindings, and the largest activity time an earlier hook of the session saw (kept in the
+  run record as `act`, max-merged under its lock, only for contexts still open, and clamped to a minute past the
+  hook's clock so a clock glitch or a planted record never pins a far-future window). Keeping it means a subagent
+  file touched back, restored or deleted never shrinks a window, which would lower `seq` and get the run refused on
+  every hook (reliability gate). The hook re-reads the mtimes after parsing and re-plans only when a write passed the
+  planned bound (old mtime plus the grace), so a row written during the parse is never left outside its window and a
+  still-writing tail never doubles the hook's cost (performance gate). Residual, accepted: on a network filesystem a
+  cached mtime (up to about a minute) can hide such a write; an open run heals at its next post, and only a child
+  closed at its parent's close inside that minute after 30 idle minutes would lose the row.
 - **Terminal rules.**
   - The run that reaches the bound stays OPEN, not terminal, so later activity extends the same run.
   - A child whose parent binding closed after the bound ends at that close, with the same status as before.
-  - An unattributed stretch that reaches the bound stays open; the server's reaper closes it.
+  - An unattributed stretch that reaches the bound ends where its bindings' closes left fewer than two open, if no
+    other binding began between the bound and then (one could have carried it on); otherwise it stays open. So
+    `SessionEnd` still posts it `aborted`, as in CCPLUGIN-9 (reviewer gate).
+  - Both rules assume a row is on disk by the time a hook sees the binding that closed after it; a write lag of a
+    fraction of a second after 30 idle minutes is the same accepted risk as `STOP_SLACK_SECONDS`.
 - **Write reserve.** The time guard reserves the closing run-record write in proportion to its size:
   `META_WRITE_SECONDS` (0.15 s) plus record bytes over `META_WRITE_BYTES_PER_SECOND` (4 MB/s, half the slowest
-  measured rate). A 5 MB record (60k closed and 12k open runs) reserves about 1.5 s. `Meta.update` serialises the
-  record once (it was three times).
+  measured rate; the performance gate measured 0.31-0.40 s at one CPU and 0.68-0.74 s at half a CPU). A 5 MB record
+  (60k closed and 12k open runs) reserves about 1.5 s; the size used is capped at the record's 8 MB bound, so a
+  planted sparse file cannot reserve the whole hook. Over-reserving only defers posts to the next hook. `Meta.update`
+  serialises the record once (it was three times).
+- **Not bounded here (follow-up).** Tails that really are active across the bindings still fan out (about 50 µs per
+  child run per hook; roughly 25 tails writing across 2,000 bindings reach the watchdog), as do late `SubagentStop`s
+  that close a segment far past its activity. A ceiling or lazy creation of child runs is filed separately.
 - **`SubagentStop` on interrupt or kill: untested, not faked.** It needs a real Claude Code session; CCPLUGIN-21's
   end-to-end proof and CCPLUGIN-23's hook spike follow-up can measure it. Either way the design is safe: with no
   `SubagentStop` the segment stays open and the activity window bounds it.

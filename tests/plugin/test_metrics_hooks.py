@@ -1350,3 +1350,190 @@ def test_a_hook_at_its_deadline_with_a_60k_closed_and_12k_open_record_still_writ
     after = metrics.Meta(d, SID).load()["runs"]
     assert sum(1 for b in _bodies().values() if after.get(b["run_id"], {}).get("posted")
                or after.get(b["run_id"], {}).get("terminal")) == queued
+
+
+def test_a_still_writing_tail_that_writes_during_the_parse_is_planned_once(tmp_path, monkeypatch):
+    """Performance gate: a write inside the planned bound never re-plans (mutation: re-planning on any mtime
+    change), and its row is still counted."""
+    s = Session(tmp_path)
+    ctx, st = "awriting000000001", _store()
+    t0 = time.time() - 600
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt(ctx, "Explore", at=t0 + 1)
+    f = s.file(ctx)
+    _write(s, f, ctx, t0 + 5, 1)
+    real_update, real_plan = transcript.update_state, metrics.plan
+    plans = []
+
+    def racing(*a, **k):
+        _write(s, f, ctx, t0 + 300, 20)
+        return real_update(*a, **k)
+
+    monkeypatch.setattr(transcript, "update_state", racing)
+    monkeypatch.setattr(metrics, "plan", lambda *a, **k: plans.append(1) or real_plan(*a, **k))
+    _report(s, force=True, unthrottled=True)
+    assert len(plans) == 1
+    assert [_sum_usage([b]) for b in _bodies().values() if b["parent_run_id"]] == [21]
+
+
+def test_the_write_reserve_never_exceeds_what_the_record_can_be(monkeypatch):
+    """Security P3: a planted sparse run record reserves at most a MAX_META_BYTES write."""
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    with open(m.path, "wb") as fh:
+        fh.truncate(10 ** 10)
+    m.load()
+    assert m.size == metrics.MAX_META_BYTES
+
+
+def test_an_unattributed_stretch_of_a_dead_tail_is_aborted_at_session_end(tmp_path):
+    """Reviewer gate P1-1: two parent bindings open while the tail goes quiet; SessionEnd's abort hours later
+    still ends its unattributed run as aborted, as in CCPLUGIN-9."""
+    s = Session(tmp_path)
+    ctx, st, g = "adeadpair00000001", _store(), metrics.OPEN_SEGMENT_GRACE_SECONDS
+    t0 = time.time() - 10 * g
+    st.apply("main", {"event": "started", "task": T_A}, at=t0)
+    st.apply("main", {"event": "started", "task": T_B}, at=t0)
+    st.adopt(ctx, "Explore", at=t0 + 1)
+    f = s.file(ctx)
+    _write(s, f, ctx, t0 + 5, 7)                   # then killed: no SubagentStop
+    _report(s, "SessionEnd", force=True, final=True, unthrottled=True)
+    un = [b for b in _bodies().values() if b["agent_label"] == "Explore" and not b["parent_run_id"]]
+    assert [(b["status"], _sum_usage([b])) for b in un] == [("aborted", 7)]
+    assert metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID).load()["open"] == 0
+
+
+def test_a_stretch_another_binding_may_carry_on_stays_open():
+    """A binding that began between the bound and the closes could have kept the stretch going: not ended."""
+    t0, g = time.time() - 10 ** 5, metrics.OPEN_SEGMENT_GRACE_SECONDS
+    doc = {"bindings": [], "nth": {}, "seen": {"apar0000000000002": {"at": t0, "parent": "main", "agent": "Explore",
+                                                                    "start": True}}}
+    for i, (a, z) in enumerate(((t0 - 10, t0 + 3 * g), (t0 - 10, t0 + 3 * g), (t0 + 2 * g, None))):
+        task = str(uuid.UUID(int=0xE100 + i))
+        doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, "main", task, 1), "bound_at": a, "unbound_at": z,
+                                "source": "cli", "events": [{"event": "started", "at": a}]})
+    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
+             if r.kind == "unattributed" and r.context != "main"]
+    assert not un.terminal
+    doc["bindings"].pop()
+    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
+             if r.kind == "unattributed" and r.context != "main"]
+    assert un.terminal and un.ended_at == t0 + 3 * g
+
+
+def test_a_touched_back_tail_never_shrinks_its_window_or_lowers_seq(tmp_path):
+    """Reliability gate P2-1: an mtime moved back (a copy, a restore) or a deleted file keeps the largest activity
+    a hook saw, so no window shrinks, no seq falls and the hook stays clean."""
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s, st, ctx, f, t0, tasks = _tail_session(tmp_path, [0])
+    for i in range(5):
+        s.human(t0 + 3 * g + 100 + i)                  # prompts in main, inside the window once it is extended
+    _write(s, f, ctx, t0 + 3 * g + 50, 100)
+    _report(s, force=True, unthrottled=True)
+    before = {r: b["seq"] for r, b in _bodies().items()}
+    os.utime(f, (t0 + 20, t0 + 20))                  # touched back to its first resume
+    s.msg("main", t0 + 3 * g + 200)                  # something new in main, so the hook has work
+    res = {}
+    metrics.report("Stop", SID, s.main, CFG, time.monotonic() + 3.0, force=True, unthrottled=True, outcome=res)
+    after = _bodies()
+    assert all(after[r]["seq"] >= q for r, q in before.items()) and res["clean"]
+    act = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID).load()["act"]
+    assert act == {ctx: t0 + 3 * g + 50}               # the largest seen, not the touched-back mtime
+    os.unlink(f)                                       # deleted: the kept time still bounds the same plan
+    planned = {r.run_id for r in metrics.plan(st.snapshot(), SID, activity=lambda c: act.get(c))}
+    assert set(before) <= planned
+
+
+def test_a_planted_far_future_activity_time_is_clamped(tmp_path, monkeypatch):
+    """A persisted activity time is never used, or kept, later than a minute past the hook's clock (a forward clock
+    glitch or a planted record would otherwise pin a window that fans out to every binding again)."""
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s, st, ctx, f, t0, tasks = _tail_session(tmp_path, [0])
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    with open(m.path, "w") as fh:                    # planted directly: update() itself would clamp it
+        json.dump({"v": 1, "runs": {}, "done": [], "act": {ctx: 1e15}}, fh)
+    assert m.load()["act"] == {ctx: 1e15}
+    used, real = [], metrics.plan
+    monkeypatch.setattr(metrics, "plan", lambda doc, sid, activity=None: used.append(activity(ctx))
+                        or real(doc, sid, activity=activity))
+    _write(s, f, ctx, t0 + 3 * g, 5)
+    _report(s, force=True, unthrottled=True)
+    assert used and all(t <= time.time() + metrics.ACT_FUTURE_SECONDS for t in used)
+    assert m.load()["act"][ctx] <= time.time() + metrics.ACT_FUTURE_SECONDS
+
+
+# ------------------------------------------------------------------------------- CCPLUGIN-39 (test-engineer gate additions)
+@pytest.mark.parametrize("seen,own,activity,expect", [
+    ({}, [], None, 100.0),                                           # lo alone: the segment's start
+    ({"at": 500.0}, [], None, 500.0),                                # the sighting
+    ({"first": 600.0}, [], None, 600.0),                             # the first row
+    ({"resumes": [200.0, 700.0]}, [], None, 700.0),                  # the latest resume
+    ({}, [{"bound_at": 800.0}, {"bound_at": 300.0}], None, 800.0),   # the start of a binding of its own
+    ({}, [], lambda c: 900.0, 900.0),                                # the transcript's last write
+    ({"at": 500.0, "first": 600.0, "resumes": [700.0]}, [{"bound_at": 800.0}], lambda c: 400.0, 800.0),   # max, not min
+    ({"at": 500.0}, [], lambda c: None, 500.0),                      # unknown activity is ignored
+    ({"at": 500.0}, [], lambda c: float("nan"), 500.0),              # ...and so is a non-finite one
+])
+def test_open_bound_is_the_grace_after_the_latest_observed_activity(seen, own, activity, expect):
+    ctx = "aopenbound0000001"
+    assert metrics._open_bound({ctx: seen}, ctx, 100.0, own, activity) == expect + metrics.OPEN_SEGMENT_GRACE_SECONDS
+
+
+def test_open_bound_is_unbounded_only_when_nothing_was_observed():
+    assert metrics._open_bound({}, "aopenbound0000001", float("-inf"), [], None) == float("inf")
+
+
+def test_mtime_never_follows_a_symlink(tmp_path):
+    target, link = tmp_path / "target", tmp_path / "link"
+    target.write_text("x")
+    os.utime(target, (1000.0, 1000.0))
+    link.symlink_to(target)
+    assert metrics._mtime(str(link)) == os.lstat(link).st_mtime != 1000.0
+    assert metrics._mtime(str(tmp_path / "absent")) is None
+
+
+def test_a_main_binding_open_for_hours_counts_every_row_of_the_main_transcript(tmp_path):
+    """The grace bounds an open SUBAGENT segment only: main is attributed to its open binding to the end."""
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s = Session(tmp_path)
+    t0 = time.time() - 6 * g
+    _store().apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    for i in range(4):
+        s.msg("main", t0 + (1 + 1.5 * i) * g, inp=10 ** i)          # rows 1.0 g ... 5.5 g after the binding opened
+    _report(s, force=True, unthrottled=True)
+    (main,) = [b for b in _bodies().values() if not b["parent_run_id"]]
+    assert _sum_usage([main]) == 1111 and main["status"] == "running"
+
+
+def test_seq_of_the_open_run_rises_with_each_hook_that_changes_it(tmp_path):
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s, st, ctx, f, t0, tasks = _tail_session(tmp_path, [0, 0.5 * g])
+    seqs = []
+    for k in range(3):
+        _write(s, f, ctx, t0 + 0.6 * g + 10 * k, 100 * (k + 1))     # inside task 1: lands in its open run
+        _report(s, force=True, unthrottled=True)
+        (open_run,) = [b for b in _bodies().values() if b["parent_run_id"] and b["task_id"] == tasks[1]]
+        seqs.append(open_run["seq"])
+    assert seqs == sorted(set(seqs)) and len(seqs) == 3
+
+
+def test_plan_never_bounds_the_main_context(tmp_path):
+    t0 = time.time() - 10 ** 5
+    task = str(uuid.UUID(int=0xF000))
+    doc = {"bindings": [{"context": "main", "agent": None, "task": task, "nth": 1,
+                         "run_id": binding.run_id(SID, "main", task, 1), "bound_at": t0, "unbound_at": None,
+                         "source": "cli", "events": []}], "seen": {}, "nth": {}}
+    for act in (None, lambda c: t0):
+        (r,) = metrics.plan(doc, SID, activity=act)
+        assert r.windows == [[t0, float("inf")]] and r.soft is None
+
+
+def test_concurrent_hooks_never_lower_a_kept_activity_time():
+    """A hook that read an older record (it raced another) merges its activity times by max under the lock."""
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    t = time.time()
+    m.update({}, {"act": {"aconc000000000001": t - 100, "aconc000000000002": t - 900}})
+    m.update({}, {"act": {"aconc000000000001": t - 500, "aconc000000000002": t - 50}})
+    assert m.load()["act"] == {"aconc000000000001": t - 100, "aconc000000000002": t - 50}
+    m.update({}, {"act": {"aconc000000000002": t - 60}})   # a context no longer open is dropped
+    assert m.load()["act"] == {"aconc000000000002": t - 50}
