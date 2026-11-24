@@ -1299,7 +1299,7 @@ def _spy_restore(monkeypatch):
 def test_update_state_fast_path_skips_restore_parse_and_write(tmp_path, data_dir, monkeypatch):
     main, sub, state = _session(tmp_path)
     st = _upd(state, main)
-    assert st is not None and set(st.messages) == {"m0", "s0", "s1", "s2"}
+    assert st is not None and set(st.merged().messages) == {"m0", "s0", "s1", "s2"}
     assert os.path.exists(state + T.STAT_SUFFIX) and T.unchanged(state, main)
     before = (os.stat(state).st_mtime_ns, os.stat(state + T.STAT_SUFFIX).st_mtime_ns)
     calls = _spy_restore(monkeypatch)
@@ -1343,7 +1343,7 @@ def test_any_change_takes_the_full_path(tmp_path, data_dir, change):
     st = _upd(state, main)
     assert st is not None
     if change in ("grow_main", "grow_sub", "new_sub"):
-        assert "m9" in st.messages or "s9" in st.messages
+        assert "m9" in st.merged().messages or "s9" in st.merged().messages
     assert T.unchanged(state, main) and _upd(state, main) is None
 
 
@@ -1353,7 +1353,7 @@ def test_no_sidecar_while_the_parse_is_behind(tmp_path, data_dir):
     assert st is not None and not os.path.exists(state + T.STAT_SUFFIX)  # not caught up: never a fast path
     while not os.path.exists(state + T.STAT_SUFFIX):
         st = _upd(state, main, budget=T.Budget(max_bytes=200, seconds=60))
-    assert set(st.messages) == {"m0", "s0", "s1", "s2"} and _upd(state, main) is None
+    assert set(st.merged().messages) == {"m0", "s0", "s1", "s2"} and _upd(state, main) is None
 
 
 def test_an_unterminated_trailing_line_does_not_defeat_the_fast_path(tmp_path, data_dir):
@@ -1372,7 +1372,7 @@ def test_force_skips_the_fast_path(tmp_path, data_dir):
     main, sub, state = _session(tmp_path)
     _upd(state, main)
     st = _upd(state, main, force=True)
-    assert st is not None and set(st.messages) == {"m0", "s0", "s1", "s2"}
+    assert st is not None and set(st.merged().messages) == {"m0", "s0", "s1", "s2"}
 
 
 def test_the_sidecar_is_removed_before_the_state_is_replaced(tmp_path, data_dir, monkeypatch):
@@ -1393,9 +1393,12 @@ def test_the_sidecar_is_removed_before_the_state_is_replaced(tmp_path, data_dir,
     monkeypatch.setattr(fs, "atomic_write", boom)
     with pytest.raises(KeyboardInterrupt):
         _upd(state, main)
-    assert seen == [(state, False)] and not T.unchanged(state, main)
+    # Sharded (CCPLUGIN-28): the grown file's shard is written first and the index LAST; the sidecar was gone before
+    # either write.
+    assert [p for p, _ in seen] == [os.path.join(state + T.SHARDS_SUFFIX, T._shard_name(main)), state]
+    assert not any(had_sidecar for _, had_sidecar in seen) and not T.unchanged(state, main)
     monkeypatch.setattr(fs, "atomic_write", real)
-    assert "m9" in _upd(state, main).messages
+    assert "m9" in _upd(state, main).merged().messages
 
 
 def test_the_deadline_starts_before_the_restore(tmp_path, data_dir, monkeypatch):
@@ -1434,7 +1437,7 @@ def test_a_restore_slower_than_the_deadline_still_leaves_the_parse_its_floor(tmp
     monkeypatch.setattr(T.TranscriptState, "consume_many", lambda self, p, b=None: budgets.append(b) or real_many(self, p, b))
     st = _upd(state, main)
     assert budgets[0].deadline - 1005.0 == pytest.approx(T.MIN_PARSE_SECONDS, abs=1e-6)
-    assert "m9" in st.messages  # progress despite the slow restore
+    assert "m9" in st.merged().messages  # progress despite the slow restore
 
 
 def test_transcript_files_lists_main_first_and_skips_symlinks(tmp_path):
@@ -1486,10 +1489,10 @@ def test_a_transient_read_error_never_arms_the_fast_path(tmp_path, data_dir, mon
 
     monkeypatch.setattr(T.os, "open", flaky)
     st = _upd(state, main)
-    assert failed and "s1" not in st.messages and st.io_errors == 1
+    assert failed and "s1" not in st.merged().messages and st.io_errors == 1
     assert not os.path.exists(state + T.STAT_SUFFIX) and not T.unchanged(state, main)
     st = _upd(state, main)  # the file is readable again: recovered, then the fast path is armed
-    assert "s1" in st.messages and st.io_errors == 0 and T.update_state(state, main) is None
+    assert "s1" in st.merged().messages and st.io_errors == 0 and T.update_state(state, main) is None
 
 
 def test_a_metadata_only_change_takes_the_full_path(tmp_path, data_dir):
@@ -1505,7 +1508,7 @@ def test_the_fast_path_is_armed_only_once_the_result_was_reported(tmp_path, data
     st = T.update_state(state, main)
     assert st is not None and not os.path.exists(state + T.STAT_SUFFIX)
     again = T.update_state(state, main)  # nothing new, but nothing was reported either
-    assert again is not None and set(again.messages) == set(st.messages)
+    assert again is not None and set(again.merged().messages) == set(st.merged().messages)
     assert T.mark_reported(state, again) and T.update_state(state, main) is None
     assert not T.mark_reported(state, again)  # already committed: a second call writes nothing
 
@@ -1555,7 +1558,7 @@ def test_an_unreadable_saved_state_raises_and_is_never_overwritten(tmp_path, dat
 
 def test_no_saved_state_yet_starts_fresh(tmp_path, data_dir):
     main, sub, state = _session(tmp_path)
-    assert set(T.update_state(state, main).messages) == {"m0", "s0", "s1", "s2"}
+    assert set(T.update_state(state, main).merged().messages) == {"m0", "s0", "s1", "s2"}
 
 
 # ------------------------------------------------------------- performance gate (CCPLUGIN-27)
@@ -1789,7 +1792,7 @@ def test_a_file_growing_during_the_parse_defeats_the_next_fast_path(tmp_path, da
     _upd(state, main)  # reported: the sidecar IS written, from the stats taken BEFORE the parse
     monkeypatch.undo()
     assert os.path.exists(state + T.STAT_SUFFIX) and not T.unchanged(state, main)
-    assert "m9" in T.update_state(state, main).messages
+    assert "m9" in T.update_state(state, main).merged().messages
 
 
 def test_a_lock_wait_counts_against_the_deadline(tmp_path, data_dir, monkeypatch):
@@ -1966,7 +1969,7 @@ def test_a_read_error_after_a_successful_open_never_arms_the_fast_path(tmp_path,
 
     monkeypatch.setattr(T.os, "fdopen", flaky)
     st = _upd(state, main)
-    assert failed and st.io_errors >= 1 and "s1" not in st.messages
+    assert failed and st.io_errors >= 1 and "s1" not in st.merged().messages
     assert not os.path.exists(state + T.STAT_SUFFIX)
 
 
@@ -2065,7 +2068,7 @@ def test_deadline_at_exactly_the_minimum_parse_time_still_parses(tmp_path, data_
 def test_deadline_at_just_above_the_minimum_parse_time_parses(tmp_path, data_dir, monkeypatch):
     main, state = _dl_setup(tmp_path, monkeypatch, lambda: 100.0)
     st = T.update_state(state, main, deadline_at=100.0 + 1.0 + 0.3125)  # between MIN and 2*MIN
-    assert st is not None and "m0" in st.messages
+    assert st is not None and "m0" in st.merged().messages
 
 
 def test_deadline_at_is_measured_from_after_the_restore_not_from_entry(tmp_path, data_dir, monkeypatch):
@@ -2132,3 +2135,641 @@ def test_summarize_window_bounds_are_inclusive_and_rows_without_ts_need_no_windo
     assert st.summarize(since=10.0, until=20.0)["usage"]["m"]["api_calls"] == 2  # both bounds inclusive, None out
     assert st.summarize(since=11.0)["usage"]["m"]["api_calls"] == 2
     assert st.summarize(until=19.0)["usage"]["m"]["api_calls"] == 1
+
+
+# ------------------------------------------------------------- sharded session state (CCPLUGIN-28)
+def _shard_path(state, path):
+    return os.path.join(state + T.SHARDS_SUFFIX, T._shard_name(path))
+
+
+def _grow(path, mid, ts="2026-11-21T10:05:00.000Z"):
+    with open(path, "a") as fh:
+        fh.write(json.dumps(_asst(mid, ts)) + "\n")
+
+
+def test_fork_replay_counts_once_across_shards_and_across_sessions(tmp_path, data_dir):
+    # Inside one session state: a file replaying another's message ids (as a fork does) counts each message once.
+    main = tmp_path / "sess.jsonl"
+    shutil.copy(MAIN, main)
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    shutil.copy(FORK_PATH, sub / "agent-fork.jsonl")
+    state = str(data_dir / "state.json")
+    st = _upd(state, str(main))
+    _, one_state = _parse(MAIN, FORK_PATH)
+    _, main_only = _parse(MAIN)
+    got = st.summarize()["usage"]["claude-opus-5-5"]["api_calls"]
+    assert got == one_state["usage"]["claude-opus-5-5"]["api_calls"] == main_only["usage"]["claude-opus-5-5"]["api_calls"] + 1
+    # Across sessions (a real fork is a new session, so a new state): merging the two states counts once too, and the
+    # fork's own run, windowed from its bound time, still sees only its one new message.
+    parent = T.update_state(str(data_dir / "parent.json"), str(MAIN))
+    fork = T.update_state(str(data_dir / "fork.json"), str(FORK_PATH))
+    both = T.merge_states([parent.merged(), fork.merged()]).summarize()
+    assert both["usage"]["claude-opus-5-5"]["api_calls"] == got
+    s = fork.summarize(since=_epoch("2026-11-21T11:00:00.000Z"))
+    assert s["usage"]["claude-opus-5-5"]["api_calls"] == 1 and s["human"]["prompt_count"] == 0
+
+
+def test_a_call_restores_and_rewrites_only_the_shards_of_files_that_grew(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=40)
+    for _ in range(5):  # catch up (at most MAX_SHARDS_PER_CALL shards per call)
+        if _upd(state, main) is None:
+            break
+    assert T.unchanged(state, main)
+    target = os.path.join(sub, "agent-a7.jsonl")
+    _grow(target, "s7b")
+    calls = _spy_restore(monkeypatch)
+    fs = load_speckeeper("fsutil")
+    real, written = fs.atomic_write, []
+    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600: written.append(p) or real(p, d, mode))
+    st = _upd(state, main)
+    assert calls == [1] and list(st.shards) == [target]  # one shard restored, not forty-one
+    assert written == [_shard_path(state, target), state, state + T.STAT_SUFFIX]
+    assert set(st.merged([target]).messages) == {"s7", "s7b"} and len(st.shards) == 1
+    assert set(st.merged().messages) >= {"m0", "s0", "s39", "s7b"} and len(st.shards) == 41  # on demand only
+
+
+def test_a_subagent_run_sees_only_its_own_file(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=2)
+    st = _upd(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    assert set(st.merged([a0]).messages) == {"s0"}
+    assert st.summarize(paths=[a0])["usage"]["claude-opus-5-5"]["api_calls"] == 1
+    assert st.summarize(paths=[main])["usage"]["claude-opus-5-5"]["api_calls"] == 1
+    assert st.summarize()["usage"]["claude-opus-5-5"]["api_calls"] == 3
+
+
+def test_shards_per_call_are_capped_and_every_waiting_file_gets_its_turn(tmp_path, data_dir, monkeypatch):
+    monkeypatch.setattr(T, "MAX_SHARDS_PER_CALL", 2)
+    main, sub, state = _session(tmp_path, n_sub=5)  # six files need a shard
+    st = T.update_state(state, main)
+    assert len(st.shards) == 2 and not T.mark_reported(state, st)  # not done: no fast path yet
+    assert st.summarize()["complete"] is False
+    # The main file keeps growing on every call; the waiting subagents are still served oldest-wait first.
+    for i in range(10):
+        _grow(main, "m%d" % (i + 1))
+        st = T.update_state(state, main)
+        if T.mark_reported(state, st):
+            break
+    else:
+        _grow(main, "never")
+    assert set(st.merged().messages) >= {"m0", "s0", "s1", "s2", "s3", "s4"}
+    assert i < 6
+
+
+def test_a_shard_ahead_of_its_index_is_never_counted_twice(tmp_path, data_dir, monkeypatch):
+    # A crash after the shard write and before the index write leaves the index behind; the shard's own offset wins.
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _upd(state, main)
+    _grow(main, "m1")
+    fs = load_speckeeper("fsutil")
+    real = fs.atomic_write
+
+    def boom(path, data, mode=0o600):
+        if path == state:
+            raise KeyboardInterrupt  # the watchdog, between the shard and the index
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fs, "atomic_write", boom)
+    with pytest.raises(KeyboardInterrupt):
+        T.update_state(state, main)
+    monkeypatch.setattr(fs, "atomic_write", real)
+    st = _upd(state, main)
+    one = T.TranscriptState()
+    one.consume_all(main)
+    assert st.merged([main]).counters["rows"] == one.counters["rows"] == 2
+    assert st.merged([main]).offsets[main] == os.path.getsize(main)
+
+
+@pytest.mark.parametrize("how", ["corrupt", "foreign", "missing"])
+def test_a_lost_or_foreign_shard_rereads_its_file_from_zero(tmp_path, data_dir, how):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _upd(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    sp = _shard_path(state, a0)
+    if how == "corrupt":
+        with open(sp, "w") as fh:
+            fh.write("{not json")
+    elif how == "foreign":
+        shutil.copy(_shard_path(state, main), sp)  # holds another file's offsets: never trusted for this one
+    else:
+        os.unlink(sp)
+    _grow(a0, "s0b")
+    st = _upd(state, main)
+    assert set(st.merged([a0]).messages) == {"s0", "s0b"} and st.merged([a0]).counters["rows"] == 2
+
+
+@pytest.mark.parametrize("how", ["eio", "oversize", "fifo"])
+def test_an_unreadable_shard_raises_and_nothing_is_written(tmp_path, data_dir, monkeypatch, how):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _upd(state, main)
+    _grow(main, "m1")
+    sp = _shard_path(state, main)
+    if how == "fifo":
+        os.unlink(sp)
+        os.mkfifo(sp)
+    before = {p: os.stat(p).st_mtime_ns for p in (state, state + T.STAT_SUFFIX)}
+    if how == "eio":
+        real_read_state = T._read_state
+        monkeypatch.setattr(T, "_read_state", lambda p: real_read_state(p) if p == state else
+                            (_ for _ in ()).throw(OSError(5, "EIO")))
+    elif how == "oversize":
+        size = os.path.getsize(state)
+        monkeypatch.setattr(T, "MAX_STATE_BYTES", size)  # the index fits, the main shard does not
+        assert os.path.getsize(sp) > size
+    with pytest.raises(OSError):
+        T.update_state(state, main)
+    assert {p: os.stat(p).st_mtime_ns for p in before} == before
+
+
+def test_a_symlinked_shard_directory_is_refused(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.symlink(str(elsewhere), state + T.SHARDS_SUFFIX)
+    with pytest.raises(OSError):
+        T.update_state(state, main)
+    assert os.listdir(elsewhere) == [] and not os.path.exists(state)
+
+
+def test_a_pre_sharding_single_file_state_is_replaced_by_a_fresh_index(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=2)
+    old = T.TranscriptState()
+    old.consume_many(T.transcript_files(main)[0])
+    load_speckeeper("fsutil").atomic_write(state, old.to_json().encode())
+    st = _upd(state, main)
+    assert set(st.merged().messages) == {"m0", "s0", "s1"} and st.merged().counters["rows"] == 3
+    assert json.loads(open(state).read())["layout"] == T._INDEX_LAYOUT and _upd(state, main) is None
+
+
+@pytest.mark.parametrize("bad", [{"layout": 1}, {"layout": 3}, {"seen": {"a": -1}}, {"prompts": {"a": {"p": -1}}},
+                                 {"prompts": {"a": []}}, {"prompts": None}, {"seq": -1}, {"seq": True}, {"offsets": []}, {"offsets": {"a": -1}},
+                                 {"waiting": {"a": 1.5}}, {"deferred": None}, {"v": 1}])
+def test_a_malformed_index_is_a_fresh_index_and_costs_no_count(tmp_path, data_dir, bad):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _upd(state, main)
+    d = json.loads(open(state).read())
+    d.update(bad)
+    load_speckeeper("fsutil").atomic_write(state, json.dumps(d).encode())
+    st = _upd(state, main)  # every file is checked against its shard; the shards' offsets win
+    assert set(st.merged().messages) == {"m0", "s0"} and st.merged().counters["rows"] == 2
+
+
+def test_a_vanished_subagent_keeps_its_facts(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=2)
+    _upd(state, main)
+    gone = os.path.join(sub, "agent-a1.jsonl")
+    os.unlink(gone)
+    st = _upd(state, main)
+    assert gone in st.known_paths() and "s1" in st.merged().messages and gone not in st.paths
+
+
+def test_merge_states_resolves_a_tool_error_whose_tool_use_is_in_another_state(tmp_path):
+    a, b = T.TranscriptState(), T.TranscriptState()
+    a.consume_all(str(_write(tmp_path, [_asst("m1", "2026-11-21T10:00:00.000Z", tool=("toolu_1", "Bash"))], "a.jsonl")))
+    b.consume_all(str(_write(tmp_path, [_user("u1", "2026-11-21T10:00:01.000Z", content=[
+        {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": True}])], "b.jsonl")))
+    assert b.pending_errors and b.summarize()["errors"]["tool_errors"] == {"unknown": 1}
+    m = T.merge_states([a, b])
+    assert m.summarize()["errors"]["tool_errors"] == {"Bash": 1} and not m.pending_errors
+    assert a.tool_names == {"toolu_1": "Bash"} and b.pending_errors  # the inputs are not modified
+
+
+# ------------------------------------------------------------- sharded state: gate additions (test-engineer, CCPLUGIN-28)
+def _spy_writes(monkeypatch):
+    fs = load_speckeeper("fsutil")
+    real, written = fs.atomic_write, []
+    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600: written.append(p) or real(p, d, mode))
+    return written
+
+
+def _catch_up(state, main, n=10):
+    for _ in range(n):
+        if _upd(state, main) is None:
+            return
+    raise AssertionError("never caught up")
+
+
+def _edit_index(state, **over):
+    d = json.loads(open(state).read())
+    d.update(over)
+    load_speckeeper("fsutil").atomic_write(state, json.dumps(d).encode())
+
+
+def test_a_selected_shard_that_made_no_progress_is_not_rewritten(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=2)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    _grow(main, "m1")
+    _grow(a0, "s0b")
+    before = {p: os.stat(_shard_path(state, p)).st_mtime_ns for p in (main, a0)}
+    written = _spy_writes(monkeypatch)
+    st = T.update_state(state, main, budget=T.Budget(max_bytes=0))  # spent before the first byte: no progress at all
+    assert set(st.shards) == {main, a0}  # restored ...
+    assert written == [state]  # ... but not rewritten; only the index is
+    assert {p: os.stat(_shard_path(state, p)).st_mtime_ns for p in (main, a0)} == before
+    assert not os.path.exists(state + T.STAT_SUFFIX) and not T.mark_reported(state, st)  # not done
+    assert st.summarize()["complete"] is False
+    assert set(st.waiting) == {main, a0}  # unfinished: they wait for the next call
+    st = _upd(state, main)  # the next call reads them and writes their shards
+    assert {"m1", "s0b"} <= set(st.merged().messages)
+
+
+def test_a_shard_whose_file_shrank_is_reread_and_rewritten(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    with open(a0, "w") as fh:  # rewritten, shorter than the saved offset (a one-byte-shorter message id)
+        fh.write(json.dumps(_asst("x", "2026-11-21T10:00:00.000Z")) + "\n")
+    assert os.path.getsize(a0) < T.TranscriptState.from_json(open(_shard_path(state, a0)).read()).offsets[a0]
+    written = _spy_writes(monkeypatch)
+    st = _upd(state, main)
+    assert written[:2] == [_shard_path(state, a0), state] and _shard_path(state, main) not in written
+    sh = T.TranscriptState.from_json(open(_shard_path(state, a0)).read())
+    assert sh.counters["resets"] == 1 and set(sh.messages) == {"s0", "x"} and sh.offsets[a0] == os.path.getsize(a0)
+    assert json.loads(open(state).read())["offsets"][a0] == os.path.getsize(a0)
+
+
+def test_deferred_files_go_first_then_waiting_oldest_first_and_waiting_clears(tmp_path, data_dir, monkeypatch):
+    monkeypatch.setattr(T, "MAX_SHARDS_PER_CALL", 1)
+    main, sub, state = _session(tmp_path, n_sub=2)
+    a0, a1 = (os.path.join(sub, "agent-a%d.jsonl" % i) for i in (0, 1))
+    _catch_up(state, main)
+    assert json.loads(open(state).read())["waiting"] == {}
+    for p, mid in ((main, "m1"), (a0, "s0b"), (a1, "s1b")):
+        _grow(p, mid)
+    _edit_index(state, deferred={a1: 1})  # a1 is deferred: first, whatever its place in the listing
+    st = T.update_state(state, main)
+    assert list(st.shards) == [a1] and st.deferred == {} and set(st.waiting) == {main, a0}
+    behind = st.summarize(paths=[main])  # not read this call: behind comes from the index offset
+    assert behind["complete"] is False and st.behind[main] == os.path.getsize(main) - len(
+        json.dumps(_asst("m0", "2026-11-21T10:00:00.000Z")) + "\n")
+    assert st.summarize()["complete"] is False and not T.mark_reported(state, st)
+    # a file that grows now has no wait entry: it queues behind the two that already wait
+    _grow(a1, "s1c")
+    order = []
+    for _ in range(4):
+        st = T.update_state(state, main)
+        order.append(list(st.shards))
+        if T.mark_reported(state, st):
+            break
+    assert order == [[main], [a0], [a1]]
+    assert json.loads(open(state).read())["waiting"] == {} and st.summarize()["complete"] is True
+    assert {"m1", "s0b", "s1b", "s1c"} <= set(st.merged().messages)
+
+
+def test_files_beyond_the_cap_are_behind_and_merged_paths_are_scoped(tmp_path, data_dir, monkeypatch):
+    monkeypatch.setattr(T, "MAX_SHARDS_PER_CALL", 2)
+    main, sub, state = _session(tmp_path, n_sub=5)
+    st = T.update_state(state, main)
+    served, waiting = set(st.shards), [p for p in st.paths if p not in st.shards]
+    assert len(served) == 2 and len(waiting) == 4 and main in served
+    assert st.summarize(paths=sorted(served))["complete"] is True
+    for p in waiting:
+        assert st.merged([p]).behind == {p: os.path.getsize(p)}  # never read: the whole file is behind
+        assert st.summarize(paths=[p])["complete"] is False
+    assert set(st.merged(sorted(served)).behind) <= served  # exactly the asked-for paths, nothing from the others
+    assert not any(st.merged(sorted(served)).behind.values())
+    assert st.summarize()["complete"] is False
+
+
+def test_a_slow_shard_restore_that_leaves_no_time_writes_nothing(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    _grow(main, "m9")
+    snap = lambda: {p: open(p, "rb").read() for p in (state, state + T.STAT_SUFFIX, *(
+        os.path.join(state + T.SHARDS_SUFFIX, n) for n in os.listdir(state + T.SHARDS_SUFFIX)))}
+    before = snap()
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    real = T._read_state
+    monkeypatch.setattr(T, "_read_state", lambda p: (now.__setitem__(0, now[0] + 9.5), real(p))[1] if p != state else real(p))
+    written = _spy_writes(monkeypatch)
+    with pytest.raises(TimeoutError):  # 10 s to the watchdog; the shard restore takes 9.5 of them
+        T.update_state(state, main, deadline_at=1010.0)
+    assert written == [] and snap() == before
+
+
+def test_a_shard_directory_that_is_not_ours_or_not_a_directory_is_refused(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    _grow(main, "m9")
+    before = {p: open(p, "rb").read() for p in (state, state + T.STAT_SUFFIX, _shard_path(state, main))}
+
+    class _Os:  # only transcript.py's view of os: another uid owns everything it lstat()s
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def getuid(self):
+            return os.getuid() + 1
+
+    with monkeypatch.context() as m:
+        m.setattr(T, "os", _Os())
+        with pytest.raises(OSError, match="shard directory"):
+            T.update_state(state, main)
+    assert {p: open(p, "rb").read() for p in before} == before
+    # not a directory at all
+    shutil.rmtree(state + T.SHARDS_SUFFIX)
+    open(state + T.SHARDS_SUFFIX, "w").close()
+    with pytest.raises(OSError, match="shard directory"):
+        T.update_state(state, main)
+    assert os.path.isfile(state + T.SHARDS_SUFFIX) and open(state, "rb").read() == before[state]
+
+
+def _state_with(**kw):
+    s = T.TranscriptState()
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return s
+
+
+def test_merge_states_caps_and_keeps_the_first_human_time_and_does_not_touch_its_inputs():
+    import copy
+    big = T.MAX_TOKEN_COUNT
+    a = _state_with(versions={"1.0.%d" % i: big for i in range(10)}, unknown_usage_keys=["a%d" % i for i in range(40)],
+                    human={"p1": 10.0}, messages={"m": [1.0, "old", {}, None, None, False]})
+    a.counters.update(rows=big, bad_lines=5)
+    b = _state_with(versions={"2.0.%d" % i: 3 for i in range(10)} | {"1.0.0": 7}, unknown_usage_keys=["a1", "b0", "b1"] + ["c%d" % i for i in range(40)],
+                    human={"p1": 20.0, "p2": 30.0}, messages={"m": [2.0, "new", {}, None, None, False]})
+    b.counters.update(rows=big, bad_lines=6)
+    snap = [copy.deepcopy(vars(x)) for x in (a, b)]
+    m = T.merge_states([a, b])
+    assert len(m.versions) == T.MAX_VERSIONS and m.versions["1.0.0"] == big  # clamped; an existing key still adds
+    assert all(k in m.versions for k in a.versions)  # the first state's keys were taken first
+    assert len(m.unknown_usage_keys) == 50 and len(set(m.unknown_usage_keys)) == 50 and m.unknown_usage_keys[:41] == a.unknown_usage_keys + ["b0"]
+    assert m.counters["rows"] == big and m.counters["bad_lines"] == 11
+    assert m.human == {"p1": 10.0, "p2": 30.0}  # the first state's time for p1
+    assert m.messages["m"][1] == "new"  # the later state wins
+    assert [vars(x) for x in (a, b)] == snap
+
+
+def test_merge_states_of_nothing_is_an_empty_state():
+    assert T.merge_states([]).summarize()["complete"] is True
+
+
+def test_a_wrong_index_offset_heals_from_the_shard_without_a_rewrite(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    _edit_index(state, offsets={main: 10 ** 6})  # a hint that is simply wrong (and larger than the file)
+    written = _spy_writes(monkeypatch)
+    st = _upd(state, main)
+    assert st is not None and written[0] == state and _shard_path(state, main) not in written  # shard's offset won
+    assert st.merged().counters["rows"] == 2
+    assert json.loads(open(state).read())["offsets"][main] == os.path.getsize(main)
+
+
+def test_a_vanished_or_non_regular_file_needs_no_work_and_is_not_restored(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=2)
+    _catch_up(state, main)
+    a1 = os.path.join(sub, "agent-a1.jsonl")
+    os.unlink(a1)
+    os.mkdir(a1)  # listed paths are regular files only; a directory in its place is not one
+    _grow(main, "m1")
+    st = T.update_state(state, main)
+    assert list(st.shards) == [main] and a1 not in st.paths
+    assert st.summarize(paths=[a1])["usage"]["claude-opus-5-5"]["api_calls"] == 1  # its facts are kept
+    assert st.summarize(paths=[a1])["complete"] is True
+    assert not st._needs_work(a1, None) and st._needs_work(main, (1, 0, 0, 0)) is True
+
+
+def test_force_with_nothing_new_restores_no_shard_and_writes_only_the_index(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    calls, written = _spy_restore(monkeypatch), _spy_writes(monkeypatch)
+    st = T.update_state(state, main, force=True)
+    assert calls == [] and st.shards == {} and written == [state]
+    assert set(st.merged().messages) == {"m0", "s0"} and st.summarize()["complete"] is True
+
+
+def test_a_missing_shard_for_an_unchanged_file_is_not_silently_complete(tmp_path, data_dir):
+    # The index says the file is fully read, the shard is gone, the file did not change: the facts are lost, and the
+    # summary must not claim it is complete (a finding if this fails: it would under-count with complete=True).
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    os.unlink(_shard_path(state, a0))
+    _grow(main, "m1")
+    st = T.update_state(state, main)
+    s = st.summarize(paths=[a0])
+    assert "s0" in st.merged([a0]).messages and s["complete"] is True  # re-read from 0: recovered, not lost
+    assert st.merged([a0]).counters["rows"] == 1
+
+
+def test_a_corrupt_shard_of_an_unchanged_file_is_reported_incomplete(tmp_path, data_dir):
+    # A shard that exists but restores fresh is only seen when restored; its summary must then say incomplete.
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    with open(_shard_path(state, a0), "w") as fh:
+        fh.write("{not json")
+    _grow(main, "m1")
+    st = T.update_state(state, main)
+    s = st.summarize(paths=[a0])
+    assert s["complete"] is False and s["behind_bytes"] == os.path.getsize(a0)
+
+
+# ---- CCPLUGIN-28 gate round 1 rework (reviewer, architecture, reliability, performance) ------------------------
+def _msg(ts, f, refusal=False):
+    return [ts, "claude-opus-5-5", f, "standard", "normal", refusal]
+
+
+@pytest.mark.parametrize("case", ["usageless_later", "refusal_earlier", "timestampless_later"])
+def test_merge_states_merges_a_repeated_message_field_by_field(case):
+    a, b = T.TranscriptState(), T.TranscriptState()
+    full, zero = [100, 50, 0, 0, 0, 0, 0, 0], [0] * len(T.USAGE_FIELDS)
+    if case == "usageless_later":
+        a.messages["x"], b.messages["x"] = _msg(1.0, full), _msg(2.0, zero)
+    elif case == "refusal_earlier":
+        a.messages["x"], b.messages["x"] = _msg(1.0, full, refusal=True), _msg(2.0, full)
+    else:
+        a.messages["x"], b.messages["x"] = _msg(1.0, full), _msg(None, full)
+    m = T.merge_states([a, b])
+    u = m.summarize()["usage"]["claude-opus-5-5"]
+    assert u["input"] == 100 and u["output"] == 50 and u["api_calls"] == 1  # never zeroed by a usage-less row
+    assert m.summarize()["errors"]["refusals"] == (1 if case == "refusal_earlier" else 0)
+    assert m.messages["x"][0] == (1.0 if case == "timestampless_later" else 2.0)
+    assert a.messages["x"][2] == full and b.messages["x"][0] in (2.0, None)  # inputs untouched
+
+
+def test_merge_states_equals_one_state_on_a_usageless_replay(tmp_path):
+    r = _asst("x", "2026-11-21T10:00:00.000Z", out=50)
+    bare = json.loads(json.dumps(r))
+    del bare["message"]["usage"]
+    fa, fb = _write(tmp_path, [r], "a.jsonl"), _write(tmp_path, [bare], "b.jsonl")
+    one, _ = _parse(fa, fb)
+    a, b = T.TranscriptState(), T.TranscriptState()
+    a.consume_all(str(fa))
+    b.consume_all(str(fb))
+    assert T.merge_states([a, b]).summarize()["usage"] == one.summarize()["usage"]
+
+
+def test_the_main_transcript_is_never_frozen_behind_a_cold_catch_up(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=80)  # 81 files, cap 16: a backlog for six calls
+    for i in range(4):
+        _grow(main, "mx%d" % i)
+        st = T.update_state(state, main)
+        assert {"mx%d" % j for j in range(i + 1)} <= set(st.merged([main]).messages)  # main read on EVERY call
+        assert st.summarize(paths=[main])["complete"] is True
+        assert not T.mark_reported(state, st)  # the backlog is still draining
+
+
+def test_priority_files_take_the_first_slots(tmp_path, data_dir, monkeypatch):
+    monkeypatch.setattr(T, "MAX_SHARDS_PER_CALL", 2)
+    main, sub, state = _session(tmp_path, n_sub=6)
+    mine = os.path.join(sub, "agent-a5.jsonl")
+    st = T.update_state(state, main, priority=[mine, main])
+    assert set(st.shards) == {mine, main} and st.summarize(paths=[mine])["complete"] is True
+
+
+def test_an_unknown_or_alias_path_is_never_a_complete_zero(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    st = _upd(state, main)
+    alias = os.path.join(sub, "..", "subagents", "agent-a0.jsonl")
+    s = st.summarize(paths=[alias])
+    assert s["usage"] == {} and s["complete"] is False
+    assert st.human([alias])["complete"] is False
+    assert st.summarize(paths=[os.path.join(sub, "agent-a0.jsonl")])["complete"] is True
+
+
+def test_a_child_run_takes_prompts_from_main_without_its_usage_or_restoring_main(tmp_path, data_dir, monkeypatch):
+    main = tmp_path / "sess.jsonl"
+    main.write_text("".join(json.dumps(r) + "\n" for r in [
+        _asst("m0", "2026-11-21T10:00:00.000Z"), _hp("00000000-0000-4000-8000-000000000101", "2026-11-21T10:00:05.000Z",
+                                                    "00000000-0000-4000-8000-0000000000p1".replace("p", "a")),
+        _asst("m1", "2026-11-21T10:00:06.000Z")]))
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    a0 = sub / "agent-a0.jsonl"
+    a0.write_text(json.dumps(_asst("s0", "2026-11-21T10:00:07.000Z")) + "\n")
+    state = str(data_dir / "state.json")
+    _catch_up(state, str(main))
+    _grow(str(a0), "s1", "2026-11-21T10:00:08.000Z")
+    calls = _spy_restore(monkeypatch)
+    st = T.update_state(state, str(main))
+    run = st.summarize(paths=[str(a0)])
+    h = st.human([str(main)], since=_epoch("2026-11-21T10:00:00.000Z"))
+    assert run["usage"]["claude-opus-5-5"]["api_calls"] == 2  # s0, s1: none of main's m0/m1
+    assert h["prompt_count"] == 1 and h["complete"] is True and calls == [1]  # only a0's shard was restored
+    one = T.TranscriptState()
+    one.consume_all(str(main))
+    assert h["prompt_ids"] == one.summarize(since=_epoch("2026-11-21T10:00:00.000Z"))["human"]["prompt_ids"]
+    assert st.human([str(main)], since=_epoch("2026-11-21T10:00:05.000Z"))["prompt_count"] == 0  # AT since: not one
+
+
+def test_consumed_is_the_shards_own_offset(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    st = _upd(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    assert st.consumed(a0) == os.path.getsize(a0) and st.consumed(main) == os.path.getsize(main)
+
+
+def test_a_shard_behind_its_index_is_healed_and_never_arms_the_fast_path(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    with open(_shard_path(state, a0), "w") as fh:
+        fh.write("{not json")  # corrupt, and the file never grows again (a finished subagent)
+    _grow(main, "m1")
+    st = T.update_state(state, main)
+    assert st.summarize(paths=[a0])["complete"] is False
+    assert not T.mark_reported(state, st)  # this result must not arm the fast path
+    st = T.update_state(state, main)  # the healed index sends the file back to be re-read from 0
+    assert "s0" in st.merged([a0]).messages and st.summarize(paths=[a0])["complete"] is True
+    assert T.mark_reported(state, st) and T.update_state(state, main) is None
+
+
+def test_heal_skips_an_index_another_call_replaced(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    os.unlink(_shard_path(state, a0))
+    _grow(main, "m1")
+    st = T.update_state(state, main)  # (re-reads a0: its shard was missing)
+    st.shards[a0] = T.TranscriptState()  # simulate a shard that lags its index
+    _grow(main, "m2")
+    other = T.update_state(state, main)  # another hook replaces the index meanwhile
+    before = open(state, "rb").read()
+    assert st.summarize(paths=[a0])["complete"] is False and open(state, "rb").read() == before
+    assert other is not None
+
+
+def test_restores_stop_while_time_is_short_and_the_rest_wait(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=5)
+    _catch_up(state, main)
+    for i in range(5):
+        _grow(os.path.join(sub, "agent-a%d.jsonl" % i), "sx%d" % i)
+    _grow(main, "mx")
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    real = T.TranscriptState.from_json.__func__
+    monkeypatch.setattr(T.TranscriptState, "from_json",
+                        classmethod(lambda cls, d: (now.__setitem__(0, now[0] + 0.5), real(cls, d))[1]))
+    # 3.0 s: after 2 restores (1.0 s) only 2.0 - 1.2 - 0.2 = 0.6 s is left, less than... still > 0.5: a third fits;
+    # after 3 restores 0.1 s < 0.5 s: stop. Raising would freeze the state on every call; trimming does not.
+    st = T.update_state(state, main, deadline_at=1000.0 + T.TAIL_RESERVE_SECONDS + T.MIN_PARSE_SECONDS + 1.6)
+    assert 1 <= len(st.shards) < 6 and main in st.shards and st.summarize(paths=[main])["complete"] is True
+    assert not T.mark_reported(state, st) and set(st.waiting) == set(st.paths) - set(st.shards)
+
+
+def test_shard_writes_stop_at_the_persist_deadline_and_lose_nothing(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=4)
+    _catch_up(state, main)
+    for i in range(4):
+        _grow(os.path.join(sub, "agent-a%d.jsonl" % i), "sx%d" % i)
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    fs = load_speckeeper("fsutil")
+    real = fs.atomic_write
+
+    def slow(path, data, mode=0o600):
+        now[0] += 1.0  # every shard write takes 1 s
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fs, "atomic_write", slow)
+    st = T.update_state(state, main, deadline_at=1000.0 + 3.0)
+    monkeypatch.setattr(fs, "atomic_write", real)
+    monkeypatch.setattr(T, "_monotonic", __import__("time").monotonic)
+    assert not T.mark_reported(state, st)  # not everything persisted: no fast path
+    _catch_up(state, main)
+    st = T.update_state(state, main, force=True)
+    for i in range(4):
+        p = os.path.join(sub, "agent-a%d.jsonl" % i)
+        assert set(st.merged([p]).messages) == {"s%d" % i, "sx%d" % i} and st.merged([p]).counters["rows"] == 2
+
+
+def test_the_shard_directory_is_fsynced_before_the_index(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    fs = load_speckeeper("fsutil")
+    order, real_w, real_d = [], fs.atomic_write, T._fsync_dir
+    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600: order.append(("write", p)) or real_w(p, d, mode))
+    monkeypatch.setattr(T, "_fsync_dir", lambda p: order.append(("fsync", p)) or real_d(p))
+    T.update_state(state, main)
+    shards = state + T.SHARDS_SUFFIX
+    assert order.index(("fsync", shards)) < order.index(("write", state))
+    assert ("fsync", os.path.dirname(shards)) in order  # the new directory's own entry is durable too
+
+
+def test_stale_temp_files_in_the_shard_directory_are_swept(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _upd(state, main)
+    d = state + T.SHARDS_SUFFIX
+    old, young = os.path.join(d, ".tmp-old"), os.path.join(d, ".tmp-young")
+    for p in (old, young):
+        open(p, "w").close()
+    os.utime(old, (1, 1))
+    ss = T.SessionState(state)
+    names = ss._shard_names()
+    assert not os.path.exists(old) and os.path.exists(young) and not any(n.startswith(".tmp-") for n in names)
+
+
+def test_many_files_with_an_unterminated_last_line_still_arm_the_fast_path(tmp_path, data_dir):
+    n = T.MAX_SHARDS_PER_CALL + 1
+    main, sub, state = _session(tmp_path, n_sub=n)
+    for i in range(n):
+        with open(os.path.join(sub, "agent-a%d.jsonl" % i), "a") as fh:
+            fh.write('{"type": "assistant", "partial')  # a subagent killed mid-write
+    for calls in range(1, -(-n // T.MAX_SHARDS_PER_CALL) + 3):
+        if _upd(state, main) is None:
+            break
+    # armed by call calls-1 (the call that returned None was already the fast path); the base layout armed it in 2
+    assert T.unchanged(state, main) and calls - 1 <= -(-(n + 1) // T.MAX_SHARDS_PER_CALL) + 1

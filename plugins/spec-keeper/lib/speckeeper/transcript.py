@@ -21,7 +21,9 @@ The invariants it implements:
 * **One API message is split across several rows, each repeating the same ``usage``.** Usage is
   keyed by ``message.id`` and the LAST row seen wins, so a split message is counted once. A naive
   sum over-counts by about 63-74 %. The key is global to the state, so feeding several files (a
-  fork replays its parent's history with the same ids) still counts each message once.
+  fork replays its parent's history with the same ids) still counts each message once. The persisted hook state
+  (``update_state``) is sharded per transcript file (CCPLUGIN-28), and ``merge_states`` / ``SessionState.merged``
+  re-apply the same global key across every shard summarised together.
 * **Refusals** are assistant messages with ``stop_reason == "refusal"``, counted once per message. The ``system``
   rows ``model_refusal_fallback``/``model_refusal_no_fallback`` accompany such a message and are NOT counted again
   (observed paired; whether a ``no_fallback`` row can appear without an assistant refusal is unverified).
@@ -45,6 +47,7 @@ The invariants it implements:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -715,6 +718,63 @@ def _cap(d: dict) -> dict:
     return out
 
 
+def merge_states(states) -> "TranscriptState":
+    """One ``TranscriptState`` with the facts of several (the per-file shards of a session, or the states of a
+    parent session and its fork), deduped as ONE state dedupes while parsing (CCPLUGIN-28):
+
+    * a message seen in two states is merged field by field as ``_assistant`` merges a repeated row (reviewer gate,
+      CCPLUGIN-28): a refusal once seen stays, a timestamp-less later entry keeps the earlier time, and a later entry
+      with all-zero usage (a usage-less row) never zeroes earlier usage; otherwise the LATER state wins;
+    * API errors by ``message.id``, tool errors by ``tool_use_id``, interrupts and denials by row uuid, the LATER
+      state winning. This assumes a replayed row is byte-identical to its original, as CCPLUGIN-2 row 13 observed
+      (same uuid and timestamp); a prompt keeps its first-seen time, a message its last;
+    * a human prompt keeps the time of the first state that has it;
+    * a tool error whose ``tool_use`` row is in another state gets that tool's name, as a cross-file parse would;
+    * counters and version counts are summed, under the same caps a parse applies.
+
+    The result shares its entries with the inputs: summarise it, never ``consume`` into it."""
+    out = TranscriptState()
+    for s in states:
+        if not out.messages:
+            out.messages.update(s.messages)
+        else:
+            om = out.messages
+            for mid, e in s.messages.items():
+                o = om.get(mid)
+                if o is None:
+                    om[mid] = e
+                    continue
+                keep_usage = not any(e[2]) and any(o[2])
+                om[mid] = [e[0] if e[0] is not None else o[0], e[1],
+                           o[2] if keep_usage else e[2], o[3] if keep_usage else e[3], o[4] if keep_usage else e[4],
+                           bool(o[5] or e[5])]
+        out.api_errors.update(s.api_errors)
+        for pid, t in s.human.items():
+            out.human.setdefault(pid, t)
+        out.interrupts.update(s.interrupts)
+        out.denials.update(s.denials)
+        out.tool_errors.update(s.tool_errors)
+        out.tool_names.update(s.tool_names)
+        out.pending_errors.update(s.pending_errors)
+        out.activity.update(s.activity)
+        for v, n in s.versions.items():
+            if v in out.versions or len(out.versions) < MAX_VERSIONS:
+                out.versions[v] = min(MAX_TOKEN_COUNT, out.versions.get(v, 0) + n)
+        for k in s.unknown_usage_keys:
+            if k not in out.unknown_usage_keys and len(out.unknown_usage_keys) < 50:
+                out.unknown_usage_keys.append(k)
+        for k, n in s.counters.items():
+            out.counters[k] = min(MAX_TOKEN_COUNT, out.counters.get(k, 0) + n)
+        for coll in ("offsets", "skipping", "behind", "deferred"):
+            getattr(out, coll).update(getattr(s, coll))
+        out.io_errors += s.io_errors
+    for tid in [t for t in out.pending_errors if t in out.tool_errors or t in out.tool_names]:
+        ts = out.pending_errors.pop(tid)
+        if tid not in out.tool_errors:
+            out.tool_errors[tid] = [ts, out.tool_names.pop(tid)]
+    return out
+
+
 def _num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and (not isinstance(x, float) or math.isfinite(x))
 
@@ -905,17 +965,20 @@ def read_subagent_meta(transcript_path: str) -> dict:
 UPDATE_DEADLINE_SECONDS = 1.5
 MIN_PARSE_SECONDS = 0.2
 #: With an absolute ``deadline_at`` (the hook's own watchdog time), what ``update_state`` leaves after the parse for
-#: persisting the state and for the caller's ``summarize`` and spool. Measured on a 14.8 MB state after the
-#: CCPLUGIN-27 speed-ups: to_json about 0.35 s, the fsync'd write 0.05-0.6 s, summarize about 0.2 s.
+#: persisting the state and for the caller's ``summarize`` and spool. Measured on a 14.8 MB single-file state after
+#: the CCPLUGIN-27 speed-ups: to_json about 0.35 s, the fsync'd write 0.05-0.6 s, summarize about 0.2 s. Sharded
+#: (CCPLUGIN-28) the persist of the same session is at most 0.15 s at load 12; the reserve is kept for the caller.
 TAIL_RESERVE_SECONDS = 1.2
 _monotonic = time.monotonic  # the clock of update_state's deadline (a test seam)
 STAT_SUFFIX = ".stat"
 #: A state this big already takes several seconds to restore (14.8 MB took 0.6-1.6 s), so a larger one could never
 #: finish inside the hook watchdog: ``update_state`` raises OSError and the state is never overwritten (security and
 #: reliability gates, CCPLUGIN-27). Recovery is by hand: delete the state file, and the next call re-reads from 0.
+#: Since CCPLUGIN-28 the cap applies to the index and to each shard on its own, so only one transcript whose own
+#: shard passes it hits the cap; delete that shard (``<state_path>.shards/``) to re-read just that file.
 MAX_STATE_BYTES = 64 * 1024 * 1024
 MAX_STAT_BYTES = 16 * 1024 * 1024
-_STAT_VERSION = 2  # 2: [size, mtime_ns, inode, ctime_ns]
+_STAT_VERSION = 3  # 2: [size, mtime_ns, inode, ctime_ns]; 3: the state file is a shard index (CCPLUGIN-28)
 
 
 def transcript_files(main_transcript_path: str) -> tuple[list[str], dict]:
@@ -1042,33 +1105,318 @@ def _ids(v) -> bool:
     return isinstance(v, list) and len(v) == 4 and all(type(x) is int for x in v)
 
 
+# ------------------------------------------------------------------ sharded session state (CCPLUGIN-28)
+#: Where a session's per-transcript shards live: ``<state_path>.shards/<sha256(path)[:40]>.json``, one
+#: ``TranscriptState`` per transcript file. ``state_path`` itself holds only the small index below.
+SHARDS_SUFFIX = ".shards"
+#: Most shards one ``update_state`` call restores (and so writes back, each one fsync'd). A file that grew past this
+#: many others waits for a later call, oldest first (``waiting``), and the call reports "not done" meanwhile. It
+#: bounds the persist cost of a cold catch-up over thousands of subagent files. The ``priority`` files (by default
+#: the main transcript) always take the first slots after a deferred file, so a backlog never freezes them.
+MAX_SHARDS_PER_CALL = 16
+#: With ``deadline_at``, shard writes stop this long before it (performance gate): a shard not written keeps its old
+#: index entry and is re-parsed next call (its own offset is authoritative), leaving time for the index write and the
+#: caller's summarize and spool.
+PERSIST_STOP_SECONDS = 0.6
+#: A ``.tmp-*`` file in the shard directory older than this is a write killed mid-way, and is removed.
+TMP_SWEEP_SECONDS = 600.0
+_INDEX_LAYOUT = 2  # 2: seen sizes and an index copy of each file's human prompts
+
+
+def _shard_name(path: str) -> str:
+    return hashlib.sha256(path.encode("utf-8", "surrogateescape")).hexdigest()[:40] + ".json"
+
+
+def _fsync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class SessionState:
+    """The persisted parser state of one session, sharded per transcript file (CCPLUGIN-28).
+
+    ``update_state`` returns one. It restores only the shards of the files that grew; every other shard stays on
+    disk until ``merged``, ``summarize`` or ``consumed`` asks for it. A shard's own offset is authoritative: the index
+    only says which files may need work, so a shard newer than the index is never re-counted, and a lost or corrupt
+    shard re-reads its file from 0 (``message.id`` dedupe makes that safe).
+
+    A run's summary reads its OWN file: ``summarize(paths=[run_file])``. Human prompts, which count toward every run
+    open at the time (CC_PLUGIN_DEEPDIVE §6.2), come from ``human([main])``, which reads the index's copy and restores
+    no shard. Never add the main file to a subagent run's ``paths``: that would count main's usage and time in the
+    child run too (architecture gate). ``merged``/``summarize``/``consumed`` may restore shards outside the lock and
+    so may raise ``OSError``; a hook handles that exactly like an ``update_state`` error."""
+
+    def __init__(self, state_path: str) -> None:
+        self.state_path = state_path
+        self.offsets: dict[str, int] = {}   # path -> offset of its shard as last persisted (a hint, never trusted)
+        self.skipping: dict[str, int] = {}
+        self.deferred: dict[str, int] = {}
+        self.waiting: dict[str, int] = {}   # path -> call seq when it first had to wait for a slot (FIFO)
+        self.seen: dict[str, int] = {}      # path -> file size at which its shard last reached a consumable end
+        self.prompts: dict[str, dict] = {}  # path -> {promptId: ts}: its shard's human prompts, for human()
+        self.seq = 0
+        self.behind: dict[str, int] = {}    # NOT persisted: recomputed from the stats on every call
+        self.paths: list[str] = []          # the session's transcript files at this call, main first
+        self.shards: dict[str, TranscriptState] = {}
+        self._dir_ok = False
+        self._index_id = None
+        self._stat_pending = None
+
+    @property
+    def io_errors(self) -> int:
+        """Files this call failed to read (not persisted)."""
+        return sum(s.io_errors for s in self.shards.values())
+
+    def known_paths(self) -> list[str]:
+        """Every transcript this state has facts for or can see now: the current files first (main, then
+        subagents newest first), then any that has gone since."""
+        seen = dict.fromkeys(self.paths)
+        for p in self.offsets:
+            seen.setdefault(p, None)
+        return list(seen)
+
+    # ---------------------------------------------------------------- shards
+    def _shards_dir(self) -> str:
+        d = self.state_path + SHARDS_SUFFIX
+        if not self._dir_ok:
+            try:
+                st = os.lstat(d)
+            except FileNotFoundError:
+                return d  # nothing persisted yet; created on the first write
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise OSError("the transcript state shard directory is not a directory this user owns")
+            self._dir_ok = True
+        return d
+
+    def shard(self, path: str) -> TranscriptState:
+        """The shard of ``path``, restored on first use. A missing shard is a fresh one; a corrupt or foreign one
+        (holding another file's offsets) is fresh too. Raises ``OSError`` if it exists but cannot be read."""
+        sh = self.shards.get(path)
+        if sh is None:
+            raw = _read_state(os.path.join(self._shards_dir(), _shard_name(path)))
+            sh = TranscriptState.from_json(raw.decode("utf-8", "replace")) if raw else TranscriptState()
+            if not all(set(c) <= {path} for c in (sh.offsets, sh.skipping, sh.deferred, sh.activity)):
+                sh = TranscriptState()
+            self.shards[path] = sh
+        return sh
+
+    def consumed(self, path: str) -> int:
+        """Bytes of ``path`` its shard has consumed: the authoritative offset (``seq`` of a run is derived from it; take
+        the summary from the same ``SessionState`` so the two agree). Restores the shard if needed."""
+        return self.shard(path).offsets.get(path, 0)
+
+    def _unknown(self, p: str) -> bool:
+        return p not in self.offsets and p not in self.behind and p not in self.paths
+
+    def merged(self, paths=None) -> TranscriptState:
+        """One ``TranscriptState`` over the shards of ``paths`` (default: ``known_paths()``), deduped across them by
+        ``message.id`` as one state would be (``merge_states``). Restores any shard not yet restored, so asking for
+        every file of a large session costs a read of every shard: a hook asks for its run's own file only. Its
+        ``behind`` is this call's, so ``summarize`` reports ``complete`` for exactly these files.
+
+        A path this state does not know (an alias such as a different spelling of the same file) and a shard behind
+        its index (corrupt or lost since) are reported incomplete, never as a complete zero. A lagging shard is also
+        healed: its index entry is lowered so the next ``update_state`` re-reads the file, and this result can no
+        longer arm the fast path."""
+        paths = self.known_paths() if paths is None else list(paths)
+        out = merge_states([self.shard(p) for p in paths])
+        out.behind = {p: self.behind[p] for p in paths if p in self.behind}
+        out.skipping = {p: self.skipping[p] for p in paths if p in self.skipping}
+        lagging = []
+        for p in paths:
+            lag = self.offsets.get(p, 0) - self.shards[p].offsets.get(p, 0)
+            if lag > 0:
+                out.behind[p] = max(out.behind.get(p, 0), lag)
+                lagging.append(p)
+            elif self._unknown(p):
+                out.behind[p] = max(out.behind.get(p, 0), 1)
+        if lagging:
+            self._heal(lagging)
+        return out
+
+    def summarize(self, since: float | None = None, until: float | None = None, paths=None) -> dict:
+        """``TranscriptState.summarize`` over ``merged(paths)``."""
+        return self.merged(paths).summarize(since=since, until=until)
+
+    def human(self, paths, since: float | None = None, until: float | None = None) -> dict:
+        """``prompt_count``, ``prompt_ids`` (uuid-shaped, at most 200) and ``complete`` of the human prompts in
+        ``paths``, windowed exactly as ``summarize`` windows them (a prompt AT ``since`` is not counted). Read from
+        the index's copy, so a subagent run's prompt count never restores the main shard (performance gate)."""
+        merged: dict[str, float | None] = {}
+        complete = True
+        for p in paths:
+            src = self.shards[p].human if p in self.shards else self.prompts.get(p, {})
+            for pid, t in src.items():
+                merged.setdefault(pid, t)
+            if self.behind.get(p, 0) or p in self.skipping or self._unknown(p):
+                complete = False
+        windowed = since is not None or until is not None
+        prompts = sorted((t if t is not None else 0.0, pid) for pid, t in merged.items()
+                         if (not windowed or (t is not None and (since is None or t > since)
+                                              and (until is None or t <= until))))
+        return {"prompt_count": len(prompts),
+                "prompt_ids": [pid for _, pid in prompts if _UUID.fullmatch(pid)][:_MAX_PROMPT_IDS],
+                "complete": complete}
+
+    def _heal(self, paths) -> None:
+        """Lower the index entry of shards found behind it, under the lock and only if the index is still the one
+        this state read or wrote (reliability gate F2). Best effort: a failure leaves it reported incomplete."""
+        from speckeeper.fsutil import atomic_write, locked
+
+        self._stat_pending = None
+        try:
+            with locked(self.state_path):
+                if self._index_id is None or _file_id(self.state_path) != self._index_id:
+                    return  # another call replaced the index and planned from the shards itself
+                for p in paths:
+                    off = self.shards[p].offsets.get(p, 0)
+                    if off:
+                        self.offsets[p] = off
+                    else:
+                        self.offsets.pop(p, None)
+                    self.seen.pop(p, None)
+                    self.prompts.pop(p, None)
+                atomic_write(self.state_path, self._index_json())
+                self._index_id = _file_id(self.state_path)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- index
+    _MAPS = ("offsets", "skipping", "deferred", "waiting", "seen")
+
+    def _index_json(self) -> bytes:
+        return json.dumps({"v": PARSER_VERSION, "layout": _INDEX_LAYOUT, "seq": self.seq,
+                           **{k: getattr(self, k) for k in self._MAPS}, "prompts": self.prompts},
+                          separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def _from_index(cls, state_path: str, raw: bytes) -> "SessionState":
+        """Restore the index. Anything unexpected (another layout, the pre-CCPLUGIN-28 single-file state, a
+        malformed entry) gives a fresh index: every file is then checked against its shard, which costs time once
+        and never a count."""
+        ss = cls(state_path)
+        if not raw:
+            return ss
+        try:
+            d = json.loads(raw.decode("utf-8", "replace"), parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            return ss
+        if not (isinstance(d, dict) and type(d.get("v")) is int and d["v"] == PARSER_VERSION
+                and type(d.get("layout")) is int and d["layout"] == _INDEX_LAYOUT and _count(d.get("seq"))):
+            return ss
+        maps = {}
+        for k in cls._MAPS:
+            m = d.get(k)
+            if not (isinstance(m, dict) and all(isinstance(p, str) and _count(v) for p, v in m.items())):
+                return ss
+            maps[k] = m
+        pr = d.get("prompts")
+        if not (isinstance(pr, dict) and all(
+                isinstance(p, str) and isinstance(m, dict) and all(isinstance(k, str) and _ts_ok(t) for k, t in m.items())
+                for p, m in pr.items())):
+            return ss
+        ss.seq = d["seq"]
+        for k in cls._MAPS:
+            setattr(ss, k, maps[k])
+        ss.prompts = pr
+        return ss
+
+    def _shard_names(self, now: float | None = None) -> set:
+        """The shard files that exist now: ONE directory listing, so a lost shard of an UNCHANGED file is noticed
+        (test-engineer gate) without a stat per file. A ``.tmp-*`` left by a killed write is removed once old."""
+        d = self._shards_dir()
+        try:
+            names = os.listdir(d)
+        except FileNotFoundError:
+            return set()
+        now = time.time() if now is None else now
+        for n in names:
+            if n.startswith(".tmp-"):
+                p = os.path.join(d, n)
+                with contextlib.suppress(OSError):
+                    if now - os.lstat(p).st_mtime > TMP_SWEEP_SECONDS:
+                        os.unlink(p)
+        return {n for n in names if not n.startswith(".tmp-")}
+
+    def _needs_work(self, path: str, st, shards: set | None = None) -> bool:
+        if st is None:
+            return False  # missing or not a regular file: consume would be a no-op
+        if shards is not None and self.offsets.get(path, 0) > 0 and _shard_name(path) not in shards:
+            return True  # its facts are gone: re-read the file from 0
+        if path in self.skipping or path in self.deferred:
+            return True
+        # A file whose last line is still being written stays short of its size on purpose: once its shard reached a
+        # consumable end at this size, it needs no work until the size moves (performance gate).
+        return st[0] != self.seen.get(path, self.offsets.get(path, 0))
+
+    def _write(self, dirty, stop_at: float | None = None) -> list:
+        """Write the dirty shards, then the index LAST (an index never runs ahead of its shards). With ``stop_at``
+        (monotonic) the shard writes stop there; the shards not written are returned and the caller reverts their
+        index entries before the index is written."""
+        from speckeeper.fsutil import atomic_write
+
+        unwritten = []
+        if dirty:
+            d = self._shards_dir()
+            if not self._dir_ok:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(d, 0o700)
+                self._shards_dir()  # re-checked after the mkdir: never write through a planted symlink
+                if not self._dir_ok:
+                    raise OSError("the transcript state shard directory could not be created")
+                _fsync_dir(os.path.dirname(d) or ".")
+            wrote = False
+            for i, p in enumerate(dirty):
+                if stop_at is not None and wrote and _monotonic() >= stop_at:
+                    unwritten = list(dirty[i:])
+                    break
+                atomic_write(os.path.join(d, _shard_name(p)), self.shards[p].to_json().encode("utf-8"))
+                wrote = True
+            if wrote:
+                _fsync_dir(d)  # the shard renames are durable before the index that points past them
+        return unwritten
+
+    def _write_index(self) -> None:
+        from speckeeper.fsutil import atomic_write
+        atomic_write(self.state_path, self._index_json())
+        self._index_id = _file_id(self.state_path)
+
+
 def update_state(state_path: str, main_transcript_path: str, budget: "Budget | None" = None,
                  seconds: float = UPDATE_DEADLINE_SECONDS, force: bool = False,
-                 deadline_at: float | None = None) -> "TranscriptState | None":
+                 deadline_at: float | None = None, priority=None) -> "SessionState | None":
     """Bring the persisted parser state of one session up to date with its transcripts, for a hook.
 
     Returns ``None`` when nothing changed since a result was last marked reported (the stat-only fast path: no
     restore, no parse, no write; the caller skips ``summarize`` and the spool too). Otherwise returns the updated
-    state, already persisted; once the caller has summarised and spooled it, it calls ``mark_reported`` to arm the
-    fast path. Raises ``OSError`` if the saved state exists but cannot be read; nothing is written then.
+    ``SessionState``, already persisted; once the caller has summarised and spooled it, it calls ``mark_reported`` to
+    arm the fast path. Raises ``OSError`` if the saved index or a needed shard exists but cannot be read; nothing is
+    written then.
 
+    * The state is sharded per transcript (CCPLUGIN-28): ``state_path`` is a small index, and each file's facts are
+      a ``TranscriptState`` under ``<state_path>.shards/``. A call restores and rewrites only the shards of files
+      that grew (at most ``MAX_SHARDS_PER_CALL``), so its cost follows the new data, not the session. ``priority``
+      (paths; default: the main transcript) take the first slots after a deferred file: pass the hook's own run file.
     * Without ``deadline_at``, the deadline starts at entry, BEFORE the restore, so restore + parse fit ``seconds``;
       the parse gets what is left, at most ``DEFAULT_DEADLINE_SECONDS`` and at least ``MIN_PARSE_SECONDS``.
       ``summarize`` and the caller's own work are outside it.
-    * The state and its sidecar are written under ``fsutil.locked(state_path)`` (concurrent Stop/SubagentStop
-      hooks of one session), each by ``fsutil.atomic_write``. The sidecar is removed BEFORE the state is
-      replaced, and rewritten only by ``mark_reported``, and only when the parse reached the end of every file
-      with no read error, so a crash or the watchdog at any point leaves either no sidecar (next call does the
-      full work) or a matching pair.
+    * The index and shards are written under ``fsutil.locked(state_path)`` (concurrent Stop/SubagentStop hooks of
+      one session), each by ``fsutil.atomic_write``, shards first, then an fsync of the shard directory, and the
+      index last. The sidecar is removed BEFORE any of them is replaced, and rewritten only by ``mark_reported``, and
+      only when the parse reached the end of every file with no read error, so a crash or the watchdog at any point
+      leaves either no sidecar (next call does the full work) or a matching set.
     * The stats are taken before the parse, so a file that grows during it no longer matches next time.
     * ``force=True`` skips the fast path (e.g. a terminal event that must summarise anyway).
     * ``deadline_at`` (a ``time.monotonic()`` value: when the hook's watchdog fires) makes the budget relative to
-      the hook rather than to this call: the parse ends ``TAIL_RESERVE_SECONDS`` before it. If after the restore
-      less than ``TAIL_RESERVE_SECONDS + MIN_PARSE_SECONDS`` is left, it raises ``TimeoutError`` and writes
-      nothing, rather than be killed mid-persist. A restore that ALWAYS overruns therefore raises on every call
-      and the state stops advancing; the way out is sharding the state (CCPLUGIN-28), or a call without
-      ``deadline_at``."""
-    from speckeeper.fsutil import atomic_write, locked
+      the hook rather than to this call: shards are restored while at least ``TAIL_RESERVE_SECONDS +
+      MIN_PARSE_SECONDS`` plus the slowest restore so far is left (the rest wait), the parse ends
+      ``TAIL_RESERVE_SECONDS`` before it, and shard writes stop ``PERSIST_STOP_SECONDS`` before it. If even the first
+      restore leaves less than ``TAIL_RESERVE_SECONDS + MIN_PARSE_SECONDS``, it raises ``TimeoutError`` and writes
+      nothing, rather than be killed mid-persist."""
+    from speckeeper.fsutil import locked
 
     start = _monotonic()
     paths, stats = transcript_files(main_transcript_path)  # once, before the parse: growth during it never matches
@@ -1077,8 +1425,27 @@ def update_state(state_path: str, main_transcript_path: str, budget: "Budget | N
     with locked(state_path):
         if not force and unchanged(state_path, main_transcript_path, stats):
             return None  # another hook caught up (and reported) while this one waited for the lock
-        raw = _read_state(state_path)  # raises (and nothing is written) on anything but "no state yet"
-        st = TranscriptState.from_json(raw.decode("utf-8", "replace")) if raw else TranscriptState()
+        ss = SessionState._from_index(state_path, _read_state(state_path))  # raises on anything but "no state yet"
+        ss._index_id = _file_id(state_path)
+        ss.paths = paths
+        pos = {p: i for i, p in enumerate(paths)}
+        prio = set(priority) if priority is not None else {main_transcript_path}
+        shards = ss._shard_names()
+        need = [p for p in paths if ss._needs_work(p, stats.get(p), shards)]
+        need.sort(key=lambda p: (0 if p in ss.deferred else 1, 0 if p in prio else 1,
+                                 ss.waiting.get(p, MAX_TOKEN_COUNT), pos[p]))
+        selected, rest = need[:MAX_SHARDS_PER_CALL], need[MAX_SHARDS_PER_CALL:]
+        restored, slowest = [], 0.0
+        for p in selected:
+            if deadline_at is not None and restored and (
+                    deadline_at - _monotonic() - TAIL_RESERVE_SECONDS - MIN_PARSE_SECONDS < slowest):
+                break  # the next restore might eat the parse time: it waits (reliability gate F3)
+            t0 = _monotonic()
+            ss.shard(p)  # the restore: raises (and nothing is written) on an unreadable shard
+            slowest = max(slowest, _monotonic() - t0)
+            restored.append(p)
+        rest = selected[len(restored):] + rest
+        selected = restored
         if budget is None:
             if deadline_at is not None:
                 left = deadline_at - _monotonic() - TAIL_RESERVE_SECONDS
@@ -1087,23 +1454,62 @@ def update_state(state_path: str, main_transcript_path: str, budget: "Budget | N
             else:
                 left = seconds - (_monotonic() - start)
             budget = Budget(seconds=min(DEFAULT_DEADLINE_SECONDS, max(MIN_PARSE_SECONDS, left)), clock=_monotonic)
-        done = st.consume_many(paths, budget)
+        done, dirty, before = not rest, [], {}
+        for p in selected:
+            sh = ss.shards[p]
+            before[p] = {k: getattr(ss, k).get(p) for k in SessionState._MAPS + ("prompts",)}
+            mark = (sh.offsets.get(p), sh.skipping.get(p), sh.deferred.get(p), tuple(sh.counters.values()))
+            finished = sh.consume_many([p], budget)
+            done = finished and done
+            if mark != (sh.offsets.get(p), sh.skipping.get(p), sh.deferred.get(p), tuple(sh.counters.values())):
+                dirty.append(p)
+            for coll, val in (("offsets", sh.offsets.get(p)), ("skipping", sh.skipping.get(p)),
+                              ("deferred", sh.deferred.get(p)), ("prompts", dict(sh.human) if sh.human else None)):
+                if val is None:
+                    getattr(ss, coll).pop(p, None)
+                else:
+                    getattr(ss, coll)[p] = val
+            if finished and not sh.io_errors and p not in sh.skipping and p not in sh.deferred and p in stats:
+                ss.seen[p] = stats[p][0]
+                ss.waiting.pop(p, None)
+            else:
+                ss.seen.pop(p, None)
+                ss.waiting.setdefault(p, ss.seq)
+            if p in sh.behind:
+                ss.behind[p] = sh.behind[p]
+        for p in rest:
+            ss.waiting.setdefault(p, ss.seq)
+        for p in paths:
+            if p not in ss.shards:
+                st = stats.get(p)
+                if st is not None:
+                    ss.behind[p] = max(0, st[0] - ss.offsets.get(p, 0))  # a partial last line is behind too, as before
+        ss.seq = min(MAX_TOKEN_COUNT, ss.seq + 1)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(state_path + STAT_SUFFIX)
-        atomic_write(state_path, st.to_json().encode("utf-8"))
-        if done and not st.io_errors:
-            st._stat_pending = {"v": _STAT_VERSION, "parser": PARSER_VERSION, "state": _file_id(state_path),
-                                "files": stats}
-    return st
+        unwritten = ss._write(dirty, None if deadline_at is None else deadline_at - PERSIST_STOP_SECONDS)
+        for p in unwritten:  # its progress is not on disk: the index keeps the old entry, and it is re-parsed
+            for k, v in before[p].items():
+                if v is None:
+                    getattr(ss, k).pop(p, None)
+                else:
+                    getattr(ss, k)[p] = v
+            ss.waiting.setdefault(p, ss.seq)
+            ss.shards.pop(p, None)  # a later merged() restores the persisted shard, so the summary matches the disk
+            done = False
+        ss._write_index()
+        if done and not ss.io_errors:
+            ss._stat_pending = {"v": _STAT_VERSION, "parser": PARSER_VERSION, "state": ss._index_id, "files": stats}
+    return ss
 
 
-def mark_reported(state_path: str, st: "TranscriptState") -> bool:
+def mark_reported(state_path: str, st: "SessionState") -> bool:
     """Call after the caller has ACTED on an ``update_state`` result (summarised and spooled it): writes the sidecar,
     so the next call with nothing new is a fast path. Until then a call does the full work again and returns the
     state, so a hook killed between ``update_state`` and its spool loses nothing (reliability gate, CCPLUGIN-27).
 
     Writes nothing, and returns False, when ``update_state`` did not reach every file's end, a file could not be
-    read, or another call has replaced the state file since."""
+    read, ``merged`` found a shard behind its index, or another call has replaced the state file since."""
     from speckeeper.fsutil import atomic_write, locked
 
     side = getattr(st, "_stat_pending", None)
