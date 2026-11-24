@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import type { Sprint } from "../api/sprints";
+import { startHint } from "../lib/planForm";
 import { BACKLOG_LABEL } from "../lib/sprintChoice";
 import {
   canClose,
@@ -40,6 +41,10 @@ export interface SprintHeaderProps {
   unfinished?: number | null;
   /** SPRINT-19: where a milestone's progress lives; the header's "Milestone <key>" links there. */
   milestoneHref?: (key: string) => string;
+  /** SPRINT-22: a writer's Edit (an iteration, not the backlog). Absent for a reader: no Edit control. */
+  onEdit?: (sprint: Sprint) => void;
+  /** SPRINT-22: the sprint this page just created. While it is chosen, the header says so and focuses Start. */
+  justCreated?: string | null;
 }
 
 /**
@@ -49,7 +54,18 @@ export interface SprintHeaderProps {
  * announced in an always-mounted status line; refusals in an always-mounted
  * alert, both inside this component.
  */
-export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onStart, onClose, unfinished = null, milestoneHref }: SprintHeaderProps) {
+export function SprintHeader({
+  sprints,
+  sprintsFailed,
+  selected,
+  onSelect,
+  onStart,
+  onClose,
+  unfinished = null,
+  milestoneHref,
+  onEdit,
+  justCreated = null,
+}: SprintHeaderProps) {
   const id = useId();
   const [phase, setPhase] = useState<"idle" | "confirm" | "starting" | "close" | "closing">("idle");
   const [target, setTarget] = useState("");
@@ -105,6 +121,16 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
   const known = selected === null || selected === "backlog" || sprints === null || sprint !== null;
   const dates = sprint ? sprintDates(sprint) : null;
   const isBacklog = selected === "backlog" || (sprint !== null && sprint.kind === "backlog");
+  // SPRINT-22: a planned sprint can't start while another holds the single active slot: say so before Start.
+  const otherActive = sprint && canStart(sprint) ? groups.current.find((s) => s.key !== sprint.key) ?? null : null;
+  // Just created here: announce it once and put focus on Start (after the reset above has run for this sprint).
+  const announcedCreate = useRef<string | null>(null);
+  useEffect(() => {
+    if (!justCreated || selected !== justCreated || !sprint || announcedCreate.current === justCreated) return;
+    announcedCreate.current = justCreated;
+    setNote({ text: `Sprint ${sprint.key} created. ${startHint(sprint, sprints ?? [])}`, error: false });
+    (startRef.current ?? headingRef.current)?.focus();
+  }, [justCreated, selected, sprint, sprints]);
 
   // The sprint a start was sent for: its answer must not land on another sprint's header.
   const startingFor = useRef<string | null>(null);
@@ -244,12 +270,18 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
             </>
           ) : null}
 
+          {otherActive && onStart && phase === "idle" && (
+            <p className="sprint-header__muted" id={`${id}-slot`}>
+              {otherActive.key} is the active sprint. Only one sprint can be active at a time: close {otherActive.key} before starting {sprint?.key}.
+            </p>
+          )}
           {sprint && onStart && canStart(sprint) && phase !== "confirm" && (
             <div className="sprint-header__actions">
               <button
                 ref={startRef}
                 type="button"
                 className="sprint-header__button sprint-header__button--primary"
+                aria-describedby={otherActive ? `${id}-slot` : undefined}
                 aria-disabled={phase === "starting" || undefined}
                 onClick={() => {
                   if (phase === "idle") {
@@ -379,6 +411,13 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
                   Keep it open
                 </button>
               </div>
+            </div>
+          )}
+          {sprint && onEdit && !isBacklog && phase === "idle" && (
+            <div className="sprint-header__actions">
+              <button type="button" className="sprint-header__button" data-sprint-edit={sprint.key} onClick={() => onEdit(sprint)}>
+                Edit sprint<span className="sr-only"> {sprint.key}</span>
+              </button>
             </div>
           )}
           <div className="sprint-header__live">

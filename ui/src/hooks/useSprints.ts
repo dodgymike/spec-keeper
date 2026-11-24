@@ -39,7 +39,8 @@ export function useSprints(slug: string, reload: number): { choices: SprintChoic
  * Every sprint of the project, all states (SPRINT-18: the board's sprint
  * picker and header). `null` while the first load runs or after it failed
  * (`failed`); the last good list stays through a failed refetch. `replace`
- * swaps in one sprint the page just wrote (a start).
+ * swaps in one sprint the page just wrote (a start, an edit), or adds one it
+ * just created.
  */
 export function useSprintList(slug: string, reload: number): {
   sprints: ReadonlyArray<Sprint> | null;
@@ -65,7 +66,12 @@ export function useSprintList(slug: string, reload: number): {
   const replace = useCallback(
     (sprint: Sprint) =>
       setState((prev) =>
-        prev.sprints === null ? prev : { ...prev, sprints: prev.sprints.map((s) => (s.key === sprint.key ? { ...s, ...sprint } : s)) },
+        prev.sprints === null
+          ? prev
+          : prev.sprints.some((s) => s.key === sprint.key)
+            ? { ...prev, sprints: prev.sprints.map((s) => (s.key === sprint.key ? { ...s, ...sprint } : s)) }
+            : // SPRINT-22: a sprint this page just created joins the list at once (a reload puts it in server order).
+              { ...prev, sprints: [...prev.sprints, sprint] },
       ),
     [],
   );

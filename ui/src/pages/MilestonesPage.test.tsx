@@ -117,3 +117,23 @@ describe("MilestoneCard", () => {
     expect(render()).toContain('href="/boards/my%20proj?sprint=S%201%2Fx"');
   });
 });
+
+describe("MilestoneCard writer controls (SPRINT-22)", () => {
+  const writer = { onEdit: vi.fn(), onNewSprint: vi.fn(), setState: vi.fn(), blockers: [] };
+  it("a reader sees none", () => {
+    const html = render();
+    expect(html).not.toContain("data-milestone-edit");
+    expect(html).not.toContain("Close milestone");
+  });
+  it("an open milestone: Edit, New sprint, Close", () => {
+    const html = render({ writer });
+    expect(html).toContain('data-milestone-edit="v1.0"');
+    expect(html).toContain('data-milestone-new-sprint="v1.0"');
+    expect(html).toContain("Close milestone…");
+  });
+  it("a closed milestone: Edit and Reopen, no New sprint", () => {
+    const html = render({ writer, milestone: ms({ state: "closed" }) });
+    expect(html).toContain("Reopen milestone…");
+    expect(html).not.toContain("data-milestone-new-sprint");
+  });
+});

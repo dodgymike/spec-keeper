@@ -133,6 +133,47 @@ export async function listOpenSprints(slug: string): Promise<SprintList> {
   return { sprints: [...active.sprints, ...planned.sprints], truncated: active.truncated || planned.truncated };
 }
 
+/** `POST .../sprints` body for an iteration (`app/schemas.py` `SprintIn`); `kind` is omitted (iteration). */
+export interface SprintCreateBody {
+  key: string;
+  name: string;
+  goal?: string;
+  /** `YYYY-MM-DD` calendar dates, sent as typed (no time zone). */
+  start_date: string;
+  end_date: string;
+  /** An OPEN milestone's key. */
+  milestone: string;
+}
+
+/** `PATCH .../sprints/{key}` body (`SprintPatch`): `key`, `kind`, `state` or anything else is 422. */
+export interface SprintPatchBody {
+  name?: string;
+  goal?: string | null;
+  start_date?: string;
+  end_date?: string;
+  milestone?: string;
+}
+
+/**
+ * `POST .../sprints` (SPRINT-22): 201, `state: planned`. 404 `Milestone not
+ * found.`, 409 `milestone_closed`, 409 numeric-`code` for a duplicate key, 422
+ * for a reserved key (`backlog`, `none`, `active`) or `end_date` before
+ * `start_date`.
+ */
+export async function createSprint(slug: string, body: SprintCreateBody): Promise<Sprint> {
+  return writeJson<Sprint>("POST", `/api/v1/projects/${segment(slug)}/sprints`, body);
+}
+
+/**
+ * `PATCH .../sprints/{key}` (SPRINT-22) with `If-Match` from the version read,
+ * always. 412 stale; 409 `sprint_not_open` (dates once closing, closed or
+ * cancelled), `sprint_not_planned` (milestone once started), `sprint_is_backlog`
+ * (the backlog's dates or milestone), `milestone_closed`; 422 bad dates.
+ */
+export async function updateSprint(slug: string, seen: Pick<Sprint, "key" | "version">, patch: SprintPatchBody): Promise<Sprint> {
+  return writeJson<Sprint>("PATCH", `/api/v1/projects/${segment(slug)}/sprints/${segment(seen.key)}`, patch, ifMatchFor(seen.version));
+}
+
 /** `POST .../epics/{key}/sprints {"sprint"}`: idempotent; resolves to the epic with its new `sprints`. */
 export function addEpicSprint(slug: string, epicKey: string, sprint: string): Promise<Epic> {
   return writeJson<Epic>("POST", `/api/v1/projects/${segment(slug)}/epics/${segment(epicKey)}/sprints`, { sprint });
