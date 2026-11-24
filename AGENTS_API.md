@@ -1128,10 +1128,17 @@ curl -s "$B/projects/$SLUG/agent-runs/summary?group_by=epic&from=2026-11-01T00:0
   - `agent`: the run's `agent_label`.
   - `model`: a model id; matches runs that used it in any price class.
   - `from` and `to`: on `started_at`, half-open `[from, to)`, ISO 8601 with an offset.
-  - `limit` 1-200 (default 50) and `offset` (default 0).
+  - `limit` 1-200 (default 50) and `offset` 0-5,000 (default 0).
 - **Paging.** The response carries `X-Has-More` and, when more exist, a `Link` header (`rel="next"`)
   that keeps your filters. Follow `Link` until `X-Has-More` is `false`. Never compute the next offset
   as `offset + limit`.
+  - **Only the newest 5,000 runs of a query can be paged.** A page reads every run before it, so a walk
+    past 5,000 runs (or a selective `agent`/`model`/`epic` filter that has to skip that many) ends in
+    422 `too_many_runs`. Narrow `to` (or `from`) and page again.
+  - **De-duplicate by `run_id`.** Paging is by offset over a newest-first list that keeps growing: a
+    run posted between two pages, or a late post with an older `started_at` (producers spool, and
+    `started_at` may be up to 72 hours back), shifts later pages, so a row can repeat or, under a late
+    post, be skipped. For a stable read, fix `to` at a time in the past.
 - **`GET /projects/{slug}/agent-runs/{run_id}`** is the same run view plus `events` and `producer`. A
   missing run, a malformed id and a run in another project are all 404 `Agent run not found.`
 - **`GET /projects/{slug}/agent-runs/{run_id}/ack`** is for agents only (the writer gate: a human gets
@@ -1143,7 +1150,7 @@ curl -s "$B/projects/$SLUG/agent-runs/summary?group_by=epic&from=2026-11-01T00:0
   `active_seconds`, `human_prompts`, `marked_corrections`, `interrupts`, `tool_denials`, `errors`
   (`tool_errors` summed over tools, `api_errors`, `refusals`, `test_failures`, `hook_errors`,
   `spool_dropped`) and `models`. With billing it also has `human_wait_seconds`, `tokens` (summed counts
-  per model) and `cost`.
+  per model; a count that is zero is left out) and `cost`.
   - A null `key` is the unattributed row: no task, no epic, no `agent_label`, or no usage. `totals` has
     no `key`.
   - `human_prompts` counts DISTINCT prompt ids per row, so parallel runs sharing one prompt count it
@@ -1170,10 +1177,15 @@ curl -s "$B/projects/$SLUG/agent-runs/summary?group_by=epic&from=2026-11-01T00:0
 - **Errors.**
   - **422** `code=too_many_runs`: the request would read over 5,000 runs, or a summary body would pass
     the response cap. It is never a partial result. Narrow `from`/`to` (or add `task`).
+  - **503** with `Retry-After: 5`: the backend was throttled or unavailable, or the read used up its
+    10-second budget. Retry after the delay; nothing was changed.
   - **422** on a bad query, for example a `from` without a UTC offset, `from >= to`, an unknown
     `group_by`, or `limit` outside 1-200.
   - **404** `Agent run not found.` on the detail and ack routes.
 - **Eventual consistency.** On DynamoDB a run posted a moment ago may not be listed or counted yet.
+- **Wait time is billing-only, but not secret from staff.** `human_wait_seconds` is hidden without
+  billing, yet `wall_seconds - active_seconds` (and the `blocked`/`unblocked` event times on the
+  detail view) give staff an upper bound on it. The marking hides the exact figure only.
 
 ## Complete a task (definition-of-done)
 

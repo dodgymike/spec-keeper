@@ -401,7 +401,7 @@ def to_csv(dumped: dict, group_by: str) -> str:
 # --------------------------------------------------------------------------- #
 # TELEM-3: pricing an agent run (H-P4 a; DECISIONS.md TELEM-1 "Pricing").
 # --------------------------------------------------------------------------- #
-def price_agent_run(storage, run: dict, *, book=None) -> dict:
+def price_agent_run(storage, run: dict) -> dict:
     """Price one stored agent run (``storage.get_agent_run``'s dict) at its fixed
     ``started_at``, from the effective-dated model price table.
 
@@ -414,14 +414,12 @@ def price_agent_run(storage, run: dict, *, book=None) -> dict:
 
     Returns ``{"costs": {currency: minor}, "unpriced": [price classes]}``.
 
-    ``book``: a ``model_prices.PriceBook`` loaded once for a whole request
-    (CCPLUGIN-12/13): every run then prices from memory, with answers identical
-    to ``storage.model_price_at``. Without one, each class is one indexed read."""
+    One indexed read per class: to price MANY runs, load a
+    ``model_prices.PriceBook`` once instead (CCPLUGIN-12/13, ``app/telemetry.py``);
+    its answers are identical."""
     from .storage import model_prices as MP
 
     at = run["started_at"]
-    if book is not None:
-        return book.price_usage(run.get("usage") or {}, at)
     cache: dict = {}
 
     def price_at(cls):

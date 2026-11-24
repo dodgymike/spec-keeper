@@ -141,6 +141,43 @@ def test_bad_queries_are_422(client, project, q):
     assert client.get(RUNS + q).status_code == 422
 
 
+def test_from_and_to_survive_the_link_with_any_offset(app, client, project):
+    """Reviewer P2-6: a non-UTC offset with microseconds round-trips through Link."""
+    t = _now() - timedelta(hours=6)
+    ids = [_post(client, _run(t + timedelta(minutes=i, microseconds=7))) for i in range(5)]
+    tz = timezone(timedelta(hours=5, minutes=30))
+    frm = (t + timedelta(minutes=1)).astimezone(tz).isoformat().replace("+", "%2B")
+    to = (t + timedelta(minutes=4, microseconds=7)).astimezone(tz).isoformat().replace("+", "%2B")
+    seen, url = [], RUNS + f"?from={frm}&to={to}&limit=1"
+    while url:
+        r = client.get(url)
+        seen += [x["run_id"] for x in _ok(r)]
+        url = (r.headers["Link"].split(">")[0].lstrip("<")
+               if r.headers["X-Has-More"] == "true" else None)
+    assert seen == list(reversed(ids[1:4]))       # [from, to), every page kept the range
+
+
+def test_the_list_reads_without_events_or_producer(app, client, project, monkeypatch):
+    from app.storage import agent_runs as AR
+    seen = []
+    real = app.storage.iter_agent_runs
+
+    def spy(*a, **kw):
+        seen.append((kw.get("omit"), kw.get("max_rows")))
+        return real(*a, **kw)
+
+    _post(client, _run(_now() - timedelta(hours=1)))
+    monkeypatch.setattr(app.storage, "iter_agent_runs", spy)
+    (row,) = _ok(client.get(RUNS))
+    assert seen == [(AR.LIST_OMIT, TM.MAX_RUNS_READ)]
+    assert "prompt" in row and "producer_cost" in row   # auth-open: a billing reader
+
+
+def test_offset_past_the_read_bound_is_422(client, project):
+    assert client.get(RUNS + "?offset=5001").status_code == 422
+    assert client.get(RUNS + "?offset=5000").status_code == 200
+
+
 def test_reading_too_many_runs_is_422_never_partial(app, client, project, monkeypatch):
     t = _now() - timedelta(hours=3)
     for i in range(5):
@@ -397,6 +434,23 @@ def test_non_members_get_the_missing_project_404(world):
         assert r.get_data().replace(slug.encode(), b"no-such-project") == nope.get_data(), k
 
 
+def test_every_method_on_every_read_url_is_gated(world):
+    """Reviewer P2-6: HEAD is gated like GET, other verbs are 405, OPTIONS passes."""
+    _a, c, slug, h, rid = world
+    u = _urls(slug, rid)
+    for k in ("list", "detail", "summary"):
+        assert c.head(u[k], headers=h["a"]).status_code == 403, k
+        assert c.head(u[k], headers=h["client"]).status_code == 404, k
+        for verb in (c.put, c.patch, c.delete):
+            assert verb(u[k], headers=h["staff"]).status_code in (403, 405), (k, verb)
+    assert c.head(u["ack"], headers=h["a"]).status_code == 200
+    assert c.head(u["ack"], headers=h["staff"]).status_code == 403
+    # GET /batch falls to /<run_id>: still behind the reader gate.
+    base = f"/api/v1/projects/{slug}/agent-runs"
+    assert c.get(base + "/batch", headers=h["a"]).status_code == 403
+    assert c.get(base + "/batch", headers=h["staff"]).status_code == 404
+
+
 def test_no_token_is_401(world):
     _a, c, slug, _h, rid = world
     for url in _urls(slug, rid).values():
@@ -435,3 +489,86 @@ def test_openapi_marks_the_money_fields(client):
         props = sch[name]["properties"]
         assert {k for k, v in props.items() if v.get("x-money")} == money, name
     assert set(sch["AgentRunAckOut"]["properties"]) == {"run_id", "seq", "status"}
+    # Declared output keys only (security P2-2): no free-form dicts on a run.
+    assert "AgentRunErrorsOut" in str(sch["AgentRunOut"]["properties"]["errors"])
+    assert "AgentRunEventOut" in str(sch["AgentRunDetailOut"]["properties"]["events"])
+
+
+# --------------------------------------------------------------------------- #
+# Read cost (performance gate, round 2): what a page is allowed to read
+# --------------------------------------------------------------------------- #
+def _count_run_reads(app, monkeypatch):
+    """Count the runs an adapter materialises (each one a parsed item/row)."""
+    st = app.storage
+    name = "_run_item_view" if hasattr(st, "_run_item_view") else "_run_row_view"
+    real = getattr(st, name)
+    calls = {"n": 0}
+
+    def counting(*a, **kw):
+        calls["n"] += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(st, name, counting)
+    return calls
+
+
+def test_an_unfiltered_deep_offset_never_reads_the_skipped_runs(app, client, project, monkeypatch):
+    t = _now() - timedelta(hours=4)
+    ids = [_post(client, _run(t + timedelta(minutes=i))) for i in range(6)]
+    calls = _count_run_reads(app, monkeypatch)
+    page = _ok(client.get(RUNS + "?offset=3&limit=1"))
+    assert [x["run_id"] for x in page] == [ids[2]]
+    assert calls["n"] <= 2            # limit + 1, never the 3 skipped
+
+
+def test_an_over_bound_summary_is_refused_before_any_run_is_read(app, client, project, monkeypatch):
+    t = _now() - timedelta(hours=4)
+    for i in range(5):
+        _post(client, _run(t + timedelta(minutes=i)))
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 4)
+    calls = _count_run_reads(app, monkeypatch)
+    r = client.get(RUNS + "/summary?group_by=task")
+    assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
+    assert calls["n"] == 0
+
+
+def test_the_epic_filter_looks_each_task_up_once(app, client, project, monkeypatch):
+    t = _now() - timedelta(hours=4)
+    _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E9", "title": "E"}), 201)
+    tasks = [_ok(client.post("/api/v1/projects/demo/tasks", json={"title": f"T{i}"}), 201)["public_id"]
+             for i in range(3)]
+    for i in range(12):
+        _post(client, _run(t + timedelta(minutes=i), task_id=tasks[i % 3]))
+    seen = []
+    real = app.storage.agent_run_task_epics
+
+    def spy(slug, ids, **kw):
+        seen.append((sorted(ids), kw.get("check_project", True)))
+        return real(slug, ids, **kw)
+
+    monkeypatch.setattr(app.storage, "agent_run_task_epics", spy)
+    monkeypatch.setattr(TM, "CHUNK", 2)   # many chunks: the memo must still look each task up once
+    assert _ok(client.get(RUNS + "?epic=E9")) == []
+    looked_up = [i for ids, _c in seen for i in ids]
+    assert sorted(looked_up) == sorted(tasks)
+    assert [c for _ids, c in seen].count(True) <= 1
+
+
+def test_dynamodb_a_filtered_list_reads_pointers_a_thousand_at_a_time(app, client, project, monkeypatch):
+    if app.config.get("STORAGE_BACKEND") != "dynamodb":
+        pytest.skip("DynamoDB call counts")
+    t = _now() - timedelta(hours=10)
+    for i in range(150):
+        _post(client, _run(t + timedelta(seconds=i), agent_label="security"))
+    st = app.storage
+    calls = {"query": 0}
+    real_query = st.table.query
+
+    def q(**kw):
+        if kw.get("IndexName"):          # pointer pages (the other Query is the price table)
+            calls["query"] += 1
+        return real_query(**kw)
+
+    monkeypatch.setattr(st.table, "query", q)
+    assert _ok(client.get(RUNS + "?agent=reviewer")) == []
+    assert calls["query"] == 1        # one pointer page for 150 runs, not one per 100

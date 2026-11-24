@@ -10545,11 +10545,17 @@ class DynamoBackend:
             spec["ExpressionAttributeNames"] = names
         out = {}
         ids = list(dict.fromkeys(run_ids))
+        slept = 0.0
         for i in range(0, len(ids), 100):
             pending = [{"PK": K.pk(slug), "SK": K.run_sk(r)} for r in ids[i:i + 100]]
             for attempt in range(5):
                 if attempt:
-                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                    pause = random.uniform(0, min(1.0, 0.05 * 2 ** attempt))
+                    if slept + pause > AR.READ_SLEEP_BUDGET_S:
+                        raise BackendUnavailable("agent-run reads were throttled; retry.")
+                    time.sleep(pause)
+                    slept += pause
+                AR.check_deadline()
                 try:
                     resp = self._resource.batch_get_item(RequestItems={
                         self.table_name: {"Keys": pending, **spec}})
@@ -10566,16 +10572,21 @@ class DynamoBackend:
         return out
 
     def iter_agent_runs(self, slug: str, *, task_id=None, start=None, end=None,
-                        chunk: int = 100, summary: bool = False):
+                        chunk: int = 100, omit=(), max_rows=None, skip: int = 0,
+                        precount: bool = False):
         """``RUNIDX#`` pointers newest first (GSI1 by task, else GSI4 by date;
         sort key ``<started_at>#<run_id>``, so ``BETWEEN interval_ts(start) AND
-        interval_ts(end)`` is exactly ``start <= started_at < end``), ``Limit``
-        = ``chunk`` per page, then the page's RUN# items by key. A pointer or a
-        run of another incarnation of the slug (a part-finished delete) is
-        dropped, as is a pointer whose run is missing."""
+        interval_ts(end)`` is exactly ``start <= started_at < end``), read in
+        pages of up to 1,000 (small items, one Query each), then the RUN# items
+        by key, at most ``chunk`` (<= 100) per BatchGetItem and per yield, so a
+        consumer that stops early never pays for the rest. A pointer or a run
+        of another incarnation of the slug (a part-finished delete) is dropped,
+        as is a pointer whose run is missing. ``skip`` pointers of this project
+        are passed over without reading their runs; ``precount`` reads every
+        pointer first and refuses past ``max_rows`` before any run is read."""
         meta = self._project_item(slug)
         ppid = meta["public_id"]
-        chunk = max(1, min(int(chunk), 1000))  # pointer page; runs are read 100 per BatchGet
+        per_get = max(1, min(int(chunk), 100))
         if task_id is not None:
             index, pk_name, sk_name = K.GSI1, "GSI1PK", "GSI1SK"
             pk_val = K.gsi1_run_task_pk(slug, task_id)
@@ -10590,52 +10601,89 @@ class DynamoBackend:
         elif end is not None:
             cond = cond & Key(sk_name).lt(K.interval_ts(end))
         projection = None
-        if summary:
+        if omit:
             projection = ["run_id", "project_public_id"] + [
-                f for f in AR.READ_FIELDS if f not in AR.SUMMARY_OMIT and f != "run_id"]
+                f for f in AR.READ_FIELDS if f not in set(omit) and f != "run_id"]
 
-        def gen():
+        def pointer_pages():
+            """(pointers of this project, over) per Query page. Every pointer
+            counts toward ``max_rows``, a stranded one of another incarnation
+            too, so a partition full of them is still a bounded read."""
             kwargs = {"IndexName": index, "KeyConditionExpression": cond,
-                      "ScanIndexForward": False, "Limit": chunk,
+                      "ScanIndexForward": False,
                       "ProjectionExpression": "run_id, project_public_id"}
+            read = 0
             while True:
+                AR.check_deadline()
+                lim = 1000 if max_rows is None else min(1000, max_rows + 1 - read)
+                kwargs["Limit"] = lim
                 try:
                     resp = self.table.query(**kwargs)
                 except (ClientError, BotoCoreError) as exc:  # pragma: no cover
                     raise BackendUnavailable(type(exc).__name__) from None
-                ptrs = [p for p in resp.get("Items", [])
-                        if p.get("project_public_id") == ppid and p.get("run_id")]
-                if ptrs:
-                    items = self._batch_get_run_items(
-                        slug, [p["run_id"] for p in ptrs], projection=projection)
-                    rows = []
-                    for p in ptrs:
-                        it = items.get(p["run_id"])
-                        if it is None or it.get("project_public_id") != ppid:
-                            continue
-                        v = self._run_item_view(it)
-                        # Belt and braces: the shared order and range, exactly.
-                        if start is not None and v["started_at"] < start:
-                            continue
-                        if end is not None and v["started_at"] >= end:
-                            continue
-                        rows.append(v)
-                    rows.sort(key=lambda r: (r["started_at"], r["run_id"]), reverse=True)
-                    if rows:
-                        yield rows
+                page = resp.get("Items", [])
+                read += len(page)
+                over = max_rows is not None and read > max_rows
+                if over:
+                    page = page[:len(page) - (read - max_rows)]
+                yield ([p for p in page if p.get("project_public_id") == ppid and p.get("run_id")],
+                       over)
                 lek = resp.get("LastEvaluatedKey")
-                if not lek:
+                if over or not lek:
                     return
                 kwargs["ExclusiveStartKey"] = lek
+
+        def runs_of(ptrs):
+            items = self._batch_get_run_items(slug, [p["run_id"] for p in ptrs],
+                                              projection=projection)
+            rows = []
+            for p in ptrs:
+                it = items.get(p["run_id"])
+                if it is None or it.get("project_public_id") != ppid:
+                    continue
+                v = self._run_item_view(it)
+                # Belt and braces: the shared order and range, exactly.
+                if start is not None and v["started_at"] < start:
+                    continue
+                if end is not None and v["started_at"] >= end:
+                    continue
+                rows.append(v)
+            rows.sort(key=lambda r: (r["started_at"], r["run_id"]), reverse=True)
+            return rows
+
+        def gen():
+            pages = pointer_pages()
+            if precount:
+                pages = list(pages)
+                if any(over for _p, over in pages):
+                    raise AR.too_many_runs(max_rows)
+            to_skip = max(0, int(skip))
+            for ptrs, over in pages:
+                if to_skip:
+                    n = min(to_skip, len(ptrs))
+                    ptrs, to_skip = ptrs[n:], to_skip - n
+                for i in range(0, len(ptrs), per_get):
+                    rows = runs_of(ptrs[i:i + per_get])
+                    if rows:
+                        yield rows
+                if over:
+                    raise AR.too_many_runs(max_rows)
         return gen()
 
-    def agent_run_task_epics(self, slug: str, task_ids) -> dict:
-        self._project_item(slug)
+    def agent_run_task_epics(self, slug: str, task_ids, *, check_project: bool = True) -> dict:
+        """Task items carry no ``project_public_id``, so (as the report reads,
+        ``_rpt_tasks_by_key``) a task item stranded by a part-finished delete of
+        an earlier incarnation of the slug is taken as live: META is deleted
+        last and a re-created project checks META, so that window is the
+        delete itself (data-reviewer P2-3)."""
+        if check_project:
+            self._project_item(slug)
         ids = sorted({str(i) for i in task_ids if i})
         if not ids:
             return {}
+        AR.check_deadline()
         rows = self._batch_get_tasks(slug, ids, projection="#t, public_id, epic_key",
-                                     names={"#t": "type"})
+                                     names={"#t": "type"}, deadline=AR.current_deadline())
         return {r["public_id"]: (r.get("epic_key") or None)
                 for r in rows if r.get("type") == "task"}
 

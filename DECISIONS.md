@@ -6494,6 +6494,10 @@ project. Existing settings migrate so nothing visible changes.
   - Prompt ids and prompt text are never returned to anyone. The ids exist only for distinct counting, and text is
     not stored (CCPLUGIN-11).
   - `usd` and `micros` were added to the field tripwire's money words.
+  - Hiding `human_wait_seconds` hides the exact figure only: `wall_seconds - active_seconds` and the
+    `blocked`/`unblocked` event times still give staff an upper bound on it (security gate P2-1). Hiding
+    that too would hide durations, which H-P3 gives staff, so the bound is accepted and documented in
+    `AGENTS_API.md`.
 - **Pricing reads the price table once per request, and only for a billing reader.** `model_prices.PriceBook` is
   loaded from `list_model_prices` and answered by a bisect per class. Its answers are exactly `model_prices.newest`,
   ties included (a randomised test proves it). A reader without billing never causes a price read. The summary sums
@@ -6502,7 +6506,34 @@ project. Existing settings migrate so nothing visible changes.
 - **Bounds and paging.**
   - At most 5,000 runs are read per request (`telemetry.MAX_RUNS_READ`). Past that the answer is 422
     `too_many_runs`, never a partial result. The same 422 is returned for a summary body over
-    `billing.MAX_RESPONSE_BYTES`.
+    `billing.MAX_RESPONSE_BYTES`. The bound is lower than the reports' `report.MAX_SOURCE_ITEMS`
+    (20,000) because a run is a whole item (up to 64 KiB, with its JSON parsed), not a projected tuple.
+    The adapters enforce it as `max_rows` over INDEX ENTRIES: at most 5,001 are read, so the refusal is
+    exact. DynamoDB also counts a pointer stranded by a part-finished delete, so a partition full of
+    them is a bounded read.
+  - Every read has a 10-second wall-clock budget (`agent_runs.READ_DEADLINE_S`), checked before every
+    storage call on both backends, with a 3-second cap on throttle back-off sleep. A throttled or failed
+    read is a 503 with `Retry-After: 5`, never an API Gateway 5xx after the Lambda timeout
+    (reliability gate). A list read leaves out `events` and `producer` (`agent_runs.LIST_OMIT`).
+  - What a request may read (performance gate, measured at the 512 MB Lambda's CPU share):
+    - An over-bound summary is refused from the index alone, before any run is read (`precount`).
+      DynamoDB reads every pointer, which is cheap; Postgres runs an index-only bounded count.
+    - An unfiltered list skips `offset` at the index (`skip`), so skipped runs are never read.
+    - DynamoDB reads pointers 1,000 per Query, and runs at most 100 per BatchGetItem, as the consumer
+      needs them.
+    - The epic filter looks each task up once per request.
+    - The summary reads only the ten fields it aggregates (`agent_runs.SUMMARY_READ`), because the
+      parse cost scales with the attribute count.
+    - The summary body is encoded once, and the same bytes are measured and sent.
+    - Zero token counts are left out.
+    - Not done, and filed instead: eventually consistent run reads (about half the RCU; they need a
+      reliability decision), and parallel BatchGets (CPU-bound at this size, so they would gain little).
+  - Parity caveat: a DynamoDB pointer whose run is missing (only after a crashed delete) counts toward
+    `skip` and the bound, and yields nothing. Postgres has no such entry. This is the same class of
+    difference the reports already accept (`report.py`, DynamoDB counts a stranded item).
+  - `offset` is capped at 5,000, since a deeper one could only be the 422. Offset paging over a growing,
+    newest-first list can repeat a row, or skip one under a late post. `AGENTS_API.md` says to
+    de-duplicate by `run_id` and to fix `to`. A keyset cursor would remove both; it is not built.
   - The list reads newest first and stops once the page is full. So an unfiltered page reads `offset + limit + 1`
     runs, and only a selective `agent`/`model`/`epic` filter or a deep offset can reach the bound.
   - The list is the bare-array `list_page_response`, with `Link` and `X-Has-More`, built from the validated query.

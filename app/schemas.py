@@ -3814,13 +3814,18 @@ class _RunRangeQuery(Schema):
 class AgentRunQuery(_RunRangeQuery):
     task = fields.Str(validate=_canonical_uuid, metadata={
         "description": "Only the runs bound to this task (its FULL public_id)."})
-    epic = fields.Str(validate=validate.Length(min=1, max=200), metadata={
+    epic = fields.Str(validate=validate.Regexp(r"\A[^\x00-\x1f\x7f]{1,200}\Z",
+                                               error="Must be 1-200 characters, no control "
+                                                     "characters."), metadata={
         "description": "Only the runs whose task is in this epic NOW (its key)."})
     agent = fields.Str(validate=_RUN_SLUG, metadata={"description": "Only this agent_label."})
     model = fields.Str(validate=_RUN_MODEL, metadata={
         "description": "Only runs that used this model id."})
     limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
-    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=100_000))
+    # telemetry.MAX_RUNS_READ: a deeper offset could only ever be the 422.
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=5_000), metadata={
+        "description": "At most 5,000: only the newest 5,000 runs of a query can be paged; "
+                       "narrow from/to for older ones."})
 
 
 class AgentRunSummaryQuery(_RunRangeQuery):
@@ -3850,6 +3855,38 @@ class AgentRunCostOut(BillingGatedSchema):
         "description": "Price classes with no price in force: NOT priced at 0."}))
 
 
+class AgentRunGateOut(Schema):
+    changes_requested = fields.Int(dump_only=True)
+    approved = fields.Int(dump_only=True)
+    blocked = fields.Int(dump_only=True)
+    source = fields.Str(dump_only=True)
+
+
+class AgentRunErrorsOut(Schema):
+    """Counts and codes only; declared keys only (a key added to the stored
+    record later is never published by accident; security P2-2)."""
+    tool_errors = fields.Dict(keys=fields.Str(), values=fields.Int(), dump_only=True)
+    api_errors = fields.Int(dump_only=True)
+    refusals = fields.Int(dump_only=True)
+    test_failures = fields.Int(dump_only=True)
+    hook_errors = fields.Int(dump_only=True)
+    spool_dropped = fields.Int(dump_only=True)
+    gate_rounds = fields.Dict(keys=fields.Str(), values=fields.Nested(AgentRunGateOut),
+                              dump_only=True)
+
+
+class AgentRunEventOut(Schema):
+    event = fields.Str(dump_only=True)
+    at = fields.Str(dump_only=True)
+    event_id = fields.Str(dump_only=True)
+
+
+class AgentRunProducerOut(Schema):
+    name = fields.Str(dump_only=True)
+    version = fields.Str(dump_only=True)
+    cc_version = fields.Str(dump_only=True)
+
+
 class AgentRunOut(BillingGatedSchema):
     """One run as a reader sees it. Money-marked keys need billing."""
     run_id = fields.Str(dump_only=True)
@@ -3874,9 +3911,8 @@ class AgentRunOut(BillingGatedSchema):
     shared_prompts = fields.Bool(dump_only=True, allow_none=True)
     models = fields.List(fields.Str(), dump_only=True)
     human = fields.Nested(AgentRunHumanOut, dump_only=True, allow_none=True)
-    errors = fields.Dict(dump_only=True, allow_none=True, metadata={
-        "description": "Counts and codes only (tool_errors by tool, api_errors, refusals, "
-                       "test_failures, hook_errors, spool_dropped, gate_rounds)."})
+    errors = fields.Nested(AgentRunErrorsOut, dump_only=True, allow_none=True, metadata={
+        "description": "Counts and codes only."})
     agent_sub = money_field(fields.Str(dump_only=True, metadata={
         "description": "The verified principal that wrote the run. Billing only."}))
     human_wait_seconds = money_field(fields.Int(dump_only=True, allow_none=True, metadata={
@@ -3892,8 +3928,8 @@ class AgentRunOut(BillingGatedSchema):
 
 
 class AgentRunDetailOut(AgentRunOut):
-    events = fields.List(fields.Dict(), dump_only=True)
-    producer = fields.Dict(dump_only=True, allow_none=True)
+    events = fields.List(fields.Nested(AgentRunEventOut), dump_only=True)
+    producer = fields.Nested(AgentRunProducerOut, dump_only=True, allow_none=True)
 
 
 class AgentRunAckOut(Schema):

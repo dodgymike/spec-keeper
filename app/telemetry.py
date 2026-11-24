@@ -27,17 +27,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from .storage import agent_runs as AR
 from .storage import model_prices as MP
-from .storage.errors import RunReadTooLarge
 
-#: Most runs one list page or one summary may read (both backends count the same
-#: runs: the newest-first stream, after the range bounds).
+#: Most index entries one list page or one summary may read (the adapters'
+#: ``max_rows``; both backends count the same runs, and DynamoDB also counts a
+#: pointer stranded by a part-finished delete). Lower than the reports'
+#: ``report.MAX_SOURCE_ITEMS`` (20,000) because a run is a whole item (up to
+#: 64 KiB, its JSON parsed), not a projected tuple: 5,000 keeps a summary's
+#: reads and parse inside ``agent_runs.READ_DEADLINE_S``.
 MAX_RUNS_READ = 5_000
-#: The run-read chunk of a list page (DynamoDB: one pointer page + one
-#: BatchGetItem of 100).
-CHUNK = 100
-#: The summary's chunk: it reads the whole range anyway, so fewer, larger
-#: pointer pages (DynamoDB: one Query per 1,000 pointers, BatchGetItem by 100).
+#: The run-read chunk: Postgres rows per keyset query; DynamoDB reads pointers
+#: 1,000 per Query whatever this is, and runs at most 100 per BatchGetItem.
+CHUNK = 1000
 SUMMARY_CHUNK = 1000
 
 GROUP_TASK, GROUP_EPIC, GROUP_AGENT, GROUP_MODEL, GROUP_DAY = (
@@ -61,9 +63,7 @@ def run_models(run: dict) -> list:
 
 
 def _too_many():
-    return RunReadTooLarge(
-        f"This would read more than {MAX_RUNS_READ} agent runs. Narrow the from/to "
-        "range (or add a task filter).")
+    return AR.too_many_runs(MAX_RUNS_READ)
 
 
 # --------------------------------------------------------------------------- #
@@ -93,24 +93,34 @@ def _accepts(f: RunFilter, run: dict, epics: dict) -> bool:
 def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> list:
     """Up to ``limit + 1`` runs (the ``list_page_response`` over-fetch), newest
     first, after skipping ``offset`` matches. Stops reading as soon as the page
-    is full; reading more than ``MAX_RUNS_READ`` runs first is a 422."""
-    want = offset + limit + 1
+    is full; more than ``MAX_RUNS_READ`` index entries is a 422.
+
+    Unfiltered (by agent/model/epic), ``offset`` is skipped at the INDEX
+    (``skip``): the skipped runs are never read (performance gate). Filtered,
+    every run is read and tested in order; the epic of each task is looked up
+    once per request (memoised), never once per chunk."""
     filtered = f.agent is not None or f.model is not None or f.epic is not None
+    skip = 0 if filtered else offset
+    want = limit + 1 + (offset - skip)
     chunk = CHUNK if filtered else max(1, min(CHUNK, want))
-    matched, read = [], 0
+    epics: dict = {}
+    checked = False
+    matched = []
     for rows in storage.iter_agent_runs(slug, task_id=f.task, start=f.start, end=f.end,
-                                        chunk=chunk):
-        epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in rows])
-                 if f.epic is not None else {})
+                                        chunk=chunk, omit=AR.LIST_OMIT,
+                                        max_rows=MAX_RUNS_READ, skip=skip):
+        if f.epic is not None:
+            unseen = {r["task_id"] for r in rows if r["task_id"] and r["task_id"] not in epics}
+            if unseen:
+                found = storage.agent_run_task_epics(slug, unseen, check_project=not checked)
+                checked = True
+                epics.update({t: found.get(t) for t in unseen})
         for run in rows:
-            read += 1
-            if read > MAX_RUNS_READ:
-                raise _too_many()
             if _accepts(f, run, epics):
                 matched.append(run)
                 if len(matched) >= want:
-                    return matched[offset:]
-    return matched[offset:]
+                    return matched[offset - skip:]
+    return matched[offset - skip:]
 
 
 def human_view(human: dict | None) -> dict | None:
@@ -204,9 +214,10 @@ class _Acc:
             "interrupts": self.interrupts, "tool_denials": self.tool_denials,
             "errors": {"tool_errors": self.tool_errors, **self.errors},
             "models": sorted(self.models),
-            # money-marked (billing only):
+            # money-marked (billing only); zero counts left out (performance gate):
             "human_wait_seconds": self.human_wait,
-            "tokens": {m: self.tokens[m] for m in sorted(self.tokens)},
+            "tokens": {m: {k: v for k, v in self.tokens[m].items() if v}
+                       for m in sorted(self.tokens)},
         }
         if priced:
             body["cost"] = {"costs": MP.round_exact(self.exact),
@@ -253,10 +264,13 @@ def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=N
     in each), so model rows do not add up to the totals; every other grouping
     partitions the runs. ``totals`` count each run once."""
     runs: list = []
+    # ``precount``: an over-bound range is refused from the index alone, before
+    # any run is read (performance gate); ``max_rows`` keeps the read exact.
     for rows in storage.iter_agent_runs(slug, start=start, end=end, chunk=SUMMARY_CHUNK,
-                                        summary=True):
+                                        omit=AR.SUMMARY_OMIT, max_rows=MAX_RUNS_READ,
+                                        precount=True):
         runs.extend(rows)
-        if len(runs) > MAX_RUNS_READ:
+        if len(runs) > MAX_RUNS_READ:  # belt and braces: the adapter already refused
             raise _too_many()
     epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in runs])
              if group_by == GROUP_EPIC else {})

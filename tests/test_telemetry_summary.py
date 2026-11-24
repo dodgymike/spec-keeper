@@ -38,7 +38,8 @@ def _post(client, body):
 
 
 def _tok(**kw):
-    return {**ZERO_TOK, **kw}
+    """A model's token totals as the summary sends them: zero counts left out."""
+    return {k: v for k, v in {**ZERO_TOK, **kw}.items() if v}
 
 
 @pytest.fixture
@@ -183,17 +184,71 @@ def test_bad_summary_queries_are_422(client, project, q):
     assert client.get(SUMMARY + q).status_code == 422
 
 
-def test_summary_reads_with_the_projection(app, client, fixture, monkeypatch):
+def test_summary_reads_with_the_projection_and_the_exact_bound(app, client, fixture, monkeypatch):
+    from app.storage import agent_runs as AR
     seen = []
     real = app.storage.iter_agent_runs
 
     def spy(*a, **kw):
-        seen.append(kw.get("summary"))
+        seen.append((kw.get("omit"), kw.get("max_rows")))
         return real(*a, **kw)
 
     monkeypatch.setattr(app.storage, "iter_agent_runs", spy)
     _ok(client.get(SUMMARY + "?group_by=task"))
-    assert seen == [True]
+    assert seen == [(AR.SUMMARY_OMIT, TM.MAX_RUNS_READ)]
     with app.app_context():
-        rows = [r for chunk in real("demo", summary=True) for r in chunk]
+        rows = [r for chunk in real("demo", omit=AR.SUMMARY_OMIT) for r in chunk]
     assert len(rows) == 5 and all(r["events"] is None and r["prompt"] is None for r in rows)
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3, 1000])
+def test_max_rows_yields_what_fits_then_refuses_on_the_next_pull(app, client, fixture, chunk):
+    """The adapters read at most max_rows + 1 index entries: the runs within the
+    bound come first, and only a further pull past it raises (422)."""
+    from app.storage.errors import RunReadTooLarge
+    with app.app_context():
+        got = []
+        it = app.storage.iter_agent_runs("demo", chunk=chunk, max_rows=3)
+        with pytest.raises(RunReadTooLarge):
+            for rows in it:
+                got.extend(rows)
+        assert len(got) == 3
+        exact = [r for c in app.storage.iter_agent_runs("demo", chunk=chunk, max_rows=5) for r in c]
+        assert len(exact) == 5   # exactly at the bound: no refusal
+
+
+def test_a_read_past_its_deadline_is_a_503_with_retry_after(app, client, fixture, monkeypatch):
+    from app.storage import agent_runs as AR
+    monkeypatch.setattr(AR, "READ_DEADLINE_S", -1.0)
+    for url in (SUMMARY + "?group_by=task", RUNS, f"{RUNS}/{uuid.uuid4()}"):
+        r = client.get(url)
+        assert r.status_code == 503, (url, r.get_json())
+        assert r.headers["Retry-After"] == "5"
+    monkeypatch.setattr(AR, "READ_DEADLINE_S", 10.0)
+    _ok(client.get(SUMMARY + "?group_by=task"))
+    with app.app_context():
+        assert AR.current_deadline() is None   # never leaks past the request
+
+
+def test_dynamodb_stranded_pointers_count_toward_the_bound(app, client, fixture, monkeypatch):
+    """A part-finished delete can leave pointers of another incarnation of the slug in
+    the run partitions; they are dropped, but they COUNT, so a partition full of them
+    is a bounded read (reliability/data P2), never an unbounded page walk."""
+    if app.config.get("STORAGE_BACKEND") != "dynamodb":
+        pytest.skip("stranded pointers exist only on DynamoDB")
+    from app.storage import keys as K
+    t = fixture["t0"] + timedelta(hours=1)        # newer than every real run: read first
+    with app.app_context():
+        st = app.storage
+        for i in range(6):
+            rid = str(uuid.uuid4())
+            st.table.put_item(Item={
+                "PK": K.pk("demo"), "SK": K.run_index_sk(rid), "type": "agent_run_index",
+                "run_id": rid, "project_public_id": "an-old-incarnation",
+                "GSI4PK": K.gsi4_feed_pk("demo", K.FEED_RUN),
+                "GSI4SK": K.run_gsi_sk(t + timedelta(seconds=i), rid)})
+    out = _ok(client.get(SUMMARY + "?group_by=task"))
+    assert out["runs_read"] == 5                   # dropped from the answer...
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 8)    # ...but 6 stranded + 5 real > 8
+    r = client.get(SUMMARY + "?group_by=task")
+    assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"

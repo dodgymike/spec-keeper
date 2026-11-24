@@ -24,10 +24,11 @@ are ``app/telemetry.py``.
 """
 from __future__ import annotations
 
+import functools
 import json
 import time
 
-from flask import current_app, g, jsonify, request
+from flask import Response, current_app, g, request
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 from marshmallow import ValidationError
@@ -84,6 +85,32 @@ blp = Blueprint(
         "with billing. ack: an agent's own run, seq and status only."
     ),
 )
+
+
+def _bounded_read(fn):
+    """A read's wall-clock budget (``agent_runs.READ_DEADLINE_S``, checked
+    before every storage call by both adapters) and its failure shapes: a
+    storage fault or the deadline is a 503 with ``Retry-After``, never an API
+    Gateway 5xx after the Lambda timeout (reliability-reviewer). One JSON log
+    line per refused read (``agent_run_read_event``)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        AR.set_deadline(time.monotonic() + AR.READ_DEADLINE_S)
+        try:
+            return fn(*args, **kwargs)
+        except RunReadTooLarge:
+            current_app.logger.warning(json.dumps(
+                {"agent_run_read_event": "too_many_runs", "path": request.path}, sort_keys=True))
+            raise
+        except BackendUnavailable as exc:
+            current_app.logger.error(json.dumps(
+                {"agent_run_read_event": "unavailable", "path": request.path,
+                 "error": type(exc).__name__}, sort_keys=True))
+            abort(503, message="Backend temporarily unavailable; retry.",
+                  headers={"Retry-After": "5"})
+        finally:
+            AR.set_deadline(None)
+    return wrapper
 
 
 @blp.before_request
@@ -151,19 +178,24 @@ class AgentRuns(MethodView):
         ``X-Has-More`` is true. Human project members only. Tokens, cost,
         producer cost, prompt hash/length, human_wait_seconds and agent_sub
         appear only with billing on the project."""
-        flt = TM.RunFilter(task=args.get("task"), epic=args.get("epic"),
-                           agent=args.get("agent"), model=args.get("model"),
-                           start=args.get("start"), end=args.get("end"))
-        items = TM.list_runs(current_app.storage, slug, flt,
-                             limit=args["limit"], offset=args["offset"])
-        book = _book()
-        views = [TM.run_view(r, book=book) for r in items]
-        link = {k: v for k, v in (("task", flt.task), ("epic", flt.epic),
-                                  ("agent", flt.agent), ("model", flt.model),
-                                  ("from", _iso(flt.start)), ("to", _iso(flt.end)))
-                if v is not None}
-        link.update(limit=args["limit"], offset=args["offset"])
-        return list_page_response(_RUN_OUT_MANY, views, link)
+        return _list(args, slug)
+
+
+@_bounded_read
+def _list(args, slug):
+    flt = TM.RunFilter(task=args.get("task"), epic=args.get("epic"),
+                       agent=args.get("agent"), model=args.get("model"),
+                       start=args.get("start"), end=args.get("end"))
+    items = TM.list_runs(current_app.storage, slug, flt,
+                         limit=args["limit"], offset=args["offset"])
+    book = _book()
+    views = [TM.run_view(r, book=book) for r in items]
+    link = {k: v for k, v in (("task", flt.task), ("epic", flt.epic),
+                              ("agent", flt.agent), ("model", flt.model),
+                              ("from", _iso(flt.start)), ("to", _iso(flt.end)))
+            if v is not None}
+    link.update(limit=args["limit"], offset=args["offset"])
+    return list_page_response(_RUN_OUT_MANY, views, link)
 
 
 def _canonical(v: str) -> bool:
@@ -283,6 +315,7 @@ def _iso(dt):
 def _run_or_404(slug, run_id):
     if not _canonical(run_id):
         abort(404, message=AR.RUN_NOT_FOUND)
+    AR.check_deadline()
     run = current_app.storage.get_agent_run(slug, run_id)
     if run is None:
         abort(404, message=AR.RUN_NOT_FOUND)
@@ -307,15 +340,21 @@ class AgentRunSummary(MethodView):
         unattributed row. With ``group_by=model`` a run counts in each model
         it used, so those rows do not add up to ``totals``; every other
         grouping partitions the runs. Never a partial result."""
-        body = TM.summarise(current_app.storage, slug, group_by=args["group_by"],
-                            start=args.get("start"), end=args.get("end"), book=_book())
-        dumped = _SUMMARY_OUT.dump(body)
-        size = len(json.dumps(dumped, separators=(",", ":"), default=str).encode("utf-8"))
-        if size > MAX_RESPONSE_BYTES:
-            raise RunReadTooLarge(
-                "This summary would be too large to return. Narrow the from/to range "
-                "or group more coarsely.")
-        return jsonify(dumped)  # already dumped (the size check needs the bytes)
+        return _summary(args, slug)
+
+
+@_bounded_read
+def _summary(args, slug):
+    body = TM.summarise(current_app.storage, slug, group_by=args["group_by"],
+                        start=args.get("start"), end=args.get("end"), book=_book())
+    dumped = _SUMMARY_OUT.dump(body)
+    # Encoded ONCE: the bytes measured are the bytes sent (performance gate).
+    data = (current_app.json.dumps(dumped, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise RunReadTooLarge(
+            "This summary would be too large to return. Narrow the from/to range "
+            "or group more coarsely.")
+    return Response(data, mimetype="application/json")
 
 
 @blp.route("/<run_id>")
@@ -325,8 +364,13 @@ class AgentRunDetail(MethodView):
     @blp.alt_response(404, description="Project or run not found.")
     def get(self, slug, run_id):
         """One run with its events and producer. Money-marked keys need billing."""
-        run = _run_or_404(slug, run_id)
-        return TM.run_view(run, book=_book(), detail=True)
+        return _detail(slug, run_id)
+
+
+@_bounded_read
+def _detail(slug, run_id):
+    run = _run_or_404(slug, run_id)
+    return TM.run_view(run, book=_book(), detail=True)
 
 
 @blp.route("/<run_id>/ack")
@@ -337,7 +381,12 @@ class AgentRunAck(MethodView):
         """O-T4: the producer's read-back of its OWN run: ``{run_id, seq,
         status}`` as stored. Agents only (the writer gate); another
         principal's run is the same 404 as a missing one."""
-        run = _run_or_404(slug, run_id)
-        if run.get("agent_sub") != g.agent_run_owner:
-            abort(404, message=AR.RUN_NOT_FOUND)
-        return {"run_id": run["run_id"], "seq": run["seq"], "status": run["status"]}
+        return _ack(slug, run_id)
+
+
+@_bounded_read
+def _ack(slug, run_id):
+    run = _run_or_404(slug, run_id)
+    if run.get("agent_sub") != g.agent_run_owner:
+        abort(404, message=AR.RUN_NOT_FOUND)
+    return {"run_id": run["run_id"], "seq": run["seq"], "status": run["status"]}

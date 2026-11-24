@@ -5170,52 +5170,81 @@ class PostgresBackend:
 
     # ----- agent-run reads (CCPLUGIN-12/13) ------------------------------ #
     def iter_agent_runs(self, slug: str, *, task_id=None, start=None, end=None,
-                        chunk: int = 100, summary: bool = False):
+                        chunk: int = 100, omit=(), max_rows=None, skip: int = 0,
+                        precount: bool = False):
         """Keyset pages over ``ix_agent_runs_task`` (with ``task_id``) or
         ``ix_agent_runs_started``, ``(started_at, run_id) DESC``; every value is a
         bound parameter. The project is resolved here, before the generator."""
         pid = self._project(slug).id
         db.session.rollback()
         t = AgentRun.__table__
-        omit = set(AR.SUMMARY_OMIT) if summary else set()
+        omit = set(omit or ())
         cols = [c for c in t.c if c.name not in omit]
-        chunk = max(1, int(chunk))
+        chunk = max(1, min(int(chunk), 1000))
+        skip = max(0, int(skip))
+
+        def scoped(q):
+            q = q.where(t.c.project_id == pid)
+            if task_id is not None:
+                q = q.where(t.c.task_public_id == task_id)
+            if start is not None:
+                q = q.where(t.c.started_at >= start)
+            if end is not None:
+                q = q.where(t.c.started_at < end)
+            return q
 
         def gen():
-            after = None
+            if precount and max_rows is not None:
+                # Index-only: count at most max_rows + 1 entries before reading any run.
+                AR.check_deadline()
+                n = db.session.execute(sa.select(sa.func.count()).select_from(
+                    scoped(sa.select(t.c.run_id)).limit(max_rows + 1).subquery())).scalar_one()
+                db.session.rollback()
+                if n > max_rows:
+                    raise AR.too_many_runs(max_rows)
+            after, read, offset = None, skip, skip
+            if max_rows is not None and skip > max_rows:
+                raise AR.too_many_runs(max_rows)
             while True:
-                q = sa.select(*cols).where(t.c.project_id == pid)
-                if task_id is not None:
-                    q = q.where(t.c.task_public_id == task_id)
-                if start is not None:
-                    q = q.where(t.c.started_at >= start)
-                if end is not None:
-                    q = q.where(t.c.started_at < end)
+                AR.check_deadline()
+                lim = chunk if max_rows is None else min(chunk, max_rows + 1 - read)
+                q = scoped(sa.select(*cols))
                 if after is not None:
                     q = q.where(sa.tuple_(t.c.started_at, t.c.run_id)
                                 < sa.tuple_(sa.literal(after[0], t.c.started_at.type),
                                             sa.literal(after[1], t.c.run_id.type)))
-                q = q.order_by(t.c.started_at.desc(), t.c.run_id.desc()).limit(chunk)
+                q = q.order_by(t.c.started_at.desc(), t.c.run_id.desc()).limit(lim)
+                if offset:
+                    q, offset = q.offset(offset), 0  # the first page only; then keyset
                 rows = db.session.execute(q).all()
                 db.session.rollback()
                 if not rows:
                     return
-                yield [self._run_row_view(r) for r in rows]
-                if len(rows) < chunk:
+                read += len(rows)
+                over = max_rows is not None and read > max_rows
+                keep = rows[:len(rows) - (read - max_rows)] if over else rows
+                if keep:
+                    yield [self._run_row_view(r) for r in keep]
+                if over:
+                    raise AR.too_many_runs(max_rows)
+                if len(rows) < lim:
                     return
                 last = rows[-1]._mapping
                 after = (last["started_at"], last["run_id"])
         return gen()
 
-    def agent_run_task_epics(self, slug: str, task_ids) -> dict:
-        pid = self._project(slug).id
+    def agent_run_task_epics(self, slug: str, task_ids, *, check_project: bool = True) -> dict:
+        if check_project:
+            self._project(slug)
         ids = sorted({str(i) for i in task_ids if i})
         out: dict = {}
         for i in range(0, len(ids), 1000):
+            AR.check_deadline()
             rows = db.session.execute(
                 sa.select(Task.public_id, Epic.key)
-                .select_from(Task).outerjoin(Epic, Epic.id == Task.epic_id)
-                .where(Task.project_id == pid, Task.public_id.in_(ids[i:i + 1000]))).all()
+                .select_from(Task).join(Project, Project.id == Task.project_id)
+                .outerjoin(Epic, Epic.id == Task.epic_id)
+                .where(Project.slug == slug, Task.public_id.in_(ids[i:i + 1000]))).all()
             out.update({str(r[0]): r[1] for r in rows})
         db.session.rollback()
         return out
