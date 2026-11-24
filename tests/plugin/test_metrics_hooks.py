@@ -1108,3 +1108,245 @@ def test_meta_update_reports_when_it_had_to_drop_a_closed_run(monkeypatch):
     big = {str(uuid.UUID(int=i)): {"terminal": True} for i in range(300)}
     assert m.update(big, {}, keep=set(big)) is False
     assert os.path.getsize(m.path) <= 4096
+
+
+# ------------------------------------------------------------------------------- CCPLUGIN-39 (open-tail bound)
+def _open_tail_doc(tails, nb, spacing=100.0):
+    """``nb`` sequential main bindings and ``tails`` subagents that stopped once and were resumed near the start and
+    never stopped again (killed or interrupted): every tail's open segment overlaps nearly every binding."""
+    doc = {"bindings": [], "seen": {}, "nth": {}}
+    t0 = time.time() - 10 ** 6
+    for i in range(nb):
+        task = str(uuid.UUID(int=0xA000 + i))
+        doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, "main", task, 1), "bound_at": t0 + spacing * i,
+                                "unbound_at": t0 + spacing * i + spacing * 0.9, "source": "cli",
+                                "events": [{"event": "started", "at": t0 + spacing * i}]})
+    for j in range(tails):
+        ctx, at = "atail%013d" % j, t0 + 10 * j + 1
+        stop = at + 5
+        doc["seen"][ctx] = {"at": at, "parent": "main", "agent": "Explore", "start": True, "stops": [stop],
+                            "stop_bytes": {repr(stop): 100}, "resumes": [stop + 20],
+                            "seg_starts": {repr(stop): stop + 10}}
+    return doc, t0
+
+
+def test_100_open_tails_at_2000_bindings_plan_under_a_second():
+    """CCPLUGIN-39 acceptance: an open tail fans out only inside its activity window (it was about 200,000 child
+    runs and 4-7 s, past the hook watchdog)."""
+    doc, _ = _open_tail_doc(100, binding.MAX_BINDINGS)
+    last = {c: s["resumes"][-1] + 30 for c, s in doc["seen"].items()}   # each tail's last write
+    t = time.monotonic()
+    runs = metrics.plan(doc, SID, activity=last.get)
+    took = time.monotonic() - t
+    per_tail = metrics.OPEN_SEGMENT_GRACE_SECONDS / 100 + 3          # bindings 100 s apart inside the window
+    child = [r for r in runs if r.kind == "child"]
+    assert took < 1.0 and len(child) <= 100 * (per_tail + 1), (took, len(child))
+    open_child = [r for r in child if r.soft is not None]
+    assert open_child and all(not r.terminal for r in open_child if r.windows[-1][1] >= r.soft
+                              and r.binding["unbound_at"] is None)
+    assert all(r.windows[-1][1] <= last[r.context] + metrics.OPEN_SEGMENT_GRACE_SECONDS for r in open_child)
+
+
+def test_without_any_activity_time_an_open_tail_is_still_bounded_by_what_the_store_saw():
+    doc, _ = _open_tail_doc(20, 2000)
+    child = [r for r in metrics.plan(doc, SID) if r.kind == "child"]
+    assert len(child) < 20 * (metrics.OPEN_SEGMENT_GRACE_SECONDS / 100 + 4)
+
+
+def test_open_tails_inside_their_window_plan_exactly_as_unbounded_ones():
+    """'CCPLUGIN-9 behaviour unchanged with few tails': for tails written within the grace of every binding, the
+    bounded plan has the same runs, statuses, ends and windows as a plan with no bound at all."""
+    doc, t0 = _open_tail_doc(5, 15)
+    last = {c: t0 + 1500.0 for c in doc["seen"]}                # written until after the last binding closed
+
+    def shape(runs):
+        return sorted((r.run_id, r.kind, r.status, r.ended_at, r.parent_run_id,
+                       tuple((a, "open" if r.soft is not None and b >= r.soft else b) for a, b in r.windows))
+                      for r in runs)
+
+    bounded = metrics.plan(doc, SID, activity=last.get)
+    old = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    try:
+        metrics.OPEN_SEGMENT_GRACE_SECONDS = 1e12
+        unbounded = metrics.plan(doc, SID, activity=last.get)
+    finally:
+        metrics.OPEN_SEGMENT_GRACE_SECONDS = old
+    assert shape(bounded) == shape(unbounded) and len(bounded) > 15
+
+
+def _tail_session(tmp_path, gaps):
+    """A tail stopped and resumed at t0, then idle; main works through tasks starting at ``t0 + g`` for each ``g``
+    in ``gaps`` (the last one never closes). Returns (session, store, ctx, file, t0, tasks)."""
+    s = Session(tmp_path)
+    ctx, st, g = "aidletail00000001", _store(), metrics.OPEN_SEGMENT_GRACE_SECONDS
+    t0 = time.time() - 12 * g
+    tasks = [str(uuid.UUID(int=0xD000 + i)) for i in range(len(gaps))]
+    st.apply("main", {"event": "started", "task": tasks[0]}, at=t0 + gaps[0])
+    st.adopt(ctx, "Explore", at=t0 + gaps[0] + 1)
+    s.msg(ctx, t0 + gaps[0] + 5, inp=1)
+    f = s.file(ctx)
+    st.mark_stopped(ctx, at=t0 + gaps[0] + 10, size=os.path.getsize(f))
+    s.msg(ctx, t0 + gaps[0] + 20, inp=10)          # resumed, then idle: no SubagentStop ever again
+    st.adopt(ctx, "Explore", at=t0 + gaps[0] + 30, note_active=True,
+             first_after=lambda off: metrics.first_row_ts(f, off))
+    os.utime(f, (t0 + gaps[0] + 20, t0 + gaps[0] + 20))   # its mtime is its last row's time, as in a real session
+    for i, task in enumerate(tasks):
+        if i:
+            st.apply("main", {"event": "started", "task": task}, at=t0 + gaps[i])
+        if i + 1 < len(tasks):
+            st.apply("main", {"event": "completed", "task": task}, at=t0 + gaps[i + 1] - 60)
+    return s, st, ctx, f, t0, tasks
+
+
+def _write(s, f, ctx, t, inp):
+    s.msg(ctx, t, inp=inp)
+    os.utime(f, (t, t))
+
+
+def test_an_idle_open_tail_gets_no_run_past_its_window_and_later_activity_extends_it(tmp_path):
+    """CCPLUGIN-39 decision: an idle tail fans out only up to the grace after its last activity, the run at the
+    bound stays open, later activity lands in the run of the binding open at the time, and nothing is counted
+    twice; seq never falls."""
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s, st, ctx, f, t0, tasks = _tail_session(tmp_path, [0, 0.5 * g, 3 * g, 5 * g, 7 * g])
+    rid = {r.binding["task"]: r for r in metrics.plan(st.snapshot(), SID,
+                                                       activity=lambda c: metrics._mtime(s.file(c)))
+           if r.kind == "child" and r.context == ctx}
+    assert set(rid) == {tasks[0], tasks[1]}         # tasks 2-4 began past the window: no child run planned
+    _report(s, force=True, unthrottled=True)
+    child = [b for b in _bodies().values() if b["parent_run_id"]]
+    assert sorted(_sum_usage([b]) for b in child) == [1, 10]           # segment 0 and the resumed segment
+    _write(s, f, ctx, t0 + 7 * g + 100, 100)       # wakes inside task 4 (still open)
+    _report(s, force=True, unthrottled=True)
+    _write(s, f, ctx, t0 + 7 * g + 200, 1000)
+    first = {b["run_id"]: b["seq"] for b in _bodies().values()}
+    _report(s, force=True, unthrottled=True)
+    bodies = _bodies()
+    child = [b for b in bodies.values() if b["parent_run_id"]]
+    last = [b for b in child if b["task_id"] == tasks[4]]
+    assert len(last) == 1 and last[0]["status"] == "running" and _sum_usage(last) == 1100
+    assert _sum_usage(child) == sum(u["input"] for u in _totals([f]).values()) == 1111   # nothing twice
+    assert all(bodies[r]["seq"] >= q for r, q in first.items())
+    # once it wrote again, the tasks between its rows are inside its span: wall time only, closed, as unbounded
+    assert {b["task_id"] for b in child} == set(tasks)
+    assert all(b["status"] == "completed" and not b["usage"] for b in child if b["task_id"] in tasks[1:4])
+
+
+def test_a_child_whose_parent_closed_past_the_bound_ends_at_the_close_with_its_status(tmp_path):
+    """The open bound never leaves a child of a CLOSED parent open: it ends at the parent's close, aborted when
+    that close was a SessionEnd abort (as in CCPLUGIN-9), and is posted terminal."""
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s, st, ctx, f, t0, tasks = _tail_session(tmp_path, [0, 0.5 * g])
+    _report(s, "SessionEnd", force=True, final=True, unthrottled=True)
+    child = [b for b in _bodies().values() if b["parent_run_id"]]
+    ended = [r for r in metrics.plan(st.snapshot(), SID, activity=lambda c: metrics._mtime(s.file(c)))
+             if r.kind == "child" and r.binding["task"] == tasks[1]]
+    assert ended and ended[0].terminal and ended[0].status == "aborted"
+    assert ended[0].ended_at == st.snapshot()["bindings"][-1]["unbound_at"]
+    assert sorted((b["task_id"] == tasks[0], b["status"], _sum_usage([b])) for b in child) == [
+        (True, "completed", 1), (True, "completed", 10)]   # task 1's child had no activity: never posted
+
+
+def test_an_unattributed_stretch_at_the_bound_stays_open():
+    """Two parent bindings open across the bound: the unattributed run that reaches it is not ended there."""
+    t0 = time.time() - 10 ** 5
+    doc = {"bindings": [], "nth": {}, "seen": {"apar0000000000001": {"at": t0, "parent": "main", "agent": "Explore",
+                                                                    "start": True}}}
+    for i in range(2):
+        task = str(uuid.UUID(int=0xE000 + i))
+        doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, "main", task, 1), "bound_at": t0 - 10,
+                                "unbound_at": None, "source": "cli", "events": [{"event": "started", "at": t0 - 10}]})
+    (un,) = [r for r in metrics.plan(doc, SID, activity=lambda c: t0 + 50)
+             if r.kind == "unattributed" and r.context != "main"]
+    assert not un.terminal and un.ended_at is None and un.windows[-1][1] == un.soft == t0 + 50 + \
+        metrics.OPEN_SEGMENT_GRACE_SECONDS
+
+
+def test_rows_written_while_the_parser_reads_are_planned_into_their_window(tmp_path, monkeypatch):
+    """A tail idle past its window that writes DURING the hook (after its mtime was read for the plan): the row the
+    parser reads is counted, because the plan is redone with the new mtime (mutation: dropping the re-plan)."""
+    g = metrics.OPEN_SEGMENT_GRACE_SECONDS
+    s, st, ctx, f, t0, tasks = _tail_session(tmp_path, [0])   # main's one task stays open throughout
+    _report(s, force=True, unthrottled=True)
+    real = transcript.update_state
+
+    def racing(*a, **k):
+        _write(s, f, ctx, t0 + 3 * g + 100, 500)     # far past the window planned a moment ago
+        return real(*a, **k)
+
+    monkeypatch.setattr(transcript, "update_state", racing)
+    _report(s, force=True, unthrottled=True)
+    monkeypatch.setattr(transcript, "update_state", real)
+    _report(s, force=True, unthrottled=True)          # nothing new: the run is not due again
+    child = sorted((_sum_usage([b]), b["status"]) for b in _bodies().values() if b["parent_run_id"])
+    assert child == [(1, "completed"), (510, "running")]   # the resumed segment's one open child run
+
+
+def test_meta_update_serialises_the_record_once():
+    """CCPLUGIN-39: the record that fits is encoded once (it was three times per call)."""
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    m.update({str(uuid.UUID(int=i)): {"posted": 1.0, "bytes": 1} for i in range(50)}, {})
+    calls = []
+    real = json.dumps
+    try:
+        metrics.json.dumps = lambda *a, **k: calls.append(1) or real(*a, **k)
+        m.update({str(uuid.UUID(int=1)): {"posted": 2.0}}, {"updated": 1.0})
+    finally:
+        metrics.json.dumps = real
+    assert len(calls) == 1
+
+
+def test_a_hook_at_its_deadline_with_a_60k_closed_and_12k_open_record_still_writes_it(tmp_path, monkeypatch):
+    """CCPLUGIN-39 acceptance: the time reserved for the run record grows with its size, so a hook whose posts use
+    up its 3 s still writes a 5 MB record before the watchdog. The write is slowed to the CCPLUGIN-9 gate's
+    measured 0.6 s per 5 MB on top of the real one, and every post takes 120 ms (mutation: a fixed reserve)."""
+    monkeypatch.setattr(metrics, "MAX_META_RUNS", 10 ** 6)
+    d = os.environ["CLAUDE_PLUGIN_DATA"]
+    s = Session(tmp_path)
+    t0 = time.time() - 6000
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    n = 30
+    for i in range(n):
+        ctx = "adead%013d" % i
+        st.adopt(ctx, "Explore", at=t0 + 10 * i)
+        s.msg(ctx, t0 + 10 * i + 1, inp=1)
+        st.mark_stopped(ctx, at=t0 + 10 * i + 2)
+    closed = {str(uuid.UUID(int=i)): {"terminal": True} for i in range(60000)}
+    opened = {str(uuid.UUID(int=10 ** 6 + i)): {"posted": 1.7e9 + i, "bytes": 123456 + i, "prompts": 3,
+                                                "events": 2, "attempts": 0, "dropped0": 0, "dropped_delta": 0,
+                                                "prompt": {"sha256": "ab" * 32, "length": 1234}}
+              for i in range(12000)}
+    m = metrics.Meta(d, SID)
+    m.update(dict(closed, **opened), {}, keep=set(closed) | set(opened))
+    assert os.path.getsize(m.path) > 5 * 10 ** 6
+    for _ in range(n // transcript.MAX_SHARDS_PER_CALL + 2):  # parsed beforehand: this hook's time goes to posts
+        transcript.update_state(metrics.state_path(d, SID), s.main, deadline_at=time.monotonic() + 60, force=True,
+                                priority=[s.main])
+    real_put = spool.put_and_kick
+    fs = load_speckeeper("fsutil")
+    real_write = fs.atomic_write
+    finished = []
+
+    def slow_put(*a, **k):
+        time.sleep(0.12)
+        return real_put(*a, **k)
+
+    def slow_write(path, data, mode=0o600):
+        if path == m.path:
+            time.sleep(0.6 * len(data) / 5e6)
+        real_write(path, data, mode)
+        if path == m.path:
+            finished.append(time.monotonic())
+
+    monkeypatch.setattr(spool, "put_and_kick", slow_put)
+    monkeypatch.setattr(fs, "atomic_write", slow_write)
+    deadline = time.monotonic() + 3.0
+    queued = metrics.report("SessionEnd", SID, s.main, CFG, deadline, force=True, final=True, unthrottled=True)
+    assert finished and finished[-1] <= deadline, (finished, deadline)
+    assert 0 < queued < n + 1  # the reserve stopped the posts early, and the record holds what was queued
+    after = metrics.Meta(d, SID).load()["runs"]
+    assert sum(1 for b in _bodies().values() if after.get(b["run_id"], {}).get("posted")
+               or after.get(b["run_id"], {}).get("terminal")) == queued
