@@ -16012,3 +16012,69 @@ project to `enforced` may still need `reconcile_epic_markers.py --apply` first, 
   `2f3aaf19-2746-430c-9319-0021c2af53be` (P2, keyset cursor), CCPLUGIN-48 `422a0759-6baf-4bf3-8ae3-b62a348dbbbb` (P2 infra,
   alarms on the read path), CCPLUGIN-49 `35b35d0b-cc94-4215-8032-255b461fcab2` (P3, small hardening items).
 - Code only: not merged to `main`, not deployed. CCPLUGIN-39 not started (see the report).
+
+## 2026-11-24 — deploy-coordinator: production wave 30 — `main` @ `34df011` → API Lambda only
+
+**Authorisation.** The user's standing instruction ("deploy whenever a batch is ready"), relayed by the orchestrator.
+Pinned to `34df011bd1adfb781377ec919be28a4455aed9b9`. Scope: `-target=aws_lambda_function.app`. The reaper and
+`aws_cognito_user_group.agents` stay excluded. No reconcile or backfill script was run, and Cloudflare was not touched.
+
+**What shipped (`e660e5d..34df011`).** CCPLUGIN-12/13 (2a50237a, a46566c4): the agent-run read routes
+`GET /projects/{slug}/agent-runs`, `.../agent-runs/{run_id}`, `.../agent-runs/{run_id}/ack` and `.../agent-runs/summary`.
+TELEM-4 (5d24bbf7) is a test-only change. CCPLUGIN-10, 28 and 9 are plugin code, which ships to agents, not to Lambda.
+Also the wave 29 record. OpenAPI went **107 → 110 paths**.
+
+**Pre-checks.** `git diff e660e5d..34df011` is empty for `ui/` (so the SPA was skipped), `infra/`, `migrations/`, the
+requirements files, `scripts/build_lambda.sh`, `wsgi*.py` and `app/models.py`. The new DynamoDB reads use only GSI1 and
+GSI4, which are already provisioned. The wave adds no table and no environment variable, so there is no DynamoDB
+migration step. **Plugin bundling:** `build_lambda.sh` ships exactly one plugin file,
+`plugins/spec-keeper/lib/speckeeper/redact.py`, which `app/telemetry_redact.py` loads by path. `unzip -l` lists no other
+`plugins/` entry. `redact.py` did not change in this wave.
+
+**Pre-state.** API `kbsbe68dnFZXO9JC06dRwACGzVRtUlZM8rOP10kx8Ao=` (wave 29, modified 2026-11-23 23:27:55Z).
+
+**Build.** `scripts/build_lambda.sh` gave `364P6rqdTQ/e4lySvTSSXMt7F8VaaB47aJzjjMmnR5Q=` (32,767,818 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`).
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 2 to change, 0 to destroy`. This is exactly the allowed set: the app
+  `source_code_hash` (`kbsbe68d…` → `364P6rqd…`, plus the cosmetic `filename`, with no environment change), the reaper
+  `DISABLED -> ENABLED` (excluded) and `agents` (excluded).
+- **API:** `-target=aws_lambda_function.app` `0/1/0`, applied at 21:50:10Z. It read back as `364P6rqd…`, `Active`/
+  `Successful`, which equals the local zip, so **no hash reconciliation was needed**.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON,
+**110** paths including `/agent-runs/summary`, `/agent-runs/{run_id}` and `/agent-runs/{run_id}/ack`; `/api/v1/projects`
+with no token **401**; with an agent token **200**. No 5xx.
+
+**Wave checks** (as `aws-infra`) on the throwaway project `deploy-smoke-w30-7603`:
+1. `POST /agent-runs` (minimal: `contract`, `run_id`, `seq: 3`, `status: running`, `started_at`, `task_id: null`):
+   **201** `{"applied": true, "prompt_stored": false, "seq": 3, "status": "running"}`.
+2. `GET /agent-runs/{run_id}/ack` as the same agent: **200** `{"run_id", "seq": 3, "status": "running"}`.
+3. `GET /projects/<p>/agent-runs` as the agent: **403** with "Agent-run reads are for people on the project. ...".
+   `GET .../agent-runs/summary?group_by=task`: **403**, same message. `GET .../agent-runs/{run_id}` (detail): **403**.
+4. `DELETE` **204**, then `GET` **404**. A consistent `Query` on `PK=P#deploy-smoke-w30-7603` found **0** items.
+- **Portal oracle:** `/portal/projects`, `/portal/<unknown>`, `/<unknown>` and `/portal/projects/spec-server/billing`
+  with a staff token are all **404**, byte-identical (23 bytes).
+- **CloudWatch** since 21:50:10Z: **0** `[ERROR]`, `Traceback` and `Task timed out` lines. The 2 `[WARNING]` lines are
+  the documented `{"agent_marker": "fallback", ...}` lines from the smoke run's own posts (`spec-agents` not rolled out
+  yet, 9e76b046). `AWS/Lambda Errors` was 0 across 18 invocations. The only ALARMs in the account are the two
+  unrelated `birdup-*` ones.
+
+**Rollback, if needed:** `update-function-code` with a wave 29 build (`kbsbe68d…`, `main` @ `e660e5d`). No data shape
+changed, so nothing else needs undoing.
+
+**Data.** No production data was written outside the API. Apart from the targeted apply, the direct AWS calls were
+read-only. The plan and apply outputs, the copied `backend.hcl`/`terraform.tfvars` and `.terraform/` (all of which
+contain the account id) were deleted after use.
+
+**Lease.** `deploy:prod` **fence 52**. `GET /locks` was empty before acquiring. Acquired at 21:46:34Z with TTL 1800,
+heartbeat under `setsid`. Released after this record.
+
+**Credential deviation (as in previous waves):** there is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:** the wave 29 items (the two reconcile runs, `scripts/backfill_client_markers.py`, the `spec-agents`
+rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/13 follow-ups CCPLUGIN-44..49.
