@@ -72,14 +72,14 @@ SWEEP_SESSIONS = 2
 SWEEP_MIN_LEFT_SECONDS = 2.0
 SWEEP_RECENT_SECONDS = 60.0         # a session whose own hooks ran this recently is live: not swept
 META_MAX_AGE_SECONDS = 7 * 24 * 3600  # the spool's MAX_AGE_SECONDS: older sessions are forgotten
-MAX_META_RUNS = 2000
+MAX_META_RUNS = 20000               # ~4 MiB at the open-run record size; closed runs are kept to two keys
 MAX_META_BYTES = 4 * 1024 * 1024
 MAX_EVENTS = 64
 STOP_SLACK_SECONDS = 2.0            # rows of a subagent are written by the time its SubagentStop fires; a margin
 #: A terminal run whose file never reads to the end (an unknown spelling, a persistent skip, a rewrite that lowered
 #: its seq) is posted terminal anyway after this many tries, best effort (reliability gate P2-4).
 MAX_TERMINAL_ATTEMPTS = 30
-MAX_RUNS_FINAL = 32                 # SessionEnd and the sweep post more per call, still under the time guard
+MAX_RUNS_FINAL = 64                 # SessionEnd and the sweep post more per call, still under the time guard
 META_WRITE_SECONDS = 0.15           # reserved after the loop for the run record and the sidecar
 SHARD_RESTORE_BYTES_PER_SECOND = 10e6  # a conservative restore rate (performance gate measured ~25 MB/s idle)
 SWEEP_SCAN = 20                     # meta files loaded per sweep, newest first
@@ -144,7 +144,7 @@ def state_path(data_dir: str, session: str) -> str:
 # ------------------------------------------------------------------------------------------------ plan
 class Run:
     __slots__ = ("run_id", "kind", "context", "task", "parent_run_id", "binding", "agent", "windows", "status",
-                 "ended_at", "events", "source", "event_total")
+                 "ended_at", "events", "source", "event_total", "limit")
 
     def __init__(self, run_id, kind, context, task=None, parent_run_id=None, binding=None, agent=None):
         self.run_id, self.kind, self.context, self.task = run_id, kind, context, task
@@ -152,6 +152,7 @@ class Run:
         self.windows: list[list[float]] = []
         self.status, self.ended_at, self.events, self.source = "running", None, [], "cli"
         self.event_total = 0
+        self.limit = INF  # end of the subagent segment a derived run belongs to (INF: main, or not stopped)
 
     @property
     def terminal(self) -> bool:
@@ -170,6 +171,37 @@ def _finite(v) -> bool:
 
 def _open_at(bs, t):
     return [b for b in bs if b["bound_at"] <= t and (b["unbound_at"] is None or b["unbound_at"] > t)]
+
+
+def _open_sets(bs, pts) -> list[list]:
+    """``_open_at(bs, a)`` for every point of the sorted ``pts``, by one sweep: O((bindings + points) x open), not
+    O(bindings x points) (reliability gate: 2,000 bindings took 1.5 s)."""
+    order = sorted(bs, key=lambda b: b["bound_at"])
+    out, cur, j = [], [], 0
+    for a in pts:
+        while j < len(order) and order[j]["bound_at"] <= a:
+            cur.append(order[j])
+            j += 1
+        cur = [b for b in cur if b["unbound_at"] is None or b["unbound_at"] > a]
+        out.append(list(cur))
+    return out
+
+
+class _Overlap:
+    """The bindings of one context that overlap ``[lo, hi)``, found by bisection instead of a scan per subagent."""
+
+    def __init__(self, bs):
+        self.bs = sorted(bs, key=lambda b: b["bound_at"])
+        self.starts = [b["bound_at"] for b in self.bs]
+        self.maxend, m = [], -INF
+        for b in self.bs:
+            m = max(m, INF if b["unbound_at"] is None else b["unbound_at"])
+            self.maxend.append(m)
+
+    def query(self, lo, hi) -> list:
+        i = bisect.bisect_right(self.maxend, lo)  # before i every binding ended at or before lo
+        z = bisect.bisect_left(self.starts, hi)
+        return [b for b in self.bs[i:z] if b["unbound_at"] is None or b["unbound_at"] > lo]
 
 
 def _closing_status(b) -> str:
@@ -207,13 +239,30 @@ def _events_of(run: Run, b) -> list[dict]:
     return evs[-MAX_EVENTS:]
 
 
-def _lifetime(seen, ctx) -> tuple[float, float]:
-    """``[first sighting, stop + slack)`` of a subagent context (``-inf``/``inf`` when unknown). A run of a stopped
-    subagent ends at its stop, so later human prompts in main no longer change its body (performance gate)."""
+def _segments(seen, ctx) -> list[tuple[float, float]]:
+    """A subagent context's lifetime as segments ``[start, stop1+slack), [stop1+slack, stop2+slack), ...,
+    [last stop+slack, inf)``: each ``SubagentStop`` ends one, and a resumed subagent's later work falls in the next
+    (reviewer gate). The open last segment exists only before the first stop or once the subagent was seen active
+    again after its last stop (``seen[ctx]["resumed"]``); a resumed subagent that runs no tool still has its work
+    counted, in the closed segment its next stop creates. The start is ``-inf`` when unknown (a SubagentStart was missed). A run of a stopped segment no
+    longer changes when human prompts land in main later (performance gate)."""
     s = seen.get(ctx) if isinstance(seen.get(ctx), dict) else {}
-    a = float(s["at"]) if _finite(s.get("at")) else -INF
-    z = float(s["stopped"]) + STOP_SLACK_SECONDS if _finite(s.get("stopped")) else INF
-    return a, max(a, z)
+    # only a SubagentStart sighting bounds the start; a first sighting at a PostToolUse or a stop is not the start
+    a = float(s["at"]) if _finite(s.get("at")) and s.get("start") is True else -INF
+    stops = sorted(float(t) for t in (s.get("stops") if isinstance(s.get("stops"), list) else []) if _finite(t))
+    if _finite(s.get("stopped")):  # the round-1 single-stop form
+        stops = sorted(set(stops) | {float(s["stopped"])})
+    out, lo = [], a
+    for t in stops:
+        hi = t + STOP_SLACK_SECONDS
+        if hi > lo:
+            out.append((lo, hi))
+            lo = hi
+    # after the last stop an open segment exists only once a hook saw the subagent active again (resumed): without
+    # it every stopped subagent would get a child run of every later parent binding (quadratic, round 3)
+    if not stops or (_finite(s.get("resumed")) and float(s["resumed"]) > stops[-1]):
+        out.append((lo, INF))
+    return out
 
 
 def plan(doc: dict, session: str) -> list[Run]:
@@ -248,15 +297,19 @@ def plan(doc: dict, session: str) -> list[Run]:
             r.windows.append([a, b])
 
     main_bs = by_ctx.get(MAIN, [])
-    for ctx in contexts:
+    overlaps: dict[str, _Overlap] = {}
+    for ctx, k, lo, hi in [(c, k, lo, hi) for c in contexts
+                           for k, (lo, hi) in enumerate([(-INF, INF)] if c == MAIN else _segments(seen, c))]:
         own = by_ctx.get(ctx, [])
         if ctx == MAIN:
-            lo, hi, parent = -INF, INF, None
+            parent = None
         else:
-            lo, hi = _lifetime(seen, ctx)
             p = seen.get(ctx, {}).get("parent", MAIN) if isinstance(seen.get(ctx), dict) else MAIN
-            parent = [b for b in (by_ctx.get(p, []) if isinstance(p, str) else main_bs)
-                      if b["bound_at"] < hi and (b["unbound_at"] is None or b["unbound_at"] > lo)]
+            pkey = p if isinstance(p, str) and p in by_ctx else MAIN
+            if pkey not in overlaps:
+                overlaps[pkey] = _Overlap(by_ctx.get(pkey, []))
+            parent = overlaps[pkey].query(lo, hi)
+            own = [b for b in own if b["bound_at"] < hi and (b["unbound_at"] is None or b["unbound_at"] > lo)]
             if not own and not parent:
                 continue
         pts = sorted({b["bound_at"] for b in own + (parent or [])}
@@ -264,24 +317,28 @@ def plan(doc: dict, session: str) -> list[Run]:
         if ctx != MAIN:
             pts = sorted({min(max(t, lo), hi) for t in pts if t < hi} | ({lo} if lo > -INF else set()))
         stretch = None  # start of the current unattributed stretch
+        own_open = _open_sets(own, pts)
+        par_open = _open_sets(parent, pts) if parent is not None else None
         for i, a in enumerate(pts):
             z = pts[i + 1] if i + 1 < len(pts) else hi
             if a >= hi or a >= z:
                 continue
-            mine = _open_at(own, a)
+            mine = own_open[i]
             if len(mine) == 1:
                 stretch = None
                 b = mine[0]
                 take(b["run_id"], lambda b=b: Run(b["run_id"], "own", ctx, b["task"], binding=b,
                                                    agent=b.get("agent")), a, z)
                 continue
-            theirs = _open_at(parent, a) if (not mine and parent is not None) else []
+            theirs = par_open[i] if (not mine and parent is not None) else []
             if not mine and len(theirs) == 1:
                 stretch = None
                 pb = theirs[0]
-                rid = str(uuid.uuid5(NS_SPECKEEPER, "%s|%s|child|%s" % (session, ctx, pb["run_id"])))
+                key = "%s|%s|child|%s" % (session, ctx, pb["run_id"]) + ("|%d" % k if k else "")
+                rid = str(uuid.uuid5(NS_SPECKEEPER, key))  # one child run per parent binding per segment
                 take(rid, lambda rid=rid, pb=pb: Run(rid, "child", ctx, pb["task"], parent_run_id=pb["run_id"],
                                                      binding=pb, agent=_seen_agent(seen, ctx)), a, z)
+                runs[rid].limit = hi
                 continue
             if len(mine) > 1 or len(theirs) > 1:
                 if stretch is None:
@@ -289,6 +346,7 @@ def plan(doc: dict, session: str) -> list[Run]:
                 rid = str(uuid.uuid5(NS_SPECKEEPER, "%s|%s|unattributed|%.6f" % (session, ctx, stretch)))
                 take(rid, lambda rid=rid: Run(rid, "unattributed", ctx,
                                               agent=_seen_agent(seen, ctx) if ctx != MAIN else None), a, z)
+                runs[rid].limit = hi
                 continue
             stretch = None
     for b in bs:  # every binding is a run, even one with no time of its own (all of it overlapped, or zero length)
@@ -309,15 +367,16 @@ def plan(doc: dict, session: str) -> list[Run]:
             r.event_total = int(b.get("events_dropped", 0) or 0) + len(b["events"])
         else:
             end = r.windows[-1][1]
-            # A child run ends when the parent binding that defines it closes, or when its subagent stops; a stretch
-            # of its own binding in between only cuts a gap (reviewer gate P1-1). An unattributed stretch ends with it.
-            parent_closed = r.kind == "child" and r.binding["unbound_at"] is not None
-            stopped = r.context != MAIN and _lifetime(seen, r.context)[1] < INF
-            if r.kind == "unattributed" and end != INF or parent_closed or stopped:
+            # A child run ends when the parent binding that defines it closes, or when its subagent segment ends (a
+            # SubagentStop); a stretch of the subagent's own binding in between only cuts a gap (reviewer gate P1-1).
+            # An unattributed stretch ends with it.
+            parent_closed = r.kind == "child" and r.binding["unbound_at"] is not None and end != INF
+            if (r.kind == "unattributed" and end != INF) or parent_closed or r.limit != INF:
+                r.ended_at = end if end != INF else r.limit
+                # only a binding that closed AT this end decides how it ended (a later abort is not this run's)
                 closing = [b for b in by_ctx.get(r.context, []) + _all_parent(by_ctx, seen, r.context)
-                           if b["unbound_at"] is not None and b["unbound_at"] >= end - STOP_SLACK_SECONDS]
+                           if b["unbound_at"] is not None and abs(b["unbound_at"] - r.ended_at) <= STOP_SLACK_SECONDS]
                 r.status = "aborted" if any(_closing_status(b) == "aborted" for b in closing) else "completed"
-                r.ended_at = end if end != INF else float(r.binding["unbound_at"])
             r.events = []
         out.append(r)
     return out
@@ -567,7 +626,7 @@ class Meta:
             d = {"v": 1, "runs": {}}
         return d
 
-    def update(self, changes: dict, fields: dict) -> None:
+    def update(self, changes: dict, fields: dict, keep=()) -> None:
         """Merge ``changes`` (``run_id -> entry``): ``posted``, ``bytes``, ``prompts``, ``events``, ``attempts`` and
         ``dropped_delta`` keep the larger value (a hook finishing late never moves them back), ``terminal`` once true
         stays true, ``prompt``/``dropped0`` keep the first value."""
@@ -585,11 +644,16 @@ class Meta:
                 for k in ("prompt", "dropped0"):
                     if k in e and k not in cur:
                         cur[k] = e[k]
+                if cur["terminal"]:  # nothing else of a closed run is needed again: keep the record small
+                    runs[rid] = {"terminal": True, "posted": cur.get("posted", 0)}
             d.update(fields)
             if len(runs) > MAX_META_RUNS:
-                # terminal runs first, oldest first; then derived runs that were never posted (bytes-only marks)
-                old = sorted((v.get("posted", 0) or 0, k) for k, v in runs.items() if v.get("terminal"))
-                old += sorted((0, k) for k, v in runs.items() if not v.get("terminal") and not v.get("posted"))
+                # Never forget a run the current plan still has: it would look never posted and be re-posted on every
+                # hook (performance gate round 2). Terminal runs first, oldest first; then never-posted marks.
+                keep = set(keep)
+                old = sorted((v.get("posted", 0) or 0, k) for k, v in runs.items() if v.get("terminal") and k not in keep)
+                old += sorted((0, k) for k, v in runs.items()
+                              if not v.get("terminal") and not v.get("posted") and k not in keep)
                 for _, k in old[:len(runs) - MAX_META_RUNS]:
                     runs.pop(k, None)
                 if len(runs) > MAX_META_RUNS:
@@ -692,6 +756,7 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
     # named contexts and events first, then other musts, then never posted, then the longest unposted (no starvation)
     todo.sort(key=lambda t: (t[0], t[1]))
     cap = MAX_RUNS_FINAL if final or sweeping else MAX_RUNS_PER_CALL
+    due = {r.run_id for _, _, r in todo}
     if len(todo) > cap:
         todo, skipped = todo[:cap], True
     try:
@@ -707,6 +772,10 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
         need = max(MIN_LEFT_SECONDS, slowest) + META_WRITE_SECONDS + (0.0 if f in ss.shards else _shard_cost(sp_path, f))
         if left < need:
             skipped = True
+            if r.terminal and r.kind == "own" or r.terminal and posted(r):
+                e = reported.get(r.run_id, {})
+                a0 = int(e.get("attempts", 0) or 0) if _finite(e.get("attempts")) else 0
+                changes[r.run_id] = {"attempts": a0 + 1}  # a guard skip is a try too: the cap still fires
             continue  # a cheaper run later in the list may still fit
         t0 = time.monotonic()
         e = reported.get(r.run_id, {})
@@ -729,7 +798,10 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
         if r.terminal and not terminal:
             skipped = True  # retried by a later hook
         if r.kind != "own" and not posted(r) and not facts["usage"] and facts["last"] is None:
-            changes[r.run_id] = {"bytes": consumed, "prompts": n_prompts}  # nothing in its window yet
+            if complete:  # read to the end, and nothing in its window: looked at again only when the file grows
+                changes[r.run_id] = {"bytes": consumed, "prompts": n_prompts}
+            else:  # not parsed yet (16 shards per call): due again, and the session stays open for the sweep
+                skipped = True
             slowest = max(slowest, time.monotonic() - t0)
             continue
         prompt = e.get("prompt") if "prompt" in e else prompt_fingerprint(r, f, main, ss)
@@ -763,13 +835,18 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
                              "dropped_delta": delta,
                              "attempts": attempts + 1 if r.terminal and not terminal else attempts}
     # "open" counts only runs that were posted (or must be) and are not closed yet: a phantom never blocks GC
+    # ...and runs that were due but not handled this call (cap, time guard, refused), so the sweep resumes a session
+    # that ended with a backlog (performance gate round 2 P1-1)
+    unhandled = {rid for rid in due if "posted" not in changes.get(rid, {})
+                 and not (rid in changes and "bytes" in changes[rid] and len(changes[rid]) == 2)}
     still_open = sum(1 for r in pending if not changes.get(r.run_id, {}).get("terminal")
-                     and (posted(r) or "posted" in changes.get(r.run_id, {}) or r.run_id in must))
+                     and (posted(r) or "posted" in changes.get(r.run_id, {}) or r.run_id in must
+                          or r.run_id in unhandled))
     fields = {"open": still_open}
     if not sweeping:  # a sweep never makes a dead session look live (it would never age out)
         fields.update(transcript=main, api=cfg.api, project=cfg.project, updated=now)
     try:
-        meta_store.update(changes, fields)
+        meta_store.update(changes, fields, keep={r.run_id for r in runs})
     except OSError as exc:
         _log(event, "meta:" + type(exc).__name__)
         return queued  # spooled; without the record a later hook re-posts it (a frozen terminal drains, spool.py)
@@ -796,22 +873,31 @@ def _signature(main: str):
     return out
 
 
-def _forget(d: str, sid: str) -> None:
-    """Delete an expired session's run record and parser state (never a ``.lock`` file: fsutil.locked)."""
+def _forget(d: str, sid: str, now: float) -> None:
+    """Delete an expired session's parser state, then its run record LAST (so a kill midway leaves the record, and the
+    next sweep finds the rest). Never a ``.lock`` file (fsutil.locked). Skipped while the session's binding store or
+    transcript was written within ``META_MAX_AGE_SECONDS``: an idle session may still be resumed."""
     import shutil
-    for p in (os.path.join(d, "runs", sid + ".json"), os.path.join(d, "transcripts", sid + ".state"),
-              os.path.join(d, "transcripts", sid + ".state.stat")):
+    import stat as _stat
+    m = Meta(d, sid).load()
+    for p in (os.path.join(d, "bindings", sid + ".json"), m.get("transcript")):
         try:
-            os.unlink(p)
+            if isinstance(p, str) and now - os.lstat(p).st_mtime <= META_MAX_AGE_SECONDS:
+                return
         except OSError:
             pass
     shards = os.path.join(d, "transcripts", sid + ".state.shards")
     try:
-        import stat as _stat
         if _stat.S_ISDIR(os.lstat(shards).st_mode):
             shutil.rmtree(shards, ignore_errors=True)
     except OSError:
         pass
+    for p in (os.path.join(d, "transcripts", sid + ".state.stat"), os.path.join(d, "transcripts", sid + ".state"),
+              os.path.join(d, "runs", sid + ".json")):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 def sweep(current: str, deadline_at: float, *, data_dir: str | None = None, now: float | None = None) -> int:
@@ -843,7 +929,7 @@ def sweep(current: str, deadline_at: float, *, data_dir: str | None = None, now:
     for _, sid in sorted(expired)[:10]:
         if deadline_at - time.monotonic() < SWEEP_MIN_LEFT_SECONDS:
             return 0
-        _forget(d, sid)
+        _forget(d, sid, now)
     cands = []
     for _, sid in sorted(live, reverse=True)[:SWEEP_SCAN]:
         if deadline_at - time.monotonic() < SWEEP_MIN_LEFT_SECONDS:

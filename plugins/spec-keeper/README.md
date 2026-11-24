@@ -61,10 +61,13 @@ plugins/spec-keeper/
       spool drops since the run began)`, plus 1 when the body is terminal. The events term is durable (it counts
       trimmed events too). Every term only grows, and a re-fired hook with nothing new rebuilds the same body and
       `seq` (an equal `seq` is a no-op in the spool and on the server).
-    - *Subagents end at their stop.* `SubagentStop` records the subagent's stop and never adopts a binding. A
-      subagent's runs end at its stop; a child run ends at the subagent's stop or when the parent binding closes.
+    - *Subagents end at their stop.* `SubagentStop` records the subagent's stop and never adopts a binding. Each stop
+      ends one segment of the subagent's lifetime, and a child run is one per (parent binding, segment): it ends at
+      its segment's stop or when the parent binding closes, so a resumed subagent's later work is a new child run. The
+      open segment after the last stop exists only once a hook saw the subagent active again. Only a `SubagentStart`
+      sighting bounds a lifetime's start, so a missed `SubagentStart` loses nothing.
     - *Selection.* A run is due when its own file or the human prompts inside its own windows moved, or it must post
-      (first sighting, an event, its end). At most 8 runs per hook, 32 at `SessionEnd` and in the sweep. A terminal
+      (first sighting, an event, its end). At most 8 runs per hook, 64 at `SessionEnd` and in the sweep. A terminal
       run whose file never reads to the end is posted terminal after 30 tries.
     - *Terminal only when complete.* A closed run (`completed`, `released`, or `aborted`) is posted terminal only once its
       file was read to the end; until then it is posted `running` or `blocked` without the terminal event and retried by
@@ -74,7 +77,9 @@ plugins/spec-keeper/
     - *Killed sessions.* `SessionEnd` does not fire on SIGKILL. Each `SessionStart` flushes the spool and re-parses up to
       two other sessions that still have runs to report (not active in the last 60 s, not older than 7 days) and posts
       what is new. The sweep reads at most the 20 newest session records, skips sessions unchanged since a clean sweep,
-      and deletes records and parser state untouched for 7 days. It never ends a run: the server's reaper closes an
+      and deletes records and parser state untouched for 7 days, but never while the session's binding store or
+      transcript was written within those 7 days; a run that was due but not handled keeps its session open for the
+      sweep. It never ends a run: the server's reaper closes an
       open run of a killed session as `aborted`.
 - **SessionStart** writes `export SPECKEEPER_SESSION_ID='<id>'` to `$CLAUDE_ENV_FILE`.
   - On Claude Code 2.1.329 each SessionStart hook gets its OWN env file (`…/sessionstart-hook-<n>.sh`), and the

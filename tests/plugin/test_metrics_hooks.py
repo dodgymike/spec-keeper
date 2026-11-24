@@ -579,6 +579,9 @@ def test_a_child_run_survives_its_subagent_binding_a_task_of_its_own(tmp_path):
     _report(s, force=True)
     st.apply("aworker00000000002", {"event": "bound", "task": T_A}, at=t0 + 20)
     s.msg("aworker00000000002", t0 + 25, inp=1000)          # its own task
+    _report(s, force=True)  # between its own bind and its completion: the child run must stay open
+    child = [b for b in _bodies().values() if b["parent_run_id"]]
+    assert [b["status"] for b in child] == ["running"]
     st.apply("aworker00000000002", {"event": "completed", "task": T_A}, at=t0 + 30)
     _report(s, force=True)
     s.msg("aworker00000000002", t0 + 35, inp=10000)         # child of T_MAIN again
@@ -729,12 +732,18 @@ def test_the_sweep_survives_a_planted_session_and_forgets_expired_ones(tmp_path)
     old = "00000000-0000-4000-8000-00000000e002"
     _killed(tmp_path, old, inp=7)
     past = time.time() - metrics.META_MAX_AGE_SECONDS - 10
-    os.utime(os.path.join(d, "runs", old + ".json"), (past, past))
+    for f in (os.path.join(d, "runs", old + ".json"), os.path.join(d, "bindings", old + ".json"),
+              os.path.join(str(tmp_path), "projects", "-synthetic", old + ".jsonl")):
+        os.utime(f, (past, past))
+    live = "00000000-0000-4000-8000-00000000e003"  # expired record, but its bindings were written recently
+    _killed(tmp_path, live, inp=9)
+    os.utime(os.path.join(d, "runs", live + ".json"), (past, past))
     me = Session(tmp_path)
     hooks.on_session_start_all(me.payload("SessionStart", source="startup"), CFG)
     assert 10 in [_sum_usage([b]) for b in _bodies().values()]   # the good session was swept
     assert not os.path.exists(os.path.join(d, "runs", old + ".json"))
     assert not os.path.exists(os.path.join(d, "transcripts", old + ".state"))
+    assert os.path.exists(os.path.join(d, "runs", live + ".json"))  # may still be resumed: kept
 
 
 def test_a_symlinked_transcript_of_a_planted_session_is_never_read(tmp_path):
@@ -754,3 +763,153 @@ def test_labels_are_rechecked_where_the_body_is_built():
     st.messages = {"m1": [100.0, "/home/someone/model", [1, 0, 0, 0, 0, 0, 0, 0], "123456789012", "fast", False]}
     (key,) = metrics._usage(st, [[0.0, metrics.INF]])
     assert key == "other|fast|other|base"
+
+
+# ------------------------------------------------------------------------------- round 3 (gate findings)
+def test_a_resumed_subagent_is_a_new_child_run_and_nothing_is_lost(tmp_path):
+    """Reviewer round 2 #1: stop, resume, stop again; the second segment is its own child run."""
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt("aresumed000000001", "Explore", at=t0 + 1)
+    s.msg("aresumed000000001", t0 + 5, inp=10)
+    st.mark_stopped("aresumed000000001", at=t0 + 10)
+    _report(s, "SubagentStop", contexts={"aresumed000000001"})
+    first = [b for b in _bodies().values() if b["parent_run_id"]]
+    assert [(b["status"], _sum_usage([b])) for b in first] == [("completed", 10)]
+    s.msg("aresumed000000001", t0 + 40, inp=200)              # resumed
+    hooks.on_post_tool_use(s.payload("PostToolUse", agent_id="aresumed000000001", agent_type="Explore",
+                                     tool_response={"stdout": ""}), CFG)   # its first hook after the stop
+    assert "resumed" in st.snapshot()["seen"]["aresumed000000001"]
+    s.msg("aresumed000000001", t0 + 45, inp=3000)
+    st.mark_stopped("aresumed000000001", at=t0 + 50)
+    _report(s, "SubagentStop", contexts={"aresumed000000001"})
+    s.msg("aresumed000000001", t0 + 70, inp=40000)            # resumed again with no tool call before its stop
+    st.mark_stopped("aresumed000000001", at=t0 + 80)
+    _report(s, "SubagentStop", contexts={"aresumed000000001"})
+    child = sorted(_sum_usage([b]) for b in _bodies().values() if b["parent_run_id"])
+    assert child == [10, 3200, 40000]
+
+
+def test_a_missed_subagent_start_keeps_the_usage_before_its_stop(tmp_path):
+    """Reviewer round 2 #2: a context first seen at its SubagentStop is not clipped to [stop, stop + slack)."""
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    s.msg("amissed0000000001", t0 + 5, inp=77)
+    hooks.on_subagent_stop(s.payload("SubagentStop", agent_id="amissed0000000001", agent_type="Explore",
+                                     agent_transcript_path=s.file("amissed0000000001")), CFG)
+    child = [b for b in _bodies().values() if b["parent_run_id"]]
+    assert [(b["status"], _sum_usage([b])) for b in child] == [("completed", 77)]
+
+
+def test_a_cleanly_stopped_child_is_not_reported_aborted_by_a_later_session_end(tmp_path):
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt("aclean00000000001", "Explore", at=t0 + 1)
+    s.msg("aclean00000000001", t0 + 5, inp=3)
+    st.mark_stopped("aclean00000000001", at=t0 + 10)   # no hook posts it before SessionEnd
+    _report(s, "SessionEnd", force=True, final=True, unthrottled=True)
+    by = {bool(b["parent_run_id"]): b["status"] for b in _bodies().values()}
+    assert by == {True: "completed", False: "aborted"}
+
+
+def test_the_run_record_cap_never_forgets_a_run_still_in_the_plan(tmp_path, monkeypatch):
+    """Performance round 2 P0-1: past MAX_META_RUNS every run is still posted exactly once and the sidecar arms."""
+    monkeypatch.setattr(metrics, "MAX_META_RUNS", 20)
+    s = Session(tmp_path)
+    t0 = time.time() - 6000
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    n = 30
+    for i in range(n):
+        ctx = "acap%014d" % i
+        st.adopt(ctx, "Explore", at=t0 + 10 * i)
+        s.msg(ctx, t0 + 10 * i + 1, inp=1)
+        st.mark_stopped(ctx, at=t0 + 10 * i + 2)
+    s.msg("main", t0 + 999, inp=1)
+    puts = []
+    real = spool.put_and_kick
+    monkeypatch.setattr(spool, "put_and_kick", lambda *a, **k: puts.append(a[2]["run_id"]) or real(*a, **k))
+    for _ in range(n // metrics.MAX_RUNS_PER_CALL + 3):
+        _report(s, unthrottled=True)
+    assert len(_bodies()) == n + 1 and len(puts) == len(set(puts)) == n + 1
+    assert os.path.exists(metrics.state_path(os.environ["CLAUDE_PLUGIN_DATA"], SID) + transcript.STAT_SUFFIX)
+    before = len(puts)
+    _report(s, unthrottled=True)
+    assert len(puts) == before  # a no-op hook queues nothing
+
+
+def test_a_session_that_ends_with_a_backlog_is_drained_by_later_sweeps(tmp_path):
+    """Performance round 2 P1-1: runs due but not handled at SessionEnd keep the session open for the sweep."""
+    k = Session(tmp_path, OTHER)
+    t0 = time.time() - 6000
+    st = _store(OTHER)
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    n = 100
+    for i in range(n):
+        ctx = "ablog%013d" % i
+        st.adopt(ctx, "Explore", at=t0 + 10 * i)
+        k.msg(ctx, t0 + 10 * i + 1, inp=1)
+        st.mark_stopped(ctx, at=t0 + 10 * i + 2)
+    metrics.report("SessionEnd", OTHER, k.main, CFG, time.monotonic() + 3, force=True, final=True,
+                   unthrottled=True, now=time.time() - 120)
+    assert 0 < len(_bodies()) < n + 1
+    me = Session(tmp_path)
+    # the parser reads at most 16 files per call (transcript.MAX_SHARDS_PER_CALL), so a 100-file backlog needs
+    # several sweeps; each one keeps the session open until it is drained
+    for _ in range(n // transcript.MAX_SHARDS_PER_CALL + 2):
+        hooks.on_session_start_all(me.payload("SessionStart", source="startup"), CFG)
+    bodies = _bodies()
+    assert len(bodies) == n + 1 and all(b["status"] in ("completed", "aborted") for b in bodies.values())
+
+
+def test_a_subagent_first_seen_at_a_tool_call_keeps_its_earlier_rows(tmp_path):
+    """Reliability round 2 N-1b: a first sighting at PostToolUse is not the subagent's start."""
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    _store().apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    s.msg("alate000000000001", t0 + 5, inp=100)
+    hooks.on_post_tool_use(s.payload("PostToolUse", agent_id="alate000000000001", agent_type="Explore",
+                                     tool_response={"stdout": ""}), CFG)
+    s.msg("alate000000000001", time.time(), inp=100)
+    _report(s, "SubagentStop", contexts={"alate000000000001"})
+    assert sorted(_sum_usage([b]) for b in _bodies().values() if b["parent_run_id"]) == [200]
+
+
+def test_a_killed_session_with_more_due_runs_than_one_hook_is_recovered_by_the_sweep(tmp_path):
+    """Reliability round 2 N-2: 12 subagents, the last hook is a Stop, then SIGKILL; the sweep recovers them all."""
+    k = Session(tmp_path, OTHER)
+    t0 = time.time() - 6000
+    st = _store(OTHER)
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    for i in range(12):
+        ctx = "akill%013d" % i
+        st.adopt(ctx, "Explore", at=t0 + 10 * i)
+        k.msg(ctx, t0 + 10 * i + 1, inp=1)
+        st.mark_stopped(ctx, at=t0 + 10 * i + 2)
+    metrics.report("Stop", OTHER, k.main, CFG, time.monotonic() + 3, now=time.time() - 120)
+    assert metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], OTHER).load()["open"] > 0
+    me = Session(tmp_path)
+    for _ in range(3):
+        hooks.on_session_start_all(me.payload("SessionStart", source="startup"), CFG)
+    assert _sum_usage([b for b in _bodies().values() if b["parent_run_id"]]) == 12
+
+
+def test_plan_of_the_largest_binding_store_is_fast(tmp_path):
+    """Reliability round 2 P3-c: MAX_BINDINGS sequential main bindings plan with a sweep line."""
+    doc = {"bindings": [], "seen": {}, "nth": {}}
+    t0 = time.time() - 10 ** 6
+    for i in range(binding.MAX_BINDINGS):
+        task = str(uuid.UUID(int=0xA000 + i))
+        doc["bindings"].append({"context": "main", "agent": None, "task": task, "nth": 1,
+                                "run_id": binding.run_id(SID, "main", task, 1), "bound_at": t0 + 10 * i,
+                                "unbound_at": t0 + 10 * i + 5, "source": "cli",
+                                "events": [{"event": "started", "at": t0 + 10 * i}]})
+    t = time.monotonic()
+    runs = metrics.plan(doc, SID)
+    assert len(runs) == binding.MAX_BINDINGS and time.monotonic() - t < 0.3

@@ -68,6 +68,7 @@ MAX_PENDING_BYTES = 64 * 1024
 MAX_STORE_BYTES = 4 * 1024 * 1024
 MAX_BINDINGS = 2000
 MAX_EVENTS_PER_BINDING = 200
+MAX_STOPS = 64  # SubagentStop times kept per context (a subagent resumed more often folds its oldest segments)
 
 
 def new_nonce() -> str:
@@ -241,6 +242,14 @@ def _ts_ok(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _resumed_needed(s) -> bool:
+    """True when a seen context has stopped and no hook has marked it active since its last stop."""
+    stops = s.get("stops") if isinstance(s, dict) and isinstance(s.get("stops"), list) else []
+    last = max((t for t in stops if _ts_ok(t)), default=None)
+    r = s.get("resumed")
+    return last is not None and not (_ts_ok(r) and r > last)
+
+
 def _valid_binding(b) -> bool:
     return (isinstance(b, dict) and isinstance(b.get("task"), str) and isinstance(b.get("context"), str)
             and isinstance(b.get("nth"), int) and isinstance(b.get("events"), list)
@@ -372,7 +381,7 @@ class Bindings:
             return touched
 
     def adopt(self, context: str, agent_type: str | None, at: float | None = None,
-              parent: str = MAIN) -> list[dict]:
+              parent: str = MAIN, note_active: bool = False, start: bool = True) -> list[dict]:
         """``context`` is seen. At its FIRST sighting only, a context of ``agent_type`` with no binding of its own
         (open or closed) adopts the waiting binding for that agent, if exactly ONE is waiting and it was made
         before this sighting. Later sightings never adopt (a worker that finished its task must not take a claim
@@ -381,14 +390,19 @@ class Bindings:
         if context in (MAIN, AWAITING, SESSION):
             return []
         at = time.time() if at is None else float(at)
-        if context in self._load().get("seen", {}):  # lock-free fast path: atomic_write means a whole old or new file
+        seen0 = self._load().get("seen", {}).get(context)  # lock-free: atomic_write means a whole old or new file
+        if seen0 is not None:
+            if note_active and _resumed_needed(seen0):
+                self._note_resumed(context, at)
             return []
         with locked(self.path):
             d = self._load(may_reset=True)
             bs, seen = d["bindings"], d.setdefault("seen", {})
             if context in seen:
                 return []
-            seen[context] = {"at": at, "parent": parent, "agent": agent_type}
+            # "start": this sighting is the subagent's SubagentStart, so nothing of it came before ``at``; a later first
+            # sighting (a PostToolUse) is not, and the metric hooks never clip a lifetime to it (CCPLUGIN-9)
+            seen[context] = {"at": at, "parent": parent, "agent": agent_type, "start": bool(start)}
             waiting = [b for b in bs if b["context"] == AWAITING and b["unbound_at"] is None
                        and b.get("agent") == agent_type and b["bound_at"] <= at]
             if agent_type is None or any(b["context"] == context for b in bs) or len(waiting) != 1:
@@ -489,18 +503,32 @@ class Bindings:
                 self._save(d)
             return n
 
+    def _note_resumed(self, context: str, at: float) -> None:
+        """A stopped subagent fired a hook again (CCPLUGIN-9): it was resumed, so its runs get a new open segment."""
+        from speckeeper.fsutil import locked
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            s = d.get("seen", {}).get(context)
+            if isinstance(s, dict) and _resumed_needed(s):
+                s["resumed"] = at
+                self._save(d)
+
     def mark_stopped(self, context: str, at: float | None = None) -> None:
-        """At SubagentStop (CCPLUGIN-9): record when ``context`` stopped (``seen[context]["stopped"]``), so its runs end
-        there instead of staying open while the session lives. A context never seen is recorded as seen (it can then
-        never adopt a claim: it has finished). A later stop of a resumed subagent moves the time on."""
+        """At SubagentStop (CCPLUGIN-9): append when ``context`` stopped to ``seen[context]["stops"]``, so its runs end
+        there instead of staying open while the session lives, and a RESUMED subagent's later work is a new segment
+        (a new child run), never lost. A context never seen gets ``at: None`` (its start is unknown, so no time of
+        its own is clipped away) and can never adopt a claim: it has finished."""
         from speckeeper.fsutil import locked
         if context in (MAIN, AWAITING, SESSION):
             return
         at = time.time() if at is None else float(at)
         with locked(self.path):
             d = self._load(may_reset=True)
-            s = d.setdefault("seen", {}).setdefault(context, {"at": at, "parent": MAIN, "agent": None})
-            s["stopped"] = max(float(s.get("stopped") or 0), at) if _ts_ok(s.get("stopped")) else at
+            s = d.setdefault("seen", {}).setdefault(context, {"at": None, "parent": MAIN, "agent": None})
+            stops = [t for t in s.get("stops", []) if _ts_ok(t)] if isinstance(s.get("stops"), list) else []
+            if not stops or at > stops[-1]:
+                stops.append(at)
+            s["stops"] = stops[-MAX_STOPS:]
             self._save(d)
 
     def snapshot(self) -> dict:

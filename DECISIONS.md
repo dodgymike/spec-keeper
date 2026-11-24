@@ -6443,14 +6443,23 @@ project. Existing settings migrate so nothing visible changes.
   its own record can re-queue the terminal state at a higher `seq`; the spool then gets `409 run_frozen` for a
   terminal entry and drains it without counting a drop. After `MAX_TERMINAL_ATTEMPTS` (30) tries a run whose file
   never reads to the end is posted terminal anyway, best effort.
-- **A subagent's runs end at its stop.** `SubagentStop` records the stop in the binding store's `seen`
-  (`Bindings.mark_stopped`) and never adopts a claim. A subagent's runs are clipped to its lifetime, so a child run
-  ends at its subagent's stop or when its parent binding closes (a binding of the subagent's own in between only cuts
-  a gap), and later human prompts in main no longer change it. Planning only considers parent bindings that overlap
-  the lifetime, which keeps it linear (the first cut was quadratic: 200 bindings took 3.3 s).
+- **A subagent's runs end at its stop, one segment per stop.** `SubagentStop` appends the stop to the binding store's
+  `seen[ctx]["stops"]` (`Bindings.mark_stopped`) and never adopts a claim. A subagent's lifetime is cut into segments
+  at its stops, and a child run is one per (parent binding, segment): it ends at its segment's stop or when its parent
+  binding closes (a binding of the subagent's own in between only cuts a gap), so later human prompts in main no
+  longer change it, and a RESUMED subagent's later work is a new child run, never lost into a frozen one. The open
+  segment after the last stop exists only once a hook saw the subagent active again (`seen[ctx]["resumed"]`).
+  Only a SubagentStart sighting bounds a lifetime's start; a first sighting at a tool call or at the stop does not,
+  so a missed SubagentStart loses nothing. A file the parser has not reached yet is never taken for an empty one.
+  Planning uses a sweep line and bisection over the overlapping parent bindings: 2,000 bindings plan well under
+  0.3 s (the first cut was quadratic: 200 bindings took 3.3 s). A child's status is `aborted` only when the binding
+  that closed AT its end was aborted.
 - **Selection is per run.** A run is due when its own file offset or the human prompts inside its own windows moved,
-  or it must post; at most 8 per hook (32 at SessionEnd and in the sweep) under a time guard that budgets a cold shard
+  or it must post; at most 8 per hook (64 at SessionEnd and in the sweep) under a time guard that budgets a cold shard
   restore and the closing writes. The sweep reads at most 20 of the newest records, skips a session whose transcripts
-  did not change since a clean sweep, and deletes records and parser state untouched for 7 days.
+  did not change since a clean sweep, and deletes records and parser state untouched for 7 days (never while the
+  session's binding store or transcript was written within those 7 days; the record is deleted last). A run that was
+  due but not handled keeps its session open for the sweep. The run record never forgets a run the current plan still
+  has, and keeps a closed run as two keys.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical design choices within H-P1…H-P11. Gates:
   listed in `AGENT_LOG.md`.

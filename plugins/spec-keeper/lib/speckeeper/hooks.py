@@ -179,7 +179,9 @@ def on_post_tool_use(payload: dict, cfg) -> None:
     ctype = _context_agent(binding, payload, ctx)
     touched = []
     if ctx != binding.MAIN:
-        touched += store.adopt(ctx, ctype)  # only acts at this context's first sighting (normally SubagentStart got it)
+        # adopts only at this context's first sighting (normally SubagentStart got it); a stopped subagent seen again
+        # is marked resumed, so its later work opens a new segment (CCPLUGIN-9)
+        touched += store.adopt(ctx, ctype, note_active=True, start=False)
     for n in binding.find_nonces(payload):
         rec = binding.claim_intent(d, n, sid)  # another session's intent is left pending, never consumed here
         if rec is None or rec.get("session") not in (None, sid):

@@ -1012,8 +1012,9 @@ routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only
 bodies and queue them for its detached sender, which posts them to `/agent-runs/batch`; an agent need not call this
 route itself. Its `seq` is `2 x (bytes of the run's transcript consumed + human prompts + events its binding ever had +
 spool drops) + 1` when the body is terminal, so it only grows and a re-fired hook resends an equal `seq` (a no-op). A
-subagent's runs end at its `SubagentStop`. A run is posted terminal only once its transcript was read to the end, and `SessionEnd` posts runs still open as
-`aborted`. Details: `plugins/spec-keeper/README.md` → "The plugin skeleton" → "H-6".
+subagent's runs end at its `SubagentStop`, one segment per stop (a child run is one per parent binding and segment, so a
+resumed subagent's later work is a new child run, and a missed `SubagentStart` loses nothing). A run is posted terminal
+only once its transcript was read to the end, and `SessionEnd` posts runs still open as `aborted`. Details: `plugins/spec-keeper/README.md` → "The plugin skeleton" → "H-6".
 
 **Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared
 `API_KEYS` mode gets **403** (no per-principal identity to own a run), and auth-open local mode stores
