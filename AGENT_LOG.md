@@ -15784,3 +15784,58 @@ project to `enforced` may still need `reconcile_epic_markers.py --apply` first, 
   over-count, state.json dir fsync), CCPLUGIN-36 `53d87429-c164-4311-aa17-0b90fee45ab9` (P3, spool table rows). Notes
   on CCPLUGIN-9 (hooks must call `put_and_kick`) and CCPLUGIN-31 (the spool's own bounded lock and temp sweep).
 - Code only: not merged to main, not deployed.
+
+## 2026-11-24 — feature-runner: CCPLUGIN-28 shard the transcript parser state per transcript file (task f70f3d94-faf9-4042-92c9-e7ff8481c083)
+
+- **Branch** `agent/ccplugin-28-shard-f70f3d94`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-28`, stacked on
+  `agent/ccplugin-10-outbox-955947b7` @ `42cdc27`. Task commits: **`a37b6d7`** (feature, amended through gate round 1:
+  `4ad3b31` → `a37b6d7`) and **`b3e7503`** (gate round 2 fixes), separated by `1685d8f`, a merge of `main` @ `7983b1b`
+  (CCPLUGIN-10 landed; no content change). **Deviation from "one logical commit per task":** `main` moved mid-task, the
+  pre-flight refused the amend, and the brief forbids rebasing, so the round-2 fixes are a second commit; the reviewer
+  accepted reporting it this way. Treat `a37b6d7..b3e7503` as the task.
+- **Decision** (DECISIONS.md, 2026-11-24 CCPLUGIN-28 entry): option (c), a small index at `state_path` plus one
+  `TranscriptState` shard per transcript in `<state_path>.shards/`; `message.id` dedupe re-applied at summarise time
+  (`merge_states`, `SessionState.merged`). A fork replay still counts once, within one session and across two.
+- **Chain:** spec-keeper moved CCPLUGIN-28 todo → in_progress, owner `feature-runner` (owner PATCH, no lease);
+  feature-runner implemented; test-engineer added 12 tests and one finding; documentation wrote the README in two
+  rounds; reviewer, security, reliability-reviewer, performance-reviewer and architecture-reviewer (listed on the task)
+  gated, each re-verifying its own changes-requested and the final edit.
+- **Changed:** `plugins/spec-keeper/lib/speckeeper/transcript.py`, `tests/plugin/test_transcript.py`,
+  `plugins/spec-keeper/README.md`, `DECISIONS.md`, `scripts/measure_transcript_state.py` (new, synthetic harness).
+- **Gate verdicts (final sha `b3e7503` for every gate):**
+  - test-engineer: r1 CHANGES-REQUESTED (a lost shard of an unchanged file vanished while reporting complete; fixed
+    before `4ad3b31`); r2 APPROVED `4ad3b31`; r3 CHANGES-REQUESTED `a37b6d7` (the index rollback of an unwritten
+    shard was not pinned; its test added verbatim); **r4 APPROVED `b3e7503`**.
+  - reviewer: r1 CHANGES-REQUESTED `4ad3b31` (P1 `merge_states` replaced a repeated message instead of merging it;
+    P2 main frozen behind a catch-up queue); r2 APPROVED `a37b6d7` (P3 model nit); **r3 APPROVED `b3e7503`**.
+  - security: r1 APPROVED `4ad3b31` (three P2s → CCPLUGIN-37); r2 APPROVED `a37b6d7` (two more P2s → CCPLUGIN-37);
+    **r3 APPROVED `b3e7503`**.
+  - reliability-reviewer: r1 CHANGES-REQUESTED `4ad3b31` (F1 main starvation; F2 a lagging shard never healed; F3
+    restore not deadline-aware; F4 no directory fsync; F5 tmp leak); r2 CHANGES-REQUESTED `a37b6d7` (N1 a rolled-back
+    shard, N2 a healed shard on a second summary, both reported complete on stale facts); **r3 APPROVED `b3e7503`**
+    (probes: 26 kill points recover, no double count).
+  - performance-reviewer: r1 CHANGES-REQUESTED `4ad3b31` (P1 17+ partial-last-line files kept the fast path off; P1
+    persist not deadline-aware; P2 subagent hooks restored the main shard); r2 APPROVED `a37b6d7` (asked for the
+    accepted-limit sentence to be corrected; follow-ups → CCPLUGIN-38); **r3 APPROVED `b3e7503`**.
+  - architecture-reviewer: r1 CHANGES-REQUESTED `4ad3b31` (decision (c) approved; P1 subagent recipe counted main's
+    usage; P1 unknown path a complete zero; P1 own file starved at a terminal event); r2 CHANGES-REQUESTED `a37b6d7`
+    (an unwritten shard reported complete); **r3 APPROVED `b3e7503`**.
+- **Measured** (`scripts/measure_transcript_state.py`, synthetic 3,506 files / 112k messages / 14.9 MB, 30 repeats,
+  load 12 plus ambient ~20): 27 of 120 hook-shaped calls raised `TimeoutError` before, none after; one line on main
+  median 2.20 s → 0.38 s. Performance gate, real 3 s SIGALRM watchdog, cold catch-up of a 50k-message main: 137 calls,
+  0 kills, worst 2.50 s. Accepted limit (cost grows with the largest single transcript) recorded in DECISIONS.md.
+- **Tests:** `tests/plugin/test_transcript.py` 353 passed; `tests/plugin` in the test image on both backends 2322
+  passed, 1 skipped (round 1). Full suite, unsharded, both backends (own Postgres `cc28-pg`, own DynamoDB Local
+  `cc28-ddb` `-inMemory -sharedDb` on :8928, 3-hour cap): `4ad3b31` 8132 passed, 464 skipped, 0 failed (1:00:17);
+  **`b3e7503` 8158 passed, 464 skipped, 0 failed (0:52:04)**.
+- **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)": under the existing `update_state` bullet, the line beginning "**The state is sharded per
+  transcript file (CCPLUGIN-28).**"; the hook recipe in that section's code block now summarises
+  `paths=[run_transcript_path]` and takes prompts from `state.human([transcript_path], ...)`.
+- **Reserved:** `task-key-CCPLUGIN` 37 and 38 (spec-keeper, for the follow-ups). No migration number.
+- **Follow-ups filed:** CCPLUGIN-37 `5b0299f4-feda-4e16-b769-945046f03fc9` (P3, shard-dir descriptor-relative I/O,
+  index bounds, planted-shard recovery, `.shards` retention, opt-in for the all-files summary, prompt-copy cap),
+  CCPLUGIN-38 `69129a21-5a25-44b9-893c-932618caeb2c` (P3, partial last line in one visit, watchdog kills by phase,
+  conditional shard segmentation). A contract note on CCPLUGIN-9 (`priority`, own-file summaries, `human`, `consumed`,
+  `OSError` from `summarize`, no terminal post while `complete` is false).
+- Code only: not merged to main, not deployed.
