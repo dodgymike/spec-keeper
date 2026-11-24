@@ -1864,7 +1864,7 @@ class StorageBackend(Protocol):
     # stop iterating and nothing more is read). The project is resolved before
     # the first yield (NotFound raised by the call). ``omit`` names fields left
     # out of the read (None in the dicts; ``agent_runs.LIST_OMIT`` /
-    # ``SUMMARY_OMIT``). ``max_rows``: at most that many INDEX ENTRIES are read
+    # ``SUMMARY_OMIT``; ``run_id`` and ``started_at`` are always read). ``max_rows``: at most that many INDEX ENTRIES are read
     # (DynamoDB pointers, including any of another incarnation of the slug that
     # are then dropped; Postgres rows); the runs within it are yielded first,
     # and a further pull when more entries exist raises

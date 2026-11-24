@@ -572,3 +572,14 @@ def test_dynamodb_a_filtered_list_reads_pointers_a_thousand_at_a_time(app, clien
     monkeypatch.setattr(st.table, "query", q)
     assert _ok(client.get(RUNS + "?agent=reviewer")) == []
     assert calls["query"] == 1        # one pointer page for 150 runs, not one per 100
+
+
+def test_an_unknown_epic_is_an_empty_page_without_reading_runs(app, client, project, monkeypatch):
+    t = _now() - timedelta(hours=4)
+    for i in range(5):
+        _post(client, _run(t + timedelta(minutes=i)))
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 2)   # a scan would 422; the epic check answers first
+    calls = _count_run_reads(app, monkeypatch)
+    r = client.get(RUNS + "?epic=NOPE")
+    assert _ok(r) == [] and r.headers["X-Has-More"] == "false"
+    assert calls["n"] == 0

@@ -5144,7 +5144,10 @@ class PostgresBackend:
     def _run_row_view(r) -> dict:
         """A ``get_agent_run`` dict off a row (an ORM ``AgentRun`` or a Core row
         with a subset of its columns; an absent column reads as None)."""
-        m = r._mapping if hasattr(r, "_mapping") else None
+        # A Core row becomes a dict ONCE: a RowMapping miss (a column a
+        # projection left out) builds an exception per lookup (performance gate).
+        m = dict(r._mapping) if hasattr(r, "_mapping") else None
+
         def get(f):
             if m is not None:
                 return m.get(f)
@@ -5178,10 +5181,16 @@ class PostgresBackend:
         pid = self._project(slug).id
         db.session.rollback()
         t = AgentRun.__table__
-        omit = set(omit or ())
+        # Field names -> column names; the keyset columns are never left out.
+        omit = {("task_public_id" if f == "task_id" else f) for f in (omit or ())} - {
+            "run_id", "started_at"}
         cols = [c for c in t.c if c.name not in omit]
         chunk = max(1, min(int(chunk), 1000))
         skip = max(0, int(skip))
+        if max_rows is not None:
+            # A skip past the bound reads at most one entry beyond it: refused only
+            # when that entry exists, as on DynamoDB (data-reviewer parity P1).
+            skip = min(skip, max_rows)
 
         def scoped(q):
             q = q.where(t.c.project_id == pid)
@@ -5203,8 +5212,6 @@ class PostgresBackend:
                 if n > max_rows:
                     raise AR.too_many_runs(max_rows)
             after, read, offset = None, skip, skip
-            if max_rows is not None and skip > max_rows:
-                raise AR.too_many_runs(max_rows)
             while True:
                 AR.check_deadline()
                 lim = chunk if max_rows is None else min(chunk, max_rows + 1 - read)

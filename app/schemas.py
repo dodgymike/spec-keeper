@@ -3795,6 +3795,8 @@ class AgentRunBatchOut(Schema):
 # hash/length, human-wait time and the run owner are ``money_field``s: ABSENT,
 # not null, without billing on the URL's project. Never prompt ids or text.
 # --------------------------------------------------------------------------- #
+from .telemetry import MAX_RUNS_READ as _TM_MAX_RUNS  # noqa: E402
+
 _RUN_MODEL = validate.Regexp(r"\A[A-Za-z0-9._:@/-]{1,100}\Z",
                              error="Must be a model id (the part of a price class before '|').")
 
@@ -3823,7 +3825,7 @@ class AgentRunQuery(_RunRangeQuery):
         "description": "Only runs that used this model id."})
     limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
     # telemetry.MAX_RUNS_READ: a deeper offset could only ever be the 422.
-    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=5_000), metadata={
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=_TM_MAX_RUNS), metadata={
         "description": "At most 5,000: only the newest 5,000 runs of a query can be paged; "
                        "narrow from/to for older ones."})
 

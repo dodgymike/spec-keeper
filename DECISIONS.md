@@ -6512,7 +6512,8 @@ project. Existing settings migrate so nothing visible changes.
     exact. DynamoDB also counts a pointer stranded by a part-finished delete, so a partition full of
     them is a bounded read.
   - Every read has a 10-second wall-clock budget (`agent_runs.READ_DEADLINE_S`), checked before every
-    storage call on both backends, with a 3-second cap on throttle back-off sleep. A throttled or failed
+    storage call on both backends, with a 3-second cap on throttle back-off sleep per BatchGetItem call
+    (the deadline bounds the request). A throttled or failed
     read is a 503 with `Retry-After: 5`, never an API Gateway 5xx after the Lambda timeout
     (reliability gate). A list read leaves out `events` and `producer` (`agent_runs.LIST_OMIT`).
   - What a request may read (performance gate, measured at the 512 MB Lambda's CPU share):

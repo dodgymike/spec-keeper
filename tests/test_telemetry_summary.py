@@ -252,3 +252,32 @@ def test_dynamodb_stranded_pointers_count_toward_the_bound(app, client, fixture,
     monkeypatch.setattr(TM, "MAX_RUNS_READ", 8)    # ...but 6 stranded + 5 real > 8
     r = client.get(SUMMARY + "?group_by=task")
     assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
+
+
+@pytest.mark.parametrize("skip,max_rows,raises,n", [
+    (8, 6, False, 0),   # skip past the bound, fewer runs than the bound: empty, no refusal
+    (8, 4, True, 0),    # more runs than the bound exist: refused
+    (2, 6, False, 3), (5, 5, False, 0), (4, 4, True, 0)])
+def test_skip_and_max_rows_answer_alike_on_both_backends(app, client, fixture, skip, max_rows,
+                                                        raises, n):
+    """Data-reviewer round 2 P1: a skip past max_rows is refused only when an entry
+    beyond the bound exists (5 runs here), never up front."""
+    from app.storage.errors import RunReadTooLarge
+    with app.app_context():
+        it = app.storage.iter_agent_runs("demo", skip=skip, max_rows=max_rows, chunk=2)
+        got = []
+        if raises:
+            with pytest.raises(RunReadTooLarge):
+                for rows in it:
+                    got.extend(rows)
+        else:
+            got = [r for rows in it for r in rows]
+        assert len(got) == n
+
+
+def test_omit_never_drops_the_order(app, client, fixture):
+    with app.app_context():
+        rows = [r for c in app.storage.iter_agent_runs(
+            "demo", omit=("run_id", "started_at", "task_id", "usage")) for r in c]
+    assert len(rows) == 5 and all(r["run_id"] and r["started_at"] for r in rows)
+    assert [r["started_at"] for r in rows] == sorted((r["started_at"] for r in rows), reverse=True)

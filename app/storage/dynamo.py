@@ -10601,9 +10601,10 @@ class DynamoBackend:
         elif end is not None:
             cond = cond & Key(sk_name).lt(K.interval_ts(end))
         projection = None
+        omit = set(omit or ()) - {"run_id", "started_at"}  # the order is never left out
         if omit:
             projection = ["run_id", "project_public_id"] + [
-                f for f in AR.READ_FIELDS if f not in set(omit) and f != "run_id"]
+                f for f in AR.READ_FIELDS if f not in omit and f != "run_id"]
 
         def pointer_pages():
             """(pointers of this project, over) per Query page. Every pointer
@@ -10653,7 +10654,7 @@ class DynamoBackend:
 
         def gen():
             pages = pointer_pages()
-            if precount:
+            if precount and max_rows is not None:  # no bound: nothing to count (as on Postgres)
                 pages = list(pages)
                 if any(over for _p, over in pages):
                     raise AR.too_many_runs(max_rows)

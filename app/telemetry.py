@@ -41,6 +41,8 @@ MAX_RUNS_READ = 5_000
 #: 1,000 per Query whatever this is, and runs at most 100 per BatchGetItem.
 CHUNK = 1000
 SUMMARY_CHUNK = 1000
+#: Unseen task ids per epic lookup (one DynamoDB BatchGetItem holds 100 keys).
+EPIC_BATCH = 100
 
 GROUP_TASK, GROUP_EPIC, GROUP_AGENT, GROUP_MODEL, GROUP_DAY = (
     "task", "epic", "agent", "model", "day")
@@ -97,29 +99,48 @@ def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> l
 
     Unfiltered (by agent/model/epic), ``offset`` is skipped at the INDEX
     (``skip``): the skipped runs are never read (performance gate). Filtered,
-    every run is read and tested in order; the epic of each task is looked up
-    once per request (memoised), never once per chunk."""
+    every run is read and tested in order. The epic filter first checks the
+    epic exists (an unknown one is an empty page after one read, never a scan),
+    then looks each task up once per request, at least 100 unseen tasks per
+    lookup (rows are held until then, so the order is unchanged)."""
+    from .storage.errors import NotFound
     filtered = f.agent is not None or f.model is not None or f.epic is not None
     skip = 0 if filtered else offset
     want = limit + 1 + (offset - skip)
     chunk = CHUNK if filtered else max(1, min(CHUNK, want))
+    stream = storage.iter_agent_runs(slug, task_id=f.task, start=f.start, end=f.end,
+                                     chunk=chunk, omit=AR.LIST_OMIT,
+                                     max_rows=MAX_RUNS_READ, skip=skip)  # resolves the project
+    if f.epic is not None:
+        try:
+            storage.get_epic(slug, f.epic)
+        except NotFound:
+            return []
     epics: dict = {}
-    checked = False
-    matched = []
-    for rows in storage.iter_agent_runs(slug, task_id=f.task, start=f.start, end=f.end,
-                                        chunk=chunk, omit=AR.LIST_OMIT,
-                                        max_rows=MAX_RUNS_READ, skip=skip):
-        if f.epic is not None:
-            unseen = {r["task_id"] for r in rows if r["task_id"] and r["task_id"] not in epics}
-            if unseen:
-                found = storage.agent_run_task_epics(slug, unseen, check_project=not checked)
-                checked = True
-                epics.update({t: found.get(t) for t in unseen})
-        for run in rows:
+    matched: list = []
+    held: list = []
+
+    def drain() -> bool:
+        unseen = {r["task_id"] for r in held if r["task_id"] and r["task_id"] not in epics}
+        if unseen:
+            found = storage.agent_run_task_epics(slug, unseen, check_project=False)
+            epics.update({t: found.get(t) for t in unseen})
+        for run in held:
             if _accepts(f, run, epics):
                 matched.append(run)
                 if len(matched) >= want:
-                    return matched[offset - skip:]
+                    return True
+        held.clear()
+        return False
+
+    for rows in stream:
+        held.extend(rows)
+        if f.epic is not None and len({r["task_id"] for r in held if r["task_id"]
+                                        and r["task_id"] not in epics}) < EPIC_BATCH:
+            continue
+        if drain():
+            return matched[offset - skip:]
+    drain()
     return matched[offset - skip:]
 
 
@@ -158,6 +179,30 @@ def run_view(run: dict, *, book: "MP.PriceBook | None", detail: bool = False) ->
 # --------------------------------------------------------------------------- #
 # CCPLUGIN-13: the summary.
 # --------------------------------------------------------------------------- #
+class _Facts:
+    """One run's contribution, computed ONCE and added to every row it counts
+    in plus the totals (performance gate: ``_Acc.add`` re-read the run per row)."""
+    __slots__ = ("wall", "active", "human_wait", "prompts", "marked", "interrupts",
+                 "tool_denials", "tool_errors", "errors", "usage", "costs")
+
+    def __init__(self, run: dict, book):
+        self.wall = int(run.get("wall_seconds") or 0)
+        self.active = int(run.get("active_seconds") or 0)
+        self.human_wait = int(run.get("human_wait_seconds") or 0)
+        human = run.get("human") or {}
+        self.prompts = human.get("prompt_ids") or ()
+        self.marked = human.get("correction_prompt_ids") or ()
+        self.interrupts = int(human.get("interrupts") or 0)
+        self.tool_denials = int(human.get("tool_denials") or 0)
+        errs = run.get("errors") or {}
+        self.tool_errors = sum(int(v or 0) for v in (errs.get("tool_errors") or {}).values())
+        self.errors = [int(errs.get(k) or 0) for k in ERROR_COUNTERS]
+        usage = run.get("usage") or {}
+        self.usage = {cls: [int((usage[cls] or {}).get(k) or 0) for k in USAGE_COUNTS]
+                      for cls in usage}
+        self.costs = _run_costs(run, book)
+
+
 @dataclass
 class _Acc:
     runs: int = 0
@@ -169,38 +214,37 @@ class _Acc:
     interrupts: int = 0
     tool_denials: int = 0
     tool_errors: int = 0
-    errors: dict = field(default_factory=lambda: dict.fromkeys(ERROR_COUNTERS, 0))
+    errors: list = field(default_factory=lambda: [0] * len(ERROR_COUNTERS))
     models: set = field(default_factory=set)
     tokens: dict = field(default_factory=dict)
     exact: dict = field(default_factory=dict)
     unpriced: set = field(default_factory=set)
 
-    def add(self, run: dict, classes: list, costs: dict) -> None:
-        """Add one run. ``classes``: the usage keys this row counts (all of
-        them, or one model's for ``group_by=model``); ``costs``: the run's
-        ``{class: (currency, exact) | None}``, None when not priced at all."""
+    def add(self, x: _Facts, classes) -> None:
+        """Add one run's facts. ``classes``: the usage keys this row counts (all
+        of them, or one model's for ``group_by=model``)."""
         self.runs += 1
-        self.wall += int(run.get("wall_seconds") or 0)
-        self.active += int(run.get("active_seconds") or 0)
-        self.human_wait += int(run.get("human_wait_seconds") or 0)
-        human = run.get("human") or {}
-        self.prompts.update(human.get("prompt_ids") or ())
-        self.marked.update(human.get("correction_prompt_ids") or ())
-        self.interrupts += int(human.get("interrupts") or 0)
-        self.tool_denials += int(human.get("tool_denials") or 0)
-        errs = run.get("errors") or {}
-        self.tool_errors += sum(int(v or 0) for v in (errs.get("tool_errors") or {}).values())
-        for k in ERROR_COUNTERS:
-            self.errors[k] += int(errs.get(k) or 0)
-        usage = run.get("usage") or {}
+        self.wall += x.wall
+        self.active += x.active
+        self.human_wait += x.human_wait
+        self.prompts.update(x.prompts)
+        self.marked.update(x.marked)
+        self.interrupts += x.interrupts
+        self.tool_denials += x.tool_denials
+        self.tool_errors += x.tool_errors
+        e = self.errors
+        for i, v in enumerate(x.errors):
+            e[i] += v
         for cls in classes:
             m = model_of(cls)
             self.models.add(m)
-            tot = self.tokens.setdefault(m, dict.fromkeys(USAGE_COUNTS, 0))
-            for k in USAGE_COUNTS:
-                tot[k] += int((usage.get(cls) or {}).get(k) or 0)
-            if costs is not None:
-                priced = costs.get(cls)
+            tot = self.tokens.get(m)
+            if tot is None:
+                tot = self.tokens[m] = [0] * len(USAGE_COUNTS)
+            for i, v in enumerate(x.usage[cls]):
+                tot[i] += v
+            if x.costs is not None:
+                priced = x.costs.get(cls)
                 if priced is None:
                     self.unpriced.add(cls)
                 else:
@@ -212,11 +256,11 @@ class _Acc:
             "runs": self.runs, "wall_seconds": self.wall, "active_seconds": self.active,
             "human_prompts": len(self.prompts), "marked_corrections": len(self.marked),
             "interrupts": self.interrupts, "tool_denials": self.tool_denials,
-            "errors": {"tool_errors": self.tool_errors, **self.errors},
+            "errors": {"tool_errors": self.tool_errors, **dict(zip(ERROR_COUNTERS, self.errors))},
             "models": sorted(self.models),
             # money-marked (billing only); zero counts left out (performance gate):
             "human_wait_seconds": self.human_wait,
-            "tokens": {m: {k: v for k, v in self.tokens[m].items() if v}
+            "tokens": {m: {k: v for k, v in zip(USAGE_COUNTS, self.tokens[m]) if v}
                        for m in sorted(self.tokens)},
         }
         if priced:
@@ -272,15 +316,18 @@ def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=N
         runs.extend(rows)
         if len(runs) > MAX_RUNS_READ:  # belt and braces: the adapter already refused
             raise _too_many()
-    epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in runs])
+    epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in runs], check_project=False)
              if group_by == GROUP_EPIC else {})
     groups: dict = {}
     totals = _Acc()
     for run in runs:
-        costs = _run_costs(run, book)
+        x = _Facts(run, book)
         for key, classes in _keys(group_by, run, epics):
-            groups.setdefault(key, _Acc()).add(run, classes, costs)
-        totals.add(run, sorted(run.get("usage") or {}), costs)
+            acc = groups.get(key)
+            if acc is None:
+                acc = groups[key] = _Acc()
+            acc.add(x, classes)
+        totals.add(x, x.usage)
     priced = book is not None
     order = sorted(groups, key=lambda k: (k is None, k or ""))
     return {

@@ -1138,7 +1138,8 @@ curl -s "$B/projects/$SLUG/agent-runs/summary?group_by=epic&from=2026-11-01T00:0
   - **De-duplicate by `run_id`.** Paging is by offset over a newest-first list that keeps growing: a
     run posted between two pages, or a late post with an older `started_at` (producers spool, and
     `started_at` may be up to 72 hours back), shifts later pages, so a row can repeat or, under a late
-    post, be skipped. For a stable read, fix `to` at a time in the past.
+    post, be skipped. For a stable read, fix `to` more than 72 hours in the past (a late post can
+    carry a `started_at` up to 72 hours back).
 - **`GET /projects/{slug}/agent-runs/{run_id}`** is the same run view plus `events` and `producer`. A
   missing run, a malformed id and a run in another project are all 404 `Agent run not found.`
 - **`GET /projects/{slug}/agent-runs/{run_id}/ack`** is for agents only (the writer gate: a human gets
