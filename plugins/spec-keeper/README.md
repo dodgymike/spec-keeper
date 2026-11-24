@@ -209,7 +209,11 @@ if state is not None:
   - `SessionState.human(paths, since, until)` returns `{prompt_count, prompt_ids, complete}` from the index copy
     of the prompts, restoring no shard.
   - `merged`, `summarize` and `consumed` may restore shards outside the lock, so they can raise `OSError`; a hook
-    handles it like an `update_state` error.
+    handles it like an `update_state` error. `merged` may take `fsutil.locked(state_path)` to heal a lagging
+    shard, so never call it while holding that lock (`flock` is per open file: the same process would deadlock).
+  - `complete` is the rule a terminal post relies on: a shard cut off by the persist deadline, a shard behind its
+    index (also on every later call on the same state), and a path the state does not know all report
+    `complete: false`. Never post a terminal summary while it is false; post it as running and retry.
 - **`summarize(since=None, until=None)`** returns:
   - `usage` per model, deduped by `message.id` with the last row winning, so a message split across rows
     counts once (a naive sum over-counts by about 63–74 %). The fields are `input`, `output`, `thinking`

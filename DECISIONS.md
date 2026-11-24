@@ -6366,6 +6366,10 @@ project. Existing settings migrate so nothing visible changes.
     zero. *Accessors*: `human(paths, since, until)` and `consumed(path)` (the authoritative offset for a run's `seq`).
   - *Durability* (reliability F4/F5): one fsync of the shard directory before the index (and of its parent on
     creation); stale `.tmp-*` files in the shard directory are swept.
+  - *Gate round 2 (a37b6d7 → this commit).* A shard cut off by the persist deadline, and a healed shard on a second
+    `summarize` of the same state, both reported `complete: true` on stale facts (architecture P1, reliability N1
+    and N2). Both now keep the file behind. The index rollback of an unwritten shard is pinned whole (test-engineer),
+    and a merge that keeps the earlier usage keeps the earlier model too (reviewer nit).
   - Left for CCPLUGIN-9: `merged`/`summarize`/`consumed` may raise `OSError` outside `update_state` (a hook handles it
     the same way), and a terminal summary must not be posted while its file reports `complete: false`.
 - **Measured** with `scripts/measure_transcript_state.py`, on a synthetic session of 3,506 files (main 7,000
@@ -6392,9 +6396,13 @@ project. Existing settings migrate so nothing visible changes.
   message main (a 5.3 MB shard) and 2,000 subagents at load 12, steady state stays inside the watchdog: one line on
   main has a worst of 2.18 s, and one line on a subagent has a worst of 0.25 s, because it restores no main shard.
   A COLD catch-up of that one huge file does not stay inside: 138 calls, median 1.08 s, p95 3.20 s, worst 4.02 s.
-  Each such call restores, re-parses and rewrites the 5 MB main shard. A call killed there loses only that hook's
-  spool: the shard is persisted before `summarize`, and a kill during the persist leaves the shard ahead of its
-  index, which the next call re-checks. So the catch-up still advances. Splitting one file's shard into segments is
+  Each such call restores, re-parses and rewrites the 5 MB main shard. A call killed after that shard's rename loses
+  only its own spool, because the shard is persisted before `summarize`, and the next call re-checks a shard ahead of
+  its index. A kill BEFORE the rename (inside the 5 MB write itself, which is always attempted, even past the persist
+  deadline) persists nothing for that call. If every call died there, the catch-up would not advance. The performance
+  gate tested exactly this, a cold catch-up under a real 3 s SIGALRM watchdog with 12 busy processes: 137 calls, 0
+  kills, 0 `TimeoutError`, worst 2.50 s, and main progressed on every call. Segmentation stays a follow-up that a
+  measured trigger starts (CCPLUGIN-38). Splitting one file's shard into segments is
   the next step if that shape is seen for real. It is not built. A shard over `MAX_STATE_BYTES` (64 MiB, now per
   shard) raises `OSError` for that session until that one shard is deleted.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as a technical design choice delegated by the

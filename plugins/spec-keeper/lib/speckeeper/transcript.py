@@ -745,7 +745,7 @@ def merge_states(states) -> "TranscriptState":
                     om[mid] = e
                     continue
                 keep_usage = not any(e[2]) and any(o[2])
-                om[mid] = [e[0] if e[0] is not None else o[0], e[1],
+                om[mid] = [e[0] if e[0] is not None else o[0], o[1] if keep_usage else e[1],
                            o[2] if keep_usage else e[2], o[3] if keep_usage else e[3], o[4] if keep_usage else e[4],
                            bool(o[5] or e[5])]
         out.api_errors.update(s.api_errors)
@@ -1112,7 +1112,9 @@ SHARDS_SUFFIX = ".shards"
 #: Most shards one ``update_state`` call restores (and so writes back, each one fsync'd). A file that grew past this
 #: many others waits for a later call, oldest first (``waiting``), and the call reports "not done" meanwhile. It
 #: bounds the persist cost of a cold catch-up over thousands of subagent files. The ``priority`` files (by default
-#: the main transcript) always take the first slots after a deferred file, so a backlog never freezes them.
+#: the main transcript) always take the first slots after a deferred file, so a backlog never freezes them. (A
+#: deferred file still goes first, so in theory 16 deferred files could fill every slot for one call; each then gets
+#: the whole budget and stops being deferred.)
 MAX_SHARDS_PER_CALL = 16
 #: With ``deadline_at``, shard writes stop this long before it (performance gate): a shard not written keeps its old
 #: index entry and is re-parsed next call (its own offset is authoritative), leaving time for the index write and the
@@ -1147,7 +1149,9 @@ class SessionState:
     open at the time (CC_PLUGIN_DEEPDIVE §6.2), come from ``human([main])``, which reads the index's copy and restores
     no shard. Never add the main file to a subagent run's ``paths``: that would count main's usage and time in the
     child run too (architecture gate). ``merged``/``summarize``/``consumed`` may restore shards outside the lock and
-    so may raise ``OSError``; a hook handles that exactly like an ``update_state`` error."""
+    so may raise ``OSError``; a hook handles that exactly like an ``update_state`` error. ``merged`` may take
+    ``fsutil.locked(state_path)`` to heal a lagging shard, so never call it while holding that lock (``flock`` is per
+    open file, so the same process would deadlock)."""
 
     def __init__(self, state_path: str) -> None:
         self.state_path = state_path
@@ -1230,6 +1234,9 @@ class SessionState:
             lag = self.offsets.get(p, 0) - self.shards[p].offsets.get(p, 0)
             if lag > 0:
                 out.behind[p] = max(out.behind.get(p, 0), lag)
+                # kept on THIS object too: the heal lowers the index entry, so a later merged()/human() here would
+                # otherwise see no lag and report the file complete (reliability gate N2)
+                self.behind[p] = max(self.behind.get(p, 0), lag)
                 lagging.append(p)
             elif self._unknown(p):
                 out.behind[p] = max(out.behind.get(p, 0), 1)
@@ -1496,6 +1503,8 @@ def update_state(state_path: str, main_transcript_path: str, budget: "Budget | N
                     getattr(ss, k)[p] = v
             ss.waiting.setdefault(p, ss.seq)
             ss.shards.pop(p, None)  # a later merged() restores the persisted shard, so the summary matches the disk
+            # ...and reports it incomplete: its new bytes are not on disk (architecture P1, reliability N1)
+            ss.behind[p] = max(1, stats[p][0] - ss.offsets.get(p, 0)) if p in stats else 1
             done = False
         ss._write_index()
         if done and not ss.io_errors:

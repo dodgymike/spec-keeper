@@ -2773,3 +2773,99 @@ def test_many_files_with_an_unterminated_last_line_still_arm_the_fast_path(tmp_p
             break
     # armed by call calls-1 (the call that returned None was already the fast path); the base layout armed it in 2
     assert T.unchanged(state, main) and calls - 1 <= -(-(n + 1) // T.MAX_SHARDS_PER_CALL) + 1
+
+
+def test_an_unwritten_shards_index_entry_is_rolled_back_whole(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=4)
+    _catch_up(state, main)
+    files = [os.path.join(sub, "agent-a%d.jsonl" % i) for i in range(4)]
+    for i, p in enumerate(files):
+        with open(p, "a") as fh:
+            fh.write(json.dumps(_hp("00000000-0000-4000-8000-00000000010%d" % i, "2026-11-21T10:05:0%d.000Z" % i,
+                                    "00000000-0000-4000-8000-00000000020%d" % i)) + "\n")
+            fh.write(json.dumps(_asst("sx%d" % i, "2026-11-21T10:06:00.000Z")) + "\n")
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    fs = load_speckeeper("fsutil")
+    real = fs.atomic_write
+
+    def slow(path, data, mode=0o600):
+        now[0] += 1.0
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fs, "atomic_write", slow)
+    st = T.update_state(state, main, deadline_at=1000.0 + 3.0)
+    monkeypatch.setattr(fs, "atomic_write", real)
+    on_disk = T.SessionState._from_index(state, open(state, "rb").read())  # what a later call sees: the persisted index
+    unwritten = 0
+    for p in files:
+        raw = open(_shard_path(state, p), "rb").read()
+        disk = T.TranscriptState.from_json(raw.decode())
+        wrote = disk.offsets.get(p, 0) == os.path.getsize(p)
+        unwritten += not wrote
+        for ss in (st, on_disk):  # the live result and the persisted index agree with the shard on disk
+            assert ss.offsets.get(p, 0) == disk.offsets.get(p, 0)
+            assert set(ss.prompts.get(p, {})) == set(disk.human)
+            assert (ss.seen.get(p) == os.path.getsize(p)) == wrote  # an unwritten shard is never 'seen' at its new size
+    assert 0 < unwritten < 4  # some shards were written, some not: the deadline bit mid-way
+
+
+@pytest.mark.parametrize("cut", ["subagent", "main"])
+def test_an_unwritten_shard_is_reported_incomplete_in_summary_and_human(tmp_path, data_dir, monkeypatch, cut):
+    # architecture P1 / reliability N1 (gate round 2): a shard whose write the persist deadline cut off must never
+    # summarise as complete from its older on-disk facts.
+    main, sub, state = _session(tmp_path, n_sub=3)
+    _catch_up(state, main)
+    files = [os.path.join(sub, "agent-a%d.jsonl" % i) for i in range(3)]
+    for i, p in enumerate(files):
+        _grow(p, "sx%d" % i)
+    _grow(main, "mx")
+    _grow(main, "mx2")
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_hp("00000000-0000-4000-8000-000000000301", "2026-11-21T10:06:00.000Z",
+                                "00000000-0000-4000-8000-000000000401")) + "\n")
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    fs = load_speckeeper("fsutil")
+    real, order = fs.atomic_write, []
+
+    def slow(path, data, mode=0o600):
+        order.append(path)
+        now[0] += 1.0
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fs, "atomic_write", slow)
+    prio = files if cut == "main" else [main]  # shards are written in selection order: main last, or first
+    st = T.update_state(state, main, deadline_at=1000.0 + 3.0, priority=prio)
+    monkeypatch.setattr(fs, "atomic_write", real)
+    cut_off = [p for p in [main] + files if _shard_path(state, p) not in order]
+    target = main if cut == "main" else next(p for p in files if p in cut_off)
+    assert target in cut_off  # it really was cut off
+    assert st.summarize(paths=[target])["complete"] is False
+    assert st.human([target])["complete"] is False
+    if cut == "main":
+        assert st.human([main])["prompt_count"] == 0  # the old facts, and said to be incomplete
+    assert not T.mark_reported(state, st)
+
+
+def test_after_a_heal_every_later_summary_on_the_same_state_stays_incomplete(tmp_path, data_dir):
+    # reliability N2 (gate round 2): the heal lowers the index entry; the same SessionState must not then forget the lag.
+    main, sub, state = _session(tmp_path, n_sub=1)
+    _catch_up(state, main)
+    a0 = os.path.join(sub, "agent-a0.jsonl")
+    with open(_shard_path(state, a0), "w") as fh:
+        fh.write("{not json")
+    st = T.update_state(state, main, force=True)
+    assert st.summarize(paths=[a0])["complete"] is False  # finds the lag and heals
+    assert st.summarize(paths=[a0])["complete"] is False  # ...and still says so
+    assert st.merged([a0]).summarize()["complete"] is False and st.human([a0])["complete"] is False
+    assert not T.mark_reported(state, st)
+    st = T.update_state(state, main)
+    assert "s0" in st.merged([a0]).messages and st.summarize(paths=[a0])["complete"] is True
+
+
+def test_merge_states_keeps_the_earlier_model_when_it_keeps_the_earlier_usage():
+    a, b = T.TranscriptState(), T.TranscriptState()
+    a.messages["x"] = [1.0, "model-a", [5, 1, 0, 0, 0, 0, 0, 0], "standard", "normal", False]
+    b.messages["x"] = [2.0, "model-b", [0] * len(T.USAGE_FIELDS), "unknown", "unknown", False]
+    assert list(T.merge_states([a, b]).summarize()["usage"]) == ["model-a"]
