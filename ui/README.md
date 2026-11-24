@@ -194,7 +194,8 @@ URL so it survives reload and can be shared:
   `milestone_has_open_sprints` names the planned, active or closing sprints that
   block closing). On an open milestone the card also has "New sprint" with that
   milestone preselected; after a sprint is created a notice explains that only
-  one sprint can be active and links "Start sprint <key> on the sprint board".
+  one sprint can be active and links "Start <key> on the sprint board" (or
+  "Open <key> on the sprint board" while another sprint is active).
   The forms are one dialog (`src/components/PlanFormDialog.tsx`, rules and
   messages in `src/lib/planForm.ts`) shared with the sprint board; how they
   save is described under "Sprint picker and header" below. A reader never sees

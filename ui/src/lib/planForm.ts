@@ -164,10 +164,10 @@ export const milestoneSpec: PlanSpec<Milestone, MilestoneCreateBody, MilestonePa
       required: true,
       max: 64,
       createOnly: true,
-      hint: "Letters, digits, dots, hyphens or underscores, e.g. v1.0. Can't be changed later.",
+      hint: "Letters, digits, . - _, e.g. v1.0. Can't be changed later.",
     },
     { name: "title", label: "Title", type: "text", required: true, max: MILESTONE_TITLE_MAX },
-    { name: "due_date", label: "Due date", type: "date", required: false, max: 10, hint: "Optional. For information only: nothing happens on this date." },
+    { name: "due_date", label: "Due date", type: "date", required: false, max: 10, hint: "For information only. Nothing happens on this date." },
     { name: "description", label: "Description", type: "textarea", required: false, max: MILESTONE_DESCRIPTION_MAX, rows: 4 },
   ],
   draftOf: (m) => ({ key: m.key, title: m.title, description: m.description ?? "", due_date: m.due_date ?? "" }),
@@ -189,10 +189,12 @@ export const milestoneSpec: PlanSpec<Milestone, MilestoneCreateBody, MilestonePa
     return body;
   },
   buildPatch(base, draft) {
+    // Only a field the user changed is sent: untouched server text (say a trailing newline) is never rewritten.
+    const was = milestoneSpec.draftOf(base);
     const p: MilestonePatchBody = {};
-    if (draft.title.trim() !== base.title) p.title = draft.title.trim();
+    if (draft.title !== was.title && draft.title.trim() !== base.title) p.title = draft.title.trim();
     const d = longText(draft.description);
-    if (d !== (base.description ?? null)) p.description = d;
+    if (draft.description !== was.description && d !== (base.description ?? null)) p.description = d;
     const due = draft.due_date === "" ? null : draft.due_date;
     if (due !== (base.due_date ?? null)) p.due_date = due;
     return p;
@@ -206,6 +208,7 @@ export const milestoneSpec: PlanSpec<Milestone, MilestoneCreateBody, MilestonePa
     return lines;
   },
   sameAsSent: (m, b) =>
+    m.version === 1 &&
     m.title === b.title && (m.description ?? null) === (b.description ?? null) && (m.due_date ?? null) === (b.due_date ?? null),
   patchLanded: (m, p) =>
     (p.title === undefined || m.title === p.title) &&
@@ -245,7 +248,7 @@ export const sprintSpec: PlanSpec<Sprint, SprintCreateBody, SprintPatchBody> = {
       required: true,
       max: 64,
       createOnly: true,
-      hint: "Letters, digits, dots, hyphens or underscores, e.g. S12. Can't be changed later. backlog, none and active are reserved.",
+      hint: "Letters, digits, . - _, e.g. S12. Can't be changed later. Reserved: backlog, none, active.",
     },
     { name: "name", label: "Name", type: "text", required: true, max: SPRINT_NAME_MAX },
     { name: "milestone", label: "Milestone", type: "select", required: true, max: 64, hint: "Open milestones only." },
@@ -256,7 +259,7 @@ export const sprintSpec: PlanSpec<Sprint, SprintCreateBody, SprintPatchBody> = {
       type: "date",
       required: true,
       max: 10,
-      hint: "On or after the start date. Calendar days, no time zone. A sprint never starts or closes on its own: you start and close it.",
+      hint: "On or after the start date. Calendar days (YYYY-MM-DD), no time zone.",
     },
     { name: "goal", label: "Goal", type: "textarea", required: false, max: SPRINT_GOAL_MAX, rows: 3 },
   ],
@@ -294,10 +297,12 @@ export const sprintSpec: PlanSpec<Sprint, SprintCreateBody, SprintPatchBody> = {
   },
   buildPatch(base, draft) {
     const lock = sprintLocks(base);
+    // Only a field the user changed is sent (as for milestones).
+    const was = sprintSpec.draftOf(base);
     const p: SprintPatchBody = {};
-    if (draft.name.trim() !== base.name) p.name = draft.name.trim();
+    if (draft.name !== was.name && draft.name.trim() !== base.name) p.name = draft.name.trim();
     const g = longText(draft.goal);
-    if (g !== (base.goal ?? null)) p.goal = g;
+    if (draft.goal !== was.goal && g !== (base.goal ?? null)) p.goal = g;
     if (!lock.start_date) {
       if (draft.start_date !== (base.start_date ?? "")) p.start_date = draft.start_date;
       if (draft.end_date !== (base.end_date ?? "")) p.end_date = draft.end_date;
@@ -315,7 +320,9 @@ export const sprintSpec: PlanSpec<Sprint, SprintCreateBody, SprintPatchBody> = {
     if (p.goal !== undefined) lines.push({ label: "Goal", from: short(base.goal), to: p.goal === null ? "None (cleared)" : short(p.goal) });
     return lines;
   },
+  // version 1: never edited since its create, so an item someone has changed is not claimed as ours.
   sameAsSent: (s, b) =>
+    s.version === 1 &&
     s.kind !== "backlog" &&
     s.name === b.name &&
     (s.goal ?? null) === (b.goal ?? null) &&
@@ -329,6 +336,11 @@ export const sprintSpec: PlanSpec<Sprint, SprintCreateBody, SprintPatchBody> = {
     (p.end_date === undefined || s.end_date === p.end_date) &&
     (p.milestone === undefined || s.milestone === p.milestone),
 };
+
+/** "sprint S1" → "Sprint S1": a message's first word. */
+function cap(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
 
 function prune(e: PlanErrors): PlanErrors {
   const out: PlanErrors = {};
@@ -403,7 +415,7 @@ export function planWriteFailure(
         `The site's firewall blocked this text before it reached the Spec Server. It blocks some text that looks like shell commands or code. Edit the ${spec.textWords} and try again. ${none}`,
       );
     }
-    return f("read_only", `You don't have write access to this project. ${none}`);
+    return f("read_only", `You don't have write access to this project. ${none} Ask a project admin for writer access.`);
   }
   if (err instanceof TaskVersionConflictError) {
     return f("stale", `Not saved: someone changed ${it} since you opened it. Their version is shown under each field you also edited. Check, then review and save again.`, {}, { reread: true });
@@ -411,11 +423,11 @@ export function planWriteFailure(
   if (err instanceof TaskConflictError) {
     switch (err.code) {
       case "sprint_not_open":
-        return f("locked", `Not saved: ${it} is no longer planned or active, so its dates can't change. It has been reloaded. ${none}`, { start_date: "Dates can't change now." }, { reread: true });
+        return f("locked", `${cap(it)} is no longer planned or active, so its dates can't change. It has been reloaded. ${none}`, { start_date: "Dates can't change now." }, { reread: true });
       case "sprint_not_planned":
-        return f("locked", `Not saved: ${it} has started, so it can't move to another milestone. It has been reloaded. ${none}`, { milestone: "The milestone can't change now." }, { reread: true });
+        return f("locked", `${cap(it)} has started, so it can't move to another milestone. It has been reloaded. ${none}`, { milestone: "The milestone can't change now." }, { reread: true });
       case "sprint_is_backlog":
-        return f("locked", `Not saved: the backlog sprint has no dates or milestone to change. ${none}`, {}, { reread: true });
+        return f("locked", `The backlog sprint has no dates or milestone. ${none}`, {}, { reread: true });
       case "milestone_closed":
         return f(
           "invalid",
@@ -424,10 +436,10 @@ export function planWriteFailure(
           { reloadMilestones: true },
         );
       case "milestone_has_open_sprints":
-        return f("other", `Not saved: sprints still target milestone ${key}. Close or cancel them first. ${none}`);
+        return f("other", `Sprints still target milestone ${key}. Close or cancel them first. ${none}`);
     }
     if (action === "created") return f("exists", `${spec.Noun} ${key} already exists. Pick another key. ${none}`, { key: `${spec.Noun} ${key} already exists.` });
-    return f("other", `The server refused this as a conflict. Reload and try again. ${none}`);
+    return f("other", `Conflict (HTTP 409). ${none} Close this, reload the page and try again.`);
   }
   if (err instanceof TaskNotFoundError) {
     if (spec.noun === "sprint" && err.message === MILESTONE_NOT_FOUND) {
@@ -447,7 +459,7 @@ export function planWriteFailure(
       const fields: PlanErrors = {};
       for (const n of names) if (KNOWN_FIELDS.has(n)) fields[n] = "The server refused this value. Change it and try again.";
       if (names.some((n) => !KNOWN_FIELDS.has(n))) {
-        return f("invalid", `The server didn't accept a field this page sent. The dashboard may be out of date: reload the page and try again. ${none}`, fields);
+        return f("invalid", `The server didn't accept a field this page sent; the dashboard may be out of date. Copy what you typed, reload the page and try again. ${none}`, fields);
       }
       if (Object.keys(fields).length > 0) return f("invalid", `The server refused a value. Check the marked fields and try again. ${none}`, fields);
       return f("invalid", `The Spec Server refused this (HTTP 422). Check the fields and try again. ${none}`);
@@ -456,7 +468,7 @@ export function planWriteFailure(
     if (err.status === 0) return f("other", `This couldn't be sent. Reload the page and try again. ${none}`);
     if (err.status >= 500) return f("unknown", `Spec Server error (HTTP ${err.status}). ${maybe}`);
     if (err.status === 429) return f("other", `Too many requests. Wait a minute and try again. ${none}`);
-    return f("other", `The server refused this (HTTP ${err.status}). ${none}`);
+    return f("other", `The server refused this (HTTP ${err.status}). ${none} Reload the page and try again.`);
   }
   return f("unknown", `Unexpected error. ${maybe}`);
 }
@@ -487,17 +499,19 @@ export function milestoneStateFailure(err: unknown, key: string, to: "open" | "c
   }
   if (err instanceof TaskVersionConflictError) return { kind: "reread", message: `Not ${verb}: ${key} changed since you loaded it. It has been reloaded: check it and try again.` };
   if (err instanceof TaskForbiddenError && !err.blockedByEdge) return { kind: "read_only", message: `Not ${verb}: you don't have write access to this project.` };
+  if (err instanceof TaskForbiddenError) return { kind: "refused", message: `Not ${verb}: the site's firewall blocked the request. Reload and try again.` };
   if (err instanceof TaskNotFoundError) return { kind: "refused", message: `Not ${verb}: milestone ${key} no longer exists, or you can't see it.` };
   if (err instanceof TaskNetworkError || (err instanceof ApiError && err.status >= 500)) return { kind: "unknown", message: "" };
   if (err instanceof ApiError && err.status === 401) return { kind: "refused", message: `Not ${verb}: your session ended. Sign in again.` };
-  return { kind: "refused", message: `Not ${verb}: the server refused this (HTTP ${err instanceof ApiError ? err.status || "no response" : "?"}).` };
+  if (!(err instanceof ApiError)) return { kind: "refused", message: `Not ${verb}: unexpected error. Reload the page and check ${key}.` };
+  return { kind: "refused", message: `Not ${verb}: the server refused this (HTTP ${err.status || "no response"}). Reload the page and try again.` };
 }
 
 /** After a create on the board or a milestone: how to start it, and whether another sprint is in the way. */
 export function startHint(created: Pick<Sprint, "key">, sprints: ReadonlyArray<Pick<Sprint, "key" | "kind" | "state">>): string {
   const active = sprints.find((s) => s.kind !== "backlog" && s.key !== created.key && (s.state === "active" || s.state === "closing"));
-  if (!active) return `${created.key} is planned. Start it when you're ready.`;
-  return `${created.key} is planned. ${active.key} is the active sprint, and only one sprint can be active at a time: close ${active.key} before starting ${created.key}.`;
+  if (!active) return `${created.key} is planned.`;
+  return `${created.key} is planned. ${active.key} is active, and only one sprint can be active: close ${active.key} before starting ${created.key}.`;
 }
 
 /**

@@ -272,7 +272,7 @@ export function SprintHeader({
 
           {otherActive && onStart && phase === "idle" && (
             <p className="sprint-header__muted" id={`${id}-slot`}>
-              {otherActive.key} is the active sprint. Only one sprint can be active at a time: close {otherActive.key} before starting {sprint?.key}.
+              {otherActive.key} is active. Only one sprint can be active: close {otherActive.key} before starting {sprint?.key}.
             </p>
           )}
           {sprint && onStart && canStart(sprint) && phase !== "confirm" && (
@@ -280,7 +280,8 @@ export function SprintHeader({
               <button
                 ref={startRef}
                 type="button"
-                className="sprint-header__button sprint-header__button--primary"
+                // Not the prominent choice while another sprint holds the slot (it would be refused).
+                className={otherActive ? "sprint-header__button" : "sprint-header__button sprint-header__button--primary"}
                 aria-describedby={otherActive ? `${id}-slot` : undefined}
                 aria-disabled={phase === "starting" || undefined}
                 onClick={() => {

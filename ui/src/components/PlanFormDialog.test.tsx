@@ -54,7 +54,7 @@ describe("New sprint", () => {
   });
   it("preselects the milestone it was opened on, and says the key is reserved", () => {
     expect(html).toMatch(/<option value="v2" selected="">v2 – Two<\/option>/);
-    expect(html).toContain("backlog, none and active are reserved");
+    expect(html).toContain("Reserved: backlog, none, active.");
     expect(html).toContain(">Create sprint<");
   });
   it("marks required fields for assistive tech", () => {
@@ -79,20 +79,26 @@ describe("Edit sprint", () => {
   });
   it("locks dates and milestone on a closed sprint, with the reason", () => {
     const h = sprintForm(sp({ state: "closed" }));
-    // The two date inputs, and nothing else.
-    expect((h.match(/readonly=""/g) ?? []).length).toBe(2);
+    // The two date inputs and the locked milestone (a read-only text box, not a select), nothing else.
+    expect((h.match(/readonly=""/g) ?? []).length).toBe(3);
+    expect(h).not.toContain("<select");
     expect(sprintForm(sp()).match(/readonly=""/g)).toBeNull();
     expect(h).toContain("Only a planned or active sprint can be re-dated.");
-    expect(h).toContain('aria-disabled="true"');
+    expect(h).toContain("Only a planned sprint can move to another milestone.");
   });
   it("locks only the milestone on an active sprint", () => {
     const h = sprintForm(sp({ state: "active" }));
     expect(h).toContain("Only a planned sprint can move to another milestone.");
     expect(h).not.toContain("re-dated");
   });
+  it("a planned sprint whose milestone closed: the select still shows it, marked not open", () => {
+    const h = sprintForm(sp({ milestone: "v0", state: "planned" }));
+    expect(h).toMatch(/<option value="v0" selected="">v0 \(not open\)<\/option>/);
+  });
   it("keeps a closed current milestone visible as chosen", () => {
     const h = sprintForm(sp({ milestone: "v0", state: "closed" }));
-    expect(h).toMatch(/<option value="v0" selected="">v0 \(not open\)<\/option>/);
+    // Locked (closed sprint): the closed milestone shows as text in a read-only box.
+    expect(h).toMatch(/<input[^>]*readonly=""[^>]*value="v0"/);
   });
 });
 
@@ -106,7 +112,7 @@ describe("milestone form", () => {
     const h = render();
     expect(h).toContain(">New milestone<");
     for (const label of ["Key", "Title", "Due date", "Description"]) expect(h).toContain(`>${label}`);
-    expect(h).toContain("nothing happens on this date");
+    expect(h).toContain("Nothing happens on this date.");
   });
   it("edit: the stored values, no key", () => {
     const h = render(m);

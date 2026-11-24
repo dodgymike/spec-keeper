@@ -167,7 +167,8 @@ export function MilestonesPage() {
   // --- SPRINT-22: create / edit / close -----------------------------------------
   const [form, setForm] = useState<PlanForm | null>(null);
   const [said, setSaid] = useState("");
-  const [created, setCreated] = useState<{ slug: string; sprint: Sprint; hint: string } | null>(null);
+  // `blocked`: another sprint holds the single active slot, so the link opens the sprint rather than promising Start.
+  const [created, setCreated] = useState<{ slug: string; sprint: Sprint; hint: string; blocked: boolean } | null>(null);
   // Selectors to focus after a dialog or action, first match wins; [] = New milestone (else the heading).
   const [focusAfter, setFocusAfter] = useState<string[] | null>(null);
   const newButtonRef = useRef<HTMLButtonElement>(null);
@@ -220,7 +221,7 @@ export function MilestonesPage() {
         upsertMilestone(fresh);
         if (o.kind === "reread") return o;
         return fresh.state === to
-          ? { kind: "done", message: `Milestone ${m.key} ${verb}.` }
+          ? { kind: "done", message: `Milestone ${m.key} is now ${to === "closed" ? "closed" : "open"}.` }
           : { kind: "refused", message: `No response from the Spec Server, and ${m.key} is still ${fresh.state === "closed" ? "closed" : "open"}. Try again.` };
       } catch {
         return { kind: "refused", message: `No response from the Spec Server, and ${m.key} couldn't be reloaded. Refresh the page and check it before trying again.` };
@@ -238,7 +239,9 @@ export function MilestonesPage() {
         <Link to={`/projects/${encodeURIComponent(slug)}`}>&larr; {slug}</Link>
       </p>
       <header className="milestones-page__header">
-        <h1 className="milestones-page__title">Milestones</h1>
+        <h1 className="milestones-page__title" tabIndex={-1}>
+          Milestones
+        </h1>
         <div className="milestones-page__controls">
           {canWrite && lists.status === "ready" && (
             <button
@@ -277,7 +280,7 @@ export function MilestonesPage() {
               className="milestones-page__button milestones-page__button--primary"
               to={`/boards/${encodeURIComponent(slug)}?sprint=${encodeURIComponent(created.sprint.key)}`}
             >
-              Start sprint {created.sprint.key} on the sprint board
+              {created.blocked ? `Open ${created.sprint.key} on the sprint board` : `Start ${created.sprint.key} on the sprint board`}
             </Link>
             <button type="button" className="milestones-page__button" onClick={() => setCreated(null)}>
               Dismiss
@@ -320,7 +323,7 @@ export function MilestonesPage() {
 
       {!loading && lists.status === "ready" && milestones.length === 0 && (
         <Card>
-          <p>{canWrite ? "No milestones yet. A sprint targets a milestone: create one with New milestone." : "No milestones."}</p>
+          <p>{canWrite ? "No milestones. Every sprint needs one: use New milestone." : "No milestones."}</p>
         </Card>
       )}
 
@@ -370,7 +373,7 @@ export function MilestonesPage() {
           create={(body) => createMilestone(slug, body)}
           update={(seen, patch) => updateMilestone(slug, seen, patch)}
           reload={(key) => getMilestone(slug, key)}
-          createNote="New milestones start open. Add sprints to a milestone to plan its work."
+          createNote="New milestones start open."
           onDone={(m, isNew) => {
             setForm(null);
             upsertMilestone(m);
@@ -401,7 +404,8 @@ export function MilestonesPage() {
             setForm(null);
             addSprint(sp);
             const hint = startHint(sp, sprintsNow);
-            setCreated({ slug, sprint: sp, hint });
+            const blocked = sprintsNow.some((x) => x.kind !== "backlog" && x.key !== sp.key && (x.state === "active" || x.state === "closing"));
+            setCreated({ slug, sprint: sp, hint, blocked });
             announce(`Sprint ${sp.key} created. ${hint}`);
             setFocusAfter([".milestones-page__created a"]);
           }}
@@ -564,6 +568,8 @@ function MilestoneActions({ milestone, writer }: { milestone: Milestone; writer:
   const focusNext = useRef(false);
   useEffect(() => {
     if (phase === "confirm") confirmRef.current?.focus();
+    // While busy the confirm group is gone: hold focus on the toggle ("Closing…"), never <body>.
+    if (phase === "busy") toggleRef.current?.focus();
     if (phase === "idle" && focusNext.current) toggleRef.current?.focus();
     focusNext.current = false;
   }, [phase]);
@@ -637,7 +643,12 @@ function MilestoneActions({ milestone, writer }: { milestone: Milestone; writer:
                 : "No sprint can target it while it is closed. You can reopen it later."}
           </p>
           <div className="milestone-card__actions">
-            <button type="button" className="milestones-page__button milestones-page__button--primary" onClick={() => void confirm()}>
+            <button
+              type="button"
+              // Not the prominent choice when known sprints will make the server refuse it.
+              className={!closed && writer.blockers.length > 0 ? "milestones-page__button" : "milestones-page__button milestones-page__button--primary"}
+              onClick={() => void confirm()}
+            >
               {closed ? `Reopen ${k}` : `Close ${k}`}
             </button>
             <button type="button" className="milestones-page__button" onClick={back}>

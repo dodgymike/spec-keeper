@@ -211,7 +211,10 @@ export function PlanFormDialog<T extends PlanItem, C, P extends object>({
       } catch {
         if (!mounted.current) return;
         // Keep the old base and never claim a reload that failed.
-        text = `${failure.message.replace(/ It has been reloaded\.| Their version is shown under each field you also edited\./, "")} Loading the latest version failed: close this and reopen it.`;
+        text =
+          failure.kind === "stale"
+            ? `Not saved: ${noun} ${base.key} changed since you opened it, and loading the latest version failed. Close this and reopen it.`
+            : `${spec.Noun} ${base.key} can't take this change now, and loading the latest version failed. Close this and reopen it. Nothing was saved.`;
       }
     }
     setPhase("editing");
@@ -222,6 +225,11 @@ export function PlanFormDialog<T extends PlanItem, C, P extends object>({
     event.preventDefault();
     if (busy || phase === "read_only") return;
     const found = spec.validate(draft, base, creating ? existingKeys : []);
+    // A native date input holding a half-typed date reports value "" (badInput): never send that as "no date".
+    for (const f of fields) {
+      const el = refs.current[f.name];
+      if (f.type === "date" && !locks[f.name] && el instanceof HTMLInputElement && el.validity?.badInput) found[f.name] = "Finish the date or clear it.";
+    }
     const bad = fields.filter((f) => found[f.name] !== undefined).map((f) => f.label);
     if (bad.length > 0) {
       showError(`Fix ${bad.length} ${bad.length === 1 ? "field" : "fields"}: ${bad.join(", ")}.`, found);
@@ -303,6 +311,11 @@ export function PlanFormDialog<T extends PlanItem, C, P extends object>({
       control = (
         <textarea ref={ref} className="task-form__textarea" rows={f.rows} value={draft[f.name]} readOnly={readOnly} maxLength={f.max * 2} onChange={(e) => change(f.name, e.currentTarget.value)} {...common} />
       );
+    } else if (f.type === "select" && lock) {
+      // Locked: a read-only text box, not a select that opens and snaps back (mobile pickers).
+      const current = draft[f.name];
+      const label = choice?.status === "ready" ? choice.options.find((o) => o.value === current)?.label : undefined;
+      control = <input ref={ref} className="task-form__input" type="text" readOnly value={label ?? current} {...common} />;
     } else if (f.type === "select") {
       const current = draft[f.name];
       const list = choice?.status === "ready" ? choice.options : [];

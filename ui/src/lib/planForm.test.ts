@@ -80,8 +80,18 @@ describe("milestone form", () => {
     expect(milestoneSpec.buildPatch(base, { ...milestoneSpec.draftOf(base), due_date: "", description: "" })).toEqual({ due_date: null, description: null });
     expect(milestoneSpec.describe(base, { ...milestoneSpec.draftOf(base), due_date: "" })).toEqual([{ label: "Due date", from: "31 Mar 2027", to: "None (cleared)" }]);
   });
+  it("an untouched field is never sent, even when the server's text has padding", () => {
+    const base = ms({ title: " Launch ", description: "Body\n" });
+    expect(milestoneSpec.buildPatch(base, milestoneSpec.draftOf(base))).toEqual({});
+    expect(milestoneSpec.describe(base, milestoneSpec.draftOf(base))).toEqual([]);
+    expect(milestoneSpec.buildPatch(base, { ...milestoneSpec.draftOf(base), due_date: "2027-01-01" })).toEqual({ due_date: "2027-01-01" });
+    // Touched: normalised and sent.
+    expect(milestoneSpec.buildPatch(base, { ...milestoneSpec.draftOf(base), title: " Launch 2 " })).toEqual({ title: "Launch 2" });
+  });
   it("recognises its own lost create and a landed patch", () => {
-    expect(milestoneSpec.sameAsSent(ms({ key: "v2", title: "T" }), { key: "v2", title: "T" })).toBe(true);
+    expect(milestoneSpec.sameAsSent(ms({ key: "v2", title: "T", version: 1 }), { key: "v2", title: "T" })).toBe(true);
+    // Edited since (version > 1): never claimed as ours.
+    expect(milestoneSpec.sameAsSent(ms({ key: "v2", title: "T", version: 2 }), { key: "v2", title: "T" })).toBe(false);
     expect(milestoneSpec.sameAsSent(ms({ key: "v2", title: "T", due_date: "2027-01-01" }), { key: "v2", title: "T" })).toBe(false);
     expect(milestoneSpec.patchLanded(ms({ due_date: null }), { due_date: null })).toBe(true);
     expect(milestoneSpec.patchLanded(ms({ title: "Old" }), { title: "New" })).toBe(false);
@@ -117,14 +127,20 @@ describe("sprint form", () => {
     const active = sp({ state: "active" });
     expect(sprintSpec.buildPatch(active, { ...sprintSpec.draftOf(active), end_date: "2027-01-20", milestone: "v2" })).toEqual({ end_date: "2027-01-20" });
   });
+  it("an untouched padded name or goal is never sent", () => {
+    const base = sp({ name: "One ", goal: "Goal\n\n" });
+    expect(sprintSpec.buildPatch(base, sprintSpec.draftOf(base))).toEqual({});
+    expect(sprintSpec.buildPatch(base, { ...sprintSpec.draftOf(base), end_date: "2027-01-20" })).toEqual({ end_date: "2027-01-20" });
+  });
   it("describes changes with UTC days", () => {
     const base = sp();
     expect(sprintSpec.describe(base, { ...sprintSpec.draftOf(base), end_date: "2027-01-22" })).toEqual([{ label: "End date", from: "15 Jan 2027", to: "22 Jan 2027" }]);
   });
   it("matches a lost create on every field it sent", () => {
     const body = sprintSpec.buildCreate({ ...good, key: "S1", start_date: "2027-01-04", end_date: "2027-01-15" });
-    expect(sprintSpec.sameAsSent(sp({ name: "Nine" }), body)).toBe(true);
-    expect(sprintSpec.sameAsSent(sp({ name: "Nine", milestone: "v2" }), body)).toBe(false);
+    expect(sprintSpec.sameAsSent(sp({ name: "Nine", version: 1 }), body)).toBe(true);
+    expect(sprintSpec.sameAsSent(sp({ name: "Nine", version: 1, milestone: "v2" }), body)).toBe(false);
+    expect(sprintSpec.sameAsSent(sp({ name: "Nine", version: 2 }), body)).toBe(false);
   });
 });
 
@@ -175,7 +191,8 @@ describe("planWriteFailure", () => {
   });
   it("every message says what was not written", () => {
     for (const e of [new TaskConflictError("x", {}, "sprint_not_open"), new ApiError(422, "x", {}), new ApiError(418, "x", {})]) {
-      expect(planWriteFailure(e, S, "saved", "S1").message).toMatch(/Nothing was saved\.$/);
+      expect(planWriteFailure(e, S, "saved", "S1").message).toContain("Nothing was saved.");
+      expect(planWriteFailure(e, S, "saved", "S1").message).not.toMatch(/^Not saved:.*Nothing was saved/);
     }
   });
 });
@@ -191,6 +208,8 @@ describe("milestone close", () => {
     expect(milestoneStateFailure(new TaskVersionConflictError("x", {}), "v1", "closed", []).kind).toBe("reread");
     expect(milestoneStateFailure(new TaskForbiddenError("x", {}, false), "v1", "open", []).kind).toBe("read_only");
     expect(milestoneStateFailure(new TaskNetworkError(null), "v1", "closed", []).kind).toBe("unknown");
+    expect(milestoneStateFailure(new TaskForbiddenError("x", undefined, true), "v1", "closed", []).message).toContain("firewall");
+    expect(milestoneStateFailure(new Error("boom"), "v1", "closed", []).message).toBe("Not closed: unexpected error. Reload the page and check v1.");
   });
 });
 
@@ -202,9 +221,9 @@ describe("choices and hints", () => {
     ]);
   });
   it("explains the single active slot after a create", () => {
-    expect(startHint({ key: "S4" }, [sp({ key: "S4" })])).toBe("S4 is planned. Start it when you're ready.");
+    expect(startHint({ key: "S4" }, [sp({ key: "S4" })])).toBe("S4 is planned.");
     expect(startHint({ key: "S4" }, [sp({ key: "S1", state: "active" }), sp({ key: "backlog", kind: "backlog", state: "active" })])).toContain(
-      "S1 is the active sprint, and only one sprint can be active at a time: close S1 before starting S4.",
+      "S1 is active, and only one sprint can be active: close S1 before starting S4.",
     );
   });
 });

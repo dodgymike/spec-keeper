@@ -135,8 +135,10 @@ describe("SprintHeader SPRINT-22", () => {
   });
   it("says another sprint is active before Start", () => {
     const h = render({ selected: "S3", onStart: vi.fn() });
-    expect(h).toContain("S2 is the active sprint. Only one sprint can be active at a time: close S2 before starting S3.");
+    expect(h).toContain("S2 is active. Only one sprint can be active: close S2 before starting S3.");
     expect(h).toContain("Start sprint");
-    expect(render({ selected: "S3" })).not.toContain("is the active sprint");
+    expect(render({ selected: "S3" })).not.toContain("is active. Only one");
+    // Start is not the prominent choice while another sprint holds the slot.
+    expect(h).not.toContain("sprint-header__button--primary");
   });
 });

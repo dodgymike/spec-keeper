@@ -1094,10 +1094,12 @@ export function BoardsPage() {
     [slug, replaceSprint, reloadSprints, reloadSprintList, refresh],
   );
   // --- sprint create / edit (SPRINT-22) ----------------------------------------
+  const { add: addSprintToList } = sprintList;
   const onSprintSaved = useCallback(
     (saved: Sprint, created: boolean) => {
       setSprintForm(null);
-      replaceSprint(saved);
+      if (created) addSprintToList(saved, slug);
+      else replaceSprint(saved);
       // The pickers' open list and the server's order.
       reloadSprints();
       reloadSprintList();
@@ -1109,7 +1111,7 @@ export function BoardsPage() {
         setFocusSprintTrigger(saved.key);
       }
     },
-    [replaceSprint, reloadSprints, reloadSprintList, updateParams, announce],
+    [slug, addSprintToList, replaceSprint, reloadSprints, reloadSprintList, updateParams, announce],
   );
 
   const unfinishedHere =
