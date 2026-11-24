@@ -10517,6 +10517,13 @@ class DynamoBackend:
         it = self._get(K.pk(slug), K.run_sk(run_id), consistent=True)
         if it is None or it.get("project_public_id") != meta["public_id"]:
             return None
+        return self._run_item_view(it)
+
+    # ----- agent-run reads (CCPLUGIN-12/13) ------------------------------ #
+    @staticmethod
+    def _run_item_view(it) -> dict:
+        """A ``get_agent_run`` dict off a RUN# item (JSON fields parsed); an
+        attribute left out by a projection reads as None."""
         it = _pyify(it)
         out = {f: it.get(f) for f in AR.READ_FIELDS}
         for f in AR.JSON_FIELDS:
@@ -10526,6 +10533,111 @@ class DynamoBackend:
                   "last_activity_at"):
             out[f] = _dt(out[f])
         return AR.read_view(out)
+
+    def _batch_get_run_items(self, slug: str, run_ids, *, projection=None) -> dict:
+        """ConsistentRead BatchGetItem of RUN# items by id, chunks of 100, a
+        bounded jittered retry of UnprocessedKeys then a retryable 503.
+        ``projection``: attribute names to read (aliased). -> {run_id: item}."""
+        spec = {"ConsistentRead": True}
+        if projection:
+            names = {f"#p{i}": a for i, a in enumerate(projection)}
+            spec["ProjectionExpression"] = ", ".join(names)
+            spec["ExpressionAttributeNames"] = names
+        out = {}
+        ids = list(dict.fromkeys(run_ids))
+        for i in range(0, len(ids), 100):
+            pending = [{"PK": K.pk(slug), "SK": K.run_sk(r)} for r in ids[i:i + 100]]
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {"Keys": pending, **spec}})
+                except (ClientError, BotoCoreError) as exc:  # pragma: no cover
+                    raise BackendUnavailable(type(exc).__name__) from None
+                for it in resp.get("Responses", {}).get(self.table_name, []):
+                    out[it["run_id"]] = it
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("agent-run reads were throttled; retry.")
+        return out
+
+    def iter_agent_runs(self, slug: str, *, task_id=None, start=None, end=None,
+                        chunk: int = 100, summary: bool = False):
+        """``RUNIDX#`` pointers newest first (GSI1 by task, else GSI4 by date;
+        sort key ``<started_at>#<run_id>``, so ``BETWEEN interval_ts(start) AND
+        interval_ts(end)`` is exactly ``start <= started_at < end``), ``Limit``
+        = ``chunk`` per page, then the page's RUN# items by key. A pointer or a
+        run of another incarnation of the slug (a part-finished delete) is
+        dropped, as is a pointer whose run is missing."""
+        meta = self._project_item(slug)
+        ppid = meta["public_id"]
+        chunk = max(1, min(int(chunk), 1000))  # pointer page; runs are read 100 per BatchGet
+        if task_id is not None:
+            index, pk_name, sk_name = K.GSI1, "GSI1PK", "GSI1SK"
+            pk_val = K.gsi1_run_task_pk(slug, task_id)
+        else:
+            index, pk_name, sk_name = K.GSI4, "GSI4PK", "GSI4SK"
+            pk_val = K.gsi4_feed_pk(slug, K.FEED_RUN)
+        cond = Key(pk_name).eq(pk_val)
+        if start is not None and end is not None:
+            cond = cond & Key(sk_name).between(K.interval_ts(start), K.interval_ts(end))
+        elif start is not None:
+            cond = cond & Key(sk_name).gte(K.interval_ts(start))
+        elif end is not None:
+            cond = cond & Key(sk_name).lt(K.interval_ts(end))
+        projection = None
+        if summary:
+            projection = ["run_id", "project_public_id"] + [
+                f for f in AR.READ_FIELDS if f not in AR.SUMMARY_OMIT and f != "run_id"]
+
+        def gen():
+            kwargs = {"IndexName": index, "KeyConditionExpression": cond,
+                      "ScanIndexForward": False, "Limit": chunk,
+                      "ProjectionExpression": "run_id, project_public_id"}
+            while True:
+                try:
+                    resp = self.table.query(**kwargs)
+                except (ClientError, BotoCoreError) as exc:  # pragma: no cover
+                    raise BackendUnavailable(type(exc).__name__) from None
+                ptrs = [p for p in resp.get("Items", [])
+                        if p.get("project_public_id") == ppid and p.get("run_id")]
+                if ptrs:
+                    items = self._batch_get_run_items(
+                        slug, [p["run_id"] for p in ptrs], projection=projection)
+                    rows = []
+                    for p in ptrs:
+                        it = items.get(p["run_id"])
+                        if it is None or it.get("project_public_id") != ppid:
+                            continue
+                        v = self._run_item_view(it)
+                        # Belt and braces: the shared order and range, exactly.
+                        if start is not None and v["started_at"] < start:
+                            continue
+                        if end is not None and v["started_at"] >= end:
+                            continue
+                        rows.append(v)
+                    rows.sort(key=lambda r: (r["started_at"], r["run_id"]), reverse=True)
+                    if rows:
+                        yield rows
+                lek = resp.get("LastEvaluatedKey")
+                if not lek:
+                    return
+                kwargs["ExclusiveStartKey"] = lek
+        return gen()
+
+    def agent_run_task_epics(self, slug: str, task_ids) -> dict:
+        self._project_item(slug)
+        ids = sorted({str(i) for i in task_ids if i})
+        if not ids:
+            return {}
+        rows = self._batch_get_tasks(slug, ids, projection="#t, public_id, epic_key",
+                                     names={"#t": "type"})
+        return {r["public_id"]: (r.get("epic_key") or None)
+                for r in rows if r.get("type") == "task"}
 
     # ----- agent-run reaper (TELEM-3) ------------------------------------ #
     def _batch_get_runs(self, slug: str, run_ids) -> dict:

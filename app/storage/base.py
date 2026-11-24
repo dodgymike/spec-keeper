@@ -1852,6 +1852,27 @@ class StorageBackend(Protocol):
     # parsed, timestamps aware UTC), or None. For CCPLUGIN-12 reads and tests.
     def get_agent_run(self, slug: str, run_id: str) -> dict | None: ...        # NotFound (project)
 
+    # --- agent-run reads (CCPLUGIN-12/13) -------------------------------
+    # The project's runs NEWEST FIRST -- ``(started_at DESC, run_id DESC)``,
+    # identical on both backends -- with ``start <= started_at < end`` (either
+    # bound optional) and, with ``task_id``, that task's runs only. One indexed
+    # range read per chunk, never a Scan: Postgres ``ix_agent_runs_started`` /
+    # ``ix_agent_runs_task`` keyset pages; DynamoDB the ``RUNIDX#`` pointers on
+    # GSI4 (date) / GSI1 (task) then a ConsistentRead BatchGetItem of the RUN#
+    # items, pointers and runs of another incarnation of the slug dropped.
+    # Yields lists of at most ``chunk`` (1-1000) ``get_agent_run``-shaped dicts (lazily:
+    # stop iterating and nothing more is read). The project is resolved before
+    # the first yield (NotFound raised by the call). ``summary=True`` leaves
+    # ``events``, ``producer``, ``prompt`` and ``producer_cost`` out of the read
+    # (None in the dicts): what the aggregation does not need. GSI reads are
+    # eventually consistent: a run posted a moment ago may not be listed yet.
+    def iter_agent_runs(self, slug: str, *, task_id: str | None = None,
+                        start: datetime | None = None, end: datetime | None = None,
+                        chunk: int = 100, summary: bool = False): ...          # NotFound (project)
+    # ``{task_id: epic key or None}`` for each id given that names a LIVE task
+    # of the project (its epic NOW); ids of missing or deleted tasks are absent.
+    def agent_run_task_epics(self, slug: str, task_ids) -> dict: ...           # NotFound (project)
+
     # --- agent-run reaper (TELEM-3) -------------------------------------
     # Close the project's OPEN runs whose server-owned ``last_received_at`` is
     # before ``cutoff``: status ``aborted``, ``source=reaped``, ``ended_at`` =

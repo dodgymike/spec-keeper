@@ -5140,21 +5140,85 @@ class PostgresBackend:
                 return res
         raise BackendUnavailable("agent run write kept racing; retry")
 
+    @staticmethod
+    def _run_row_view(r) -> dict:
+        """A ``get_agent_run`` dict off a row (an ORM ``AgentRun`` or a Core row
+        with a subset of its columns; an absent column reads as None)."""
+        m = r._mapping if hasattr(r, "_mapping") else None
+        def get(f):
+            if m is not None:
+                return m.get(f)
+            return getattr(r, f)
+        out = {"run_id": str(get("run_id")), "task_id": get("task_public_id")}
+        for f in AR.READ_FIELDS:
+            if f in ("run_id", "task_id"):
+                continue
+            out[f] = get(f)
+        for f in ("task_id", "parent_run_id", "chain_run_id"):
+            out[f] = None if out[f] is None else str(out[f])
+        return AR.read_view(out)
+
     def get_agent_run(self, slug: str, run_id: str) -> dict | None:
         pid = self._project(slug).id
         r = db.session.execute(sa.select(AgentRun).where(
             AgentRun.project_id == pid, AgentRun.run_id == run_id)).scalar_one_or_none()
         if r is None:
             return None
-        out = {"run_id": str(r.run_id), "task_id": r.task_public_id}
-        for f in AR.READ_FIELDS:
-            if f in ("run_id", "task_id"):
-                continue
-            out[f] = getattr(r, f)
-        for f in ("task_id", "parent_run_id", "chain_run_id"):
-            out[f] = None if out[f] is None else str(out[f])
+        out = self._run_row_view(r)
         db.session.rollback()
-        return AR.read_view(out)
+        return out
+
+    # ----- agent-run reads (CCPLUGIN-12/13) ------------------------------ #
+    def iter_agent_runs(self, slug: str, *, task_id=None, start=None, end=None,
+                        chunk: int = 100, summary: bool = False):
+        """Keyset pages over ``ix_agent_runs_task`` (with ``task_id``) or
+        ``ix_agent_runs_started``, ``(started_at, run_id) DESC``; every value is a
+        bound parameter. The project is resolved here, before the generator."""
+        pid = self._project(slug).id
+        db.session.rollback()
+        t = AgentRun.__table__
+        omit = set(AR.SUMMARY_OMIT) if summary else set()
+        cols = [c for c in t.c if c.name not in omit]
+        chunk = max(1, int(chunk))
+
+        def gen():
+            after = None
+            while True:
+                q = sa.select(*cols).where(t.c.project_id == pid)
+                if task_id is not None:
+                    q = q.where(t.c.task_public_id == task_id)
+                if start is not None:
+                    q = q.where(t.c.started_at >= start)
+                if end is not None:
+                    q = q.where(t.c.started_at < end)
+                if after is not None:
+                    q = q.where(sa.tuple_(t.c.started_at, t.c.run_id)
+                                < sa.tuple_(sa.literal(after[0], t.c.started_at.type),
+                                            sa.literal(after[1], t.c.run_id.type)))
+                q = q.order_by(t.c.started_at.desc(), t.c.run_id.desc()).limit(chunk)
+                rows = db.session.execute(q).all()
+                db.session.rollback()
+                if not rows:
+                    return
+                yield [self._run_row_view(r) for r in rows]
+                if len(rows) < chunk:
+                    return
+                last = rows[-1]._mapping
+                after = (last["started_at"], last["run_id"])
+        return gen()
+
+    def agent_run_task_epics(self, slug: str, task_ids) -> dict:
+        pid = self._project(slug).id
+        ids = sorted({str(i) for i in task_ids if i})
+        out: dict = {}
+        for i in range(0, len(ids), 1000):
+            rows = db.session.execute(
+                sa.select(Task.public_id, Epic.key)
+                .select_from(Task).outerjoin(Epic, Epic.id == Task.epic_id)
+                .where(Task.project_id == pid, Task.public_id.in_(ids[i:i + 1000]))).all()
+            out.update({str(r[0]): r[1] for r in rows})
+        db.session.rollback()
+        return out
 
     # ----- agent-run reaper (TELEM-3) ------------------------------------ #
     def reap_agent_runs(self, slug: str, *, cutoff, limit: int = 500) -> int:

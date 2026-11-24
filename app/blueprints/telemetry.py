@@ -1,8 +1,9 @@
 """Agent-run telemetry ingestion (TELEM-2): the write half of "agent-run v1".
 
 The contract is ``DECISIONS.md`` (TELEM-1, 2026-11-21); the storage rules are
-``app/storage/agent_runs.py``. Read routes (list, detail, the O-T4 ``ack``,
-the summary) are CCPLUGIN-12/13, not here.
+``app/storage/agent_runs.py``. The READ routes (CCPLUGIN-12/13) are at the end:
+the list, the detail view, the O-T4 ``ack`` and the summary; their shared rules
+are ``app/telemetry.py``.
 
 * **Agents only.** ``helpers.require_agent_writer`` is the one gate: humans 403,
   clients the confinement 404 (no route here joins ``CLIENT_ALLOWED_ENDPOINTS``),
@@ -13,27 +14,49 @@ the summary) are CCPLUGIN-12/13, not here.
   ``Idempotency-Key`` is read or stored, no event is emitted, no body is logged.
 * **The response never carries tokens or money**: ``{run_id, seq, status,
   applied, prompt_stored}``, seq and status as STORED after the post.
+* **Reads (CCPLUGIN-12/13, H-P3)**: list, detail and summary are for human
+  project members (``helpers.require_run_reader``; an agent 403, a client the
+  confinement 404, a non-member the missing-project 404). Tokens, cost, producer
+  cost, prompt hash/length, human-wait time and the run owner are
+  ``money_field``s: ABSENT without billing on the project, and the price table
+  is not even read then. ``.../ack`` is the producer's own ``{seq, status}``
+  (agents only, through the writer gate; another principal's run is 404).
 """
 from __future__ import annotations
 
 import json
 import time
 
-from flask import current_app, g, request
+from flask import current_app, g, jsonify, request
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 from marshmallow import ValidationError
 
-from ..helpers import require_agent_writer
+from .. import telemetry as TM
+from ..billing import MAX_RESPONSE_BYTES
+from ..helpers import (
+    RUN_READ_HUMANS_ONLY,
+    list_page_response,
+    require_agent_writer,
+    require_run_reader,
+    response_may_carry_money,
+)
 from ..models import utcnow
 from ..schemas import (
+    AgentRunAckOut,
     AgentRunBatchIn,
     AgentRunBatchOut,
+    AgentRunDetailOut,
     AgentRunIn,
+    AgentRunOut,
+    AgentRunQuery,
+    AgentRunSummaryOut,
+    AgentRunSummaryQuery,
     AgentRunWriteOut,
 )
 from ..storage import agent_runs as AR
-from ..storage.errors import BackendUnavailable, NotFound, RunFrozen
+from ..storage import model_prices as MP
+from ..storage.errors import BackendUnavailable, NotFound, RunFrozen, RunReadTooLarge
 
 #: One schema instance for every run of a batch (building one per run costs
 #: ~0.8 ms of nested-schema setup; performance-reviewer).
@@ -43,12 +66,22 @@ _RUN_SCHEMA = AgentRunIn()
 #: every outcome, so stop before it with per-run 503 ``deadline``.
 BATCH_DEADLINE_S = 10.0
 
+_LIST_HEADERS = {
+    "X-Has-More": {"description": '"true" when more runs exist beyond this page. Follow '
+                                  "`Link`.", "schema": {"type": "string", "enum": ["true", "false"]}},
+    "Link": {"description": 'Relative next-page link (rel="next").', "schema": {"type": "string"}},
+}
+_RUN_OUT_MANY = AgentRunOut(many=True)
+_SUMMARY_OUT = AgentRunSummaryOut()
+
 blp = Blueprint(
     "telemetry", __name__, url_prefix="/api/v1/projects/<slug>/agent-runs",
     description=(
-        "Agent-run telemetry ingestion (contract agent-run/1). Agents only; each post "
+        "Agent-run telemetry (contract agent-run/1). Writes: agents only; each post "
         "carries the run's cumulative totals and a monotonic seq, so retries never "
-        "double-count. Responses carry no tokens and no money."
+        "double-count, and the response carries no tokens and no money. Reads (list, "
+        "detail, summary): human project members; tokens, cost and prompt data only "
+        "with billing. ack: an agent's own run, seq and status only."
     ),
 )
 
@@ -58,6 +91,14 @@ def _gate_and_cap():
     if request.method == "OPTIONS":
         return None  # a CORS preflight carries no body and no credentials
     slug = (request.view_args or {}).get("slug")
+    if request.method != "POST":
+        # Fail closed: every non-POST is a read; only the ack takes the writer gate.
+        rule = request.url_rule.rule if request.url_rule is not None else ""
+        if rule.endswith("/ack"):
+            g.agent_run_owner = require_agent_writer(slug)
+        else:
+            require_run_reader(slug)
+        return None
     g.agent_run_owner = require_agent_writer(slug)
     limit = (AR.MAX_BATCH_BYTES if request.path.rstrip("/").endswith("/batch")
              else AR.MAX_RUN_BYTES)
@@ -93,6 +134,36 @@ class AgentRuns(MethodView):
         scope = current_app.storage.agent_run_scope(slug)
         res = _write(scope, data, now)
         return res.body(), res.status_code
+
+    @blp.arguments(AgentRunQuery, location="query")
+    @blp.response(200, AgentRunOut(many=True), headers=_LIST_HEADERS)
+    @blp.alt_response(403, description="An agent, or shared API_KEYS mode: `" +
+                      RUN_READ_HUMANS_ONLY + "`")
+    @blp.alt_response(404, description="Project not found (or not a member).")
+    @blp.alt_response(422, description="code=too_many_runs: over 5,000 runs would be read "
+                                       "for this page. Narrow from/to.")
+    def get(self, args, slug):
+        """List agent runs, newest first (started_at, then run_id, descending).
+
+        Filters: ``task`` (full public_id), ``epic`` (the task's epic NOW),
+        ``agent`` (agent_label), ``model``, ``from``/``to`` (started_at,
+        half-open). Paged by ``limit``/``offset``: follow ``Link`` while
+        ``X-Has-More`` is true. Human project members only. Tokens, cost,
+        producer cost, prompt hash/length, human_wait_seconds and agent_sub
+        appear only with billing on the project."""
+        flt = TM.RunFilter(task=args.get("task"), epic=args.get("epic"),
+                           agent=args.get("agent"), model=args.get("model"),
+                           start=args.get("start"), end=args.get("end"))
+        items = TM.list_runs(current_app.storage, slug, flt,
+                             limit=args["limit"], offset=args["offset"])
+        book = _book()
+        views = [TM.run_view(r, book=book) for r in items]
+        link = {k: v for k, v in (("task", flt.task), ("epic", flt.epic),
+                                  ("agent", flt.agent), ("model", flt.model),
+                                  ("from", _iso(flt.start)), ("to", _iso(flt.end)))
+                if v is not None}
+        link.update(limit=args["limit"], offset=args["offset"])
+        return list_page_response(_RUN_OUT_MANY, views, link)
 
 
 def _canonical(v: str) -> bool:
@@ -192,3 +263,81 @@ class AgentRunBatch(MethodView):
             abort(503, message="Backend temporarily unavailable; retry the batch.",
                   headers={"Retry-After": "5"})
         return {"results": results}
+
+
+# --------------------------------------------------------------------------- #
+# CCPLUGIN-12/13: reads. The gate ran in ``_gate_and_cap``.
+# --------------------------------------------------------------------------- #
+def _book():
+    """The price table, read ONCE per request, and only when this response may
+    carry money (a reader without billing never costs a price read)."""
+    if not response_may_carry_money():
+        return None
+    return MP.PriceBook(current_app.storage.list_model_prices())
+
+
+def _iso(dt):
+    return None if dt is None else dt.isoformat()
+
+
+def _run_or_404(slug, run_id):
+    if not _canonical(run_id):
+        abort(404, message=AR.RUN_NOT_FOUND)
+    run = current_app.storage.get_agent_run(slug, run_id)
+    if run is None:
+        abort(404, message=AR.RUN_NOT_FOUND)
+    return run
+
+
+@blp.route("/summary")
+class AgentRunSummary(MethodView):
+    @blp.arguments(AgentRunSummaryQuery, location="query")
+    @blp.response(200, AgentRunSummaryOut)
+    @blp.alt_response(403, description="An agent, or shared API_KEYS mode.")
+    @blp.alt_response(404, description="Project not found (or not a member).")
+    @blp.alt_response(422, description="code=too_many_runs: the range holds over 5,000 runs, "
+                                       "or the body would pass the response cap. Narrow from/to.")
+    def get(self, args, slug):
+        """Aggregate the runs that started in ``[from, to)`` by ``group_by``.
+
+        Each row: runs, wall/active seconds, DISTINCT human prompts (H-P2: one
+        prompt shared by parallel runs counts once), marked corrections,
+        interrupts, tool denials, error counts and models; with billing also
+        human_wait_seconds, tokens per model and cost. A null ``key`` is the
+        unattributed row. With ``group_by=model`` a run counts in each model
+        it used, so those rows do not add up to ``totals``; every other
+        grouping partitions the runs. Never a partial result."""
+        body = TM.summarise(current_app.storage, slug, group_by=args["group_by"],
+                            start=args.get("start"), end=args.get("end"), book=_book())
+        dumped = _SUMMARY_OUT.dump(body)
+        size = len(json.dumps(dumped, separators=(",", ":"), default=str).encode("utf-8"))
+        if size > MAX_RESPONSE_BYTES:
+            raise RunReadTooLarge(
+                "This summary would be too large to return. Narrow the from/to range "
+                "or group more coarsely.")
+        return jsonify(dumped)  # already dumped (the size check needs the bytes)
+
+
+@blp.route("/<run_id>")
+class AgentRunDetail(MethodView):
+    @blp.response(200, AgentRunDetailOut)
+    @blp.alt_response(403, description="An agent, or shared API_KEYS mode.")
+    @blp.alt_response(404, description="Project or run not found.")
+    def get(self, slug, run_id):
+        """One run with its events and producer. Money-marked keys need billing."""
+        run = _run_or_404(slug, run_id)
+        return TM.run_view(run, book=_book(), detail=True)
+
+
+@blp.route("/<run_id>/ack")
+class AgentRunAck(MethodView):
+    @blp.response(200, AgentRunAckOut)
+    @blp.alt_response(404, description="Project not found, or no run of YOURS has this id.")
+    def get(self, slug, run_id):
+        """O-T4: the producer's read-back of its OWN run: ``{run_id, seq,
+        status}`` as stored. Agents only (the writer gate); another
+        principal's run is the same 404 as a missing one."""
+        run = _run_or_404(slug, run_id)
+        if run.get("agent_sub") != g.agent_run_owner:
+            abort(404, message=AR.RUN_NOT_FOUND)
+        return {"run_id": run["run_id"], "seq": run["seq"], "status": run["status"]}

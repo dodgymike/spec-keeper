@@ -1,0 +1,199 @@
+"""CCPLUGIN-13: ``GET /projects/{slug}/agent-runs/summary``. Runs on every
+backend in ``TEST_BACKENDS``; one fixed fixture gives the SAME literal output on
+each (backend parity). Auth-open local mode (a reader there holds billing); the
+visibility matrix is in tests/test_agent_runs_read.py."""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app import telemetry as TM
+
+RUNS = "/api/v1/projects/demo/agent-runs"
+SUMMARY = RUNS + "/summary"
+OPUS = "claude-opus-5-5|normal|standard|base"
+HAIKU = "claude-haiku-5-5|normal|standard|base"
+ZERO_ERR = {"tool_errors": 0, "api_errors": 0, "refusals": 0, "test_failures": 0,
+            "hook_errors": 0, "spool_dropped": 0}
+ZERO_TOK = dict.fromkeys(TM.USAGE_COUNTS, 0)
+
+
+def _ok(resp, code=200):
+    assert resp.status_code == code, (resp.status_code, resp.get_json())
+    return resp.get_json()
+
+
+def _run(started, **kw):
+    body = {"contract": "agent-run/1", "run_id": str(uuid.uuid4()), "seq": 1,
+            "status": "running", "started_at": started.isoformat()}
+    body.update(kw)
+    return body
+
+
+def _post(client, body):
+    _ok(client.post(RUNS, json=body), 201)
+    return body["run_id"]
+
+
+def _tok(**kw):
+    return {**ZERO_TOK, **kw}
+
+
+@pytest.fixture
+def fixture(app, client, project):
+    """Three parallel feature-runners on epic E1 sharing ONE human prompt, one
+    reviewer run on an epic-less task, one unattributed run."""
+    t0 = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=30)
+    _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E1", "title": "Epic"}), 201)
+    t1, t2, t3 = (_ok(client.post("/api/v1/projects/demo/tasks",
+                                  json={"title": f"T{i}", "epic_key": "E1"}), 201)["public_id"]
+                  for i in range(3))
+    t4 = _ok(client.post("/api/v1/projects/demo/tasks", json={"title": "T4"}), 201)["public_id"]
+    with app.app_context():
+        app.storage.create_model_price(
+            {"price_class": OPUS, "currency": "USD", "effective_from": "2026-01-01T00:00:00Z",
+             "per_mtok_minor": {"input": 1, "output": 3}}, created_by="test")
+    shared = {"prompt_ids": ["shared-1"], "prompt_count": 1}
+    for i, t in enumerate((t1, t2, t3)):
+        _post(client, _run(t0 + timedelta(minutes=i), task_id=t, agent_label="feature-runner",
+                           wall_seconds=100, active_seconds=60, human_wait_seconds=10,
+                           usage={OPUS: {"input": 500_000}},
+                           human=dict(shared), shared_prompts=True,
+                           errors={"tool_errors": {"Bash": 1, "Edit": 1}, "api_errors": 1}))
+    _post(client, _run(t0 + timedelta(minutes=5), task_id=t4, agent_label="reviewer",
+                       wall_seconds=50, active_seconds=50,
+                       usage={OPUS: {"input": 10, "output": 1_000_000}, HAIKU: {"input": 7}},
+                       human={"prompt_ids": ["r-1", "r-2"], "correction_prompt_ids": ["r-2"],
+                              "prompt_count": 2, "interrupts": 1, "tool_denials": 2}))
+    _post(client, _run(t0 + timedelta(minutes=6), wall_seconds=5, active_seconds=5))
+    return {"t0": t0, "tasks": (t1, t2, t3, t4)}
+
+
+def _row(**kw):
+    base = {"runs": 0, "wall_seconds": 0, "active_seconds": 0, "human_prompts": 0,
+            "marked_corrections": 0, "interrupts": 0, "tool_denials": 0,
+            "errors": dict(ZERO_ERR), "models": [], "human_wait_seconds": 0, "tokens": {},
+            "cost": {"costs": {}, "unpriced": []}}
+    base.update(kw)
+    return base
+
+
+FEATURE = dict(runs=3, wall_seconds=300, active_seconds=180, human_prompts=1,
+               errors={**ZERO_ERR, "tool_errors": 6, "api_errors": 3},
+               models=["claude-opus-5-5"], human_wait_seconds=30,
+               tokens={"claude-opus-5-5": _tok(input=1_500_000)},
+               # 3 x 0.5 minor, rounded ONCE per row: 1.5 -> 2 (per run it would be 0+0+0).
+               cost={"costs": {"USD": 2}, "unpriced": []})
+REVIEWER = dict(runs=1, wall_seconds=50, active_seconds=50, human_prompts=2,
+                marked_corrections=1, interrupts=1, tool_denials=2,
+                models=["claude-haiku-5-5", "claude-opus-5-5"],
+                tokens={"claude-haiku-5-5": _tok(input=7),
+                        "claude-opus-5-5": _tok(input=10, output=1_000_000)},
+                cost={"costs": {"USD": 3}, "unpriced": [HAIKU]})
+UNATTRIBUTED = dict(runs=1, wall_seconds=5, active_seconds=5)
+TOTALS = _row(runs=5, wall_seconds=355, active_seconds=235, human_prompts=3,
+              marked_corrections=1, interrupts=1, tool_denials=2,
+              errors={**ZERO_ERR, "tool_errors": 6, "api_errors": 3},
+              models=["claude-haiku-5-5", "claude-opus-5-5"], human_wait_seconds=30,
+              tokens={"claude-haiku-5-5": _tok(input=7),
+                      "claude-opus-5-5": _tok(input=1_500_010, output=1_000_000)},
+              # exact 1.5 + 3.00001 = 4.50001 -> 5 (half-even only bites exact halves)
+              cost={"costs": {"USD": 5}, "unpriced": [HAIKU]})
+
+
+def test_group_by_epic_counts_one_shared_prompt_once(client, fixture):
+    out = _ok(client.get(SUMMARY + "?group_by=epic"))
+    assert out["group_by"] == "epic" and out["runs_read"] == 5
+    assert out["rows"] == [
+        {"key": "E1", **_row(**FEATURE)},
+        # The epic-less task and the unattributed run share the null row.
+        {"key": None, **_row(**{**REVIEWER, "runs": 2, "wall_seconds": 55,
+                                "active_seconds": 55})},
+    ]
+    assert out["totals"] == TOTALS
+
+
+def test_group_by_agent_and_task(client, fixture):
+    t1, t2, t3, t4 = fixture["tasks"]
+    out = _ok(client.get(SUMMARY + "?group_by=agent"))
+    assert out["rows"] == [{"key": "feature-runner", **_row(**FEATURE)},
+                           {"key": "reviewer", **_row(**REVIEWER)},
+                           {"key": None, **_row(**UNATTRIBUTED)}]
+    assert out["totals"] == TOTALS
+    rows = {r["key"]: r for r in _ok(client.get(SUMMARY + "?group_by=task"))["rows"]}
+    assert set(rows) == {t1, t2, t3, t4, None}
+    # Per task the shared prompt is "a prompt during this task": one each.
+    assert [rows[t]["human_prompts"] for t in (t1, t2, t3)] == [1, 1, 1]
+    assert rows[t1]["cost"] == {"costs": {"USD": 0}, "unpriced": []}   # 0.5 -> 0 (half-even)
+    assert rows[None]["runs"] == 1
+    assert list(rows)[-1] is None   # the unattributed row last
+
+
+def test_group_by_model_counts_a_run_in_each_model_it_used(client, fixture):
+    out = _ok(client.get(SUMMARY + "?group_by=model"))
+    keys = [r["key"] for r in out["rows"]]
+    assert keys == ["claude-haiku-5-5", "claude-opus-5-5", None]
+    haiku, opus, none = out["rows"]
+    assert haiku["runs"] == 1 and haiku["tokens"] == {"claude-haiku-5-5": _tok(input=7)}
+    assert haiku["cost"] == {"costs": {}, "unpriced": [HAIKU]}
+    assert opus["runs"] == 4 and opus["wall_seconds"] == 350
+    assert opus["cost"] == {"costs": {"USD": 5}, "unpriced": []}
+    assert none["runs"] == 1 and none["tokens"] == {}
+    assert out["totals"] == TOTALS   # each run once
+
+
+def test_group_by_day_and_the_range(client, fixture):
+    t0 = fixture["t0"]
+    out = _ok(client.get(SUMMARY + "?group_by=day"))
+    assert sum(r["runs"] for r in out["rows"]) == 5
+    assert {r["key"] for r in out["rows"]} <= {t0.date().isoformat(),
+                                              (t0 + timedelta(minutes=6)).date().isoformat()}
+    frm = (t0 + timedelta(minutes=1)).isoformat().replace("+", "%2B")
+    to = (t0 + timedelta(minutes=5)).isoformat().replace("+", "%2B")
+    ranged = _ok(client.get(SUMMARY + f"?group_by=agent&from={frm}&to={to}"))
+    assert ranged["runs_read"] == 2 and ranged["rows"][0]["runs"] == 2
+    assert ranged["from"].startswith((t0 + timedelta(minutes=1)).isoformat()[:19])
+
+
+def test_empty_range_is_an_empty_summary(client, project):
+    out = _ok(client.get(SUMMARY + "?group_by=task"))
+    assert out["rows"] == [] and out["runs_read"] == 0
+    assert out["totals"] == _row()
+
+
+def test_over_the_run_bound_is_422_never_partial(client, fixture, monkeypatch):
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 4)
+    r = client.get(SUMMARY + "?group_by=task")
+    assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 5)
+    _ok(client.get(SUMMARY + "?group_by=task"))
+
+
+def test_over_the_response_cap_is_422(client, fixture, monkeypatch):
+    from app.blueprints import telemetry as TB
+    monkeypatch.setattr(TB, "MAX_RESPONSE_BYTES", 200)
+    r = client.get(SUMMARY + "?group_by=task")
+    assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
+
+
+@pytest.mark.parametrize("q", ["", "?group_by=sprint", "?group_by=task&from=2026-01-01T00:00:00"])
+def test_bad_summary_queries_are_422(client, project, q):
+    assert client.get(SUMMARY + q).status_code == 422
+
+
+def test_summary_reads_with_the_projection(app, client, fixture, monkeypatch):
+    seen = []
+    real = app.storage.iter_agent_runs
+
+    def spy(*a, **kw):
+        seen.append(kw.get("summary"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(app.storage, "iter_agent_runs", spy)
+    _ok(client.get(SUMMARY + "?group_by=task"))
+    assert seen == [True]
+    with app.app_context():
+        rows = [r for chunk in real("demo", summary=True) for r in chunk]
+    assert len(rows) == 5 and all(r["events"] is None and r["prompt"] is None for r in rows)

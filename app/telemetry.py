@@ -1,0 +1,276 @@
+"""Agent-run reads (CCPLUGIN-12) and the telemetry summary (CCPLUGIN-13): the
+rules both backends share, computed ONCE here so the two cannot answer
+differently. The adapters only hand over runs newest first
+(``storage.iter_agent_runs``) and a task -> epic map
+(``storage.agent_run_task_epics``); filtering, paging, grouping, distinct
+counting and pricing all happen in this module.
+
+Visibility (H-P3, ``CC_PLUGIN_DEEPDIVE.md`` §7.4) is enforced by the route gate
+(``helpers.require_run_reader``: human project members, never an agent, a client
+the confinement 404) plus the ``money_field`` strip on the output schemas:
+durations, counts, models and errors for every reader; tokens, cost, producer
+cost, prompt hash/length, human-wait time and the run owner only for a billing
+holder. Cost is computed only when the response may carry money, so a reader
+without billing never costs a price read.
+
+Pricing reads the price table ONCE per request (``model_prices.PriceBook``),
+never once per run per class: a summary over thousands of runs makes one price
+read. Sums are exact integers (minor units x 10^6), rounded half-even ONCE per
+output row; a class with no price is UNPRICED, never 0; currencies never mix.
+
+Bounds: at most ``MAX_RUNS_READ`` runs read per request, else 422
+``too_many_runs`` (never a partial result); a summary body over
+``billing.MAX_RESPONSE_BYTES`` is the same 422.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from .storage import model_prices as MP
+from .storage.errors import RunReadTooLarge
+
+#: Most runs one list page or one summary may read (both backends count the same
+#: runs: the newest-first stream, after the range bounds).
+MAX_RUNS_READ = 5_000
+#: The run-read chunk of a list page (DynamoDB: one pointer page + one
+#: BatchGetItem of 100).
+CHUNK = 100
+#: The summary's chunk: it reads the whole range anyway, so fewer, larger
+#: pointer pages (DynamoDB: one Query per 1,000 pointers, BatchGetItem by 100).
+SUMMARY_CHUNK = 1000
+
+GROUP_TASK, GROUP_EPIC, GROUP_AGENT, GROUP_MODEL, GROUP_DAY = (
+    "task", "epic", "agent", "model", "day")
+GROUP_BY = (GROUP_TASK, GROUP_EPIC, GROUP_AGENT, GROUP_MODEL, GROUP_DAY)
+
+#: The error counters a summary adds up (``tool_errors`` is summed over tools).
+ERROR_COUNTERS = ("api_errors", "refusals", "test_failures", "hook_errors", "spool_dropped")
+#: The token and request counts a summary adds up per model.
+USAGE_COUNTS = ("input", "output", "thinking", "cache_write_5m", "cache_write_1h",
+                "cache_read", "web_search_requests", "web_fetch_requests", "api_calls")
+
+
+def model_of(price_class: str) -> str:
+    """The model id of a usage key ``<model>|<speed>|<tier>|<context>``."""
+    return price_class.split("|", 1)[0]
+
+
+def run_models(run: dict) -> list:
+    return sorted({model_of(c) for c in (run.get("usage") or {})})
+
+
+def _too_many():
+    return RunReadTooLarge(
+        f"This would read more than {MAX_RUNS_READ} agent runs. Narrow the from/to "
+        "range (or add a task filter).")
+
+
+# --------------------------------------------------------------------------- #
+# CCPLUGIN-12: the list and the detail view.
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class RunFilter:
+    task: str | None = None
+    epic: str | None = None
+    agent: str | None = None
+    model: str | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+
+
+def _accepts(f: RunFilter, run: dict, epics: dict) -> bool:
+    if f.agent is not None and run.get("agent_label") != f.agent:
+        return False
+    if f.model is not None and f.model not in run_models(run):
+        return False
+    if f.epic is not None and (run.get("task_id") is None
+                               or epics.get(run["task_id"]) != f.epic):
+        return False
+    return True
+
+
+def list_runs(storage, slug: str, f: RunFilter, *, limit: int, offset: int) -> list:
+    """Up to ``limit + 1`` runs (the ``list_page_response`` over-fetch), newest
+    first, after skipping ``offset`` matches. Stops reading as soon as the page
+    is full; reading more than ``MAX_RUNS_READ`` runs first is a 422."""
+    want = offset + limit + 1
+    filtered = f.agent is not None or f.model is not None or f.epic is not None
+    chunk = CHUNK if filtered else max(1, min(CHUNK, want))
+    matched, read = [], 0
+    for rows in storage.iter_agent_runs(slug, task_id=f.task, start=f.start, end=f.end,
+                                        chunk=chunk):
+        epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in rows])
+                 if f.epic is not None else {})
+        for run in rows:
+            read += 1
+            if read > MAX_RUNS_READ:
+                raise _too_many()
+            if _accepts(f, run, epics):
+                matched.append(run)
+                if len(matched) >= want:
+                    return matched[offset:]
+    return matched[offset:]
+
+
+def human_view(human: dict | None) -> dict | None:
+    """The human-prompt COUNTS a reader sees (never the prompt ids)."""
+    if human is None:
+        return None
+    return {"prompt_count": human.get("prompt_count"),
+            "marked_corrections": len(human.get("correction_prompt_ids") or ()),
+            "interrupts": human.get("interrupts"),
+            "tool_denials": human.get("tool_denials")}
+
+
+def run_view(run: dict, *, book: "MP.PriceBook | None", detail: bool = False) -> dict:
+    """The dict ``AgentRunOut``/``AgentRunDetailOut`` dump. ``book`` is None
+    unless the response may carry money; then ``cost`` is the run priced at its
+    ``started_at``. The money-marked keys are present here and stripped by the
+    schema for a reader without billing."""
+    out = {k: run.get(k) for k in (
+        "run_id", "task_id", "task_missing", "parent_run_id", "parent_missing",
+        "chain_run_id", "chain_step", "agent_label", "binding_source", "status",
+        "source", "seq", "started_at", "ended_at", "last_activity_at",
+        "wall_seconds", "active_seconds", "shared_prompts", "errors",
+        # money-marked (billing only):
+        "agent_sub", "human_wait_seconds", "usage", "producer_cost", "prompt")}
+    out["models"] = run_models(run)
+    out["human"] = human_view(run.get("human"))
+    if book is not None:
+        out["cost"] = book.price_usage(run.get("usage") or {}, run["started_at"])
+    if detail:
+        out["events"] = run.get("events") or []
+        out["producer"] = run.get("producer")
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# CCPLUGIN-13: the summary.
+# --------------------------------------------------------------------------- #
+@dataclass
+class _Acc:
+    runs: int = 0
+    wall: int = 0
+    active: int = 0
+    human_wait: int = 0
+    prompts: set = field(default_factory=set)
+    marked: set = field(default_factory=set)
+    interrupts: int = 0
+    tool_denials: int = 0
+    tool_errors: int = 0
+    errors: dict = field(default_factory=lambda: dict.fromkeys(ERROR_COUNTERS, 0))
+    models: set = field(default_factory=set)
+    tokens: dict = field(default_factory=dict)
+    exact: dict = field(default_factory=dict)
+    unpriced: set = field(default_factory=set)
+
+    def add(self, run: dict, classes: list, costs: dict) -> None:
+        """Add one run. ``classes``: the usage keys this row counts (all of
+        them, or one model's for ``group_by=model``); ``costs``: the run's
+        ``{class: (currency, exact) | None}``, None when not priced at all."""
+        self.runs += 1
+        self.wall += int(run.get("wall_seconds") or 0)
+        self.active += int(run.get("active_seconds") or 0)
+        self.human_wait += int(run.get("human_wait_seconds") or 0)
+        human = run.get("human") or {}
+        self.prompts.update(human.get("prompt_ids") or ())
+        self.marked.update(human.get("correction_prompt_ids") or ())
+        self.interrupts += int(human.get("interrupts") or 0)
+        self.tool_denials += int(human.get("tool_denials") or 0)
+        errs = run.get("errors") or {}
+        self.tool_errors += sum(int(v or 0) for v in (errs.get("tool_errors") or {}).values())
+        for k in ERROR_COUNTERS:
+            self.errors[k] += int(errs.get(k) or 0)
+        usage = run.get("usage") or {}
+        for cls in classes:
+            m = model_of(cls)
+            self.models.add(m)
+            tot = self.tokens.setdefault(m, dict.fromkeys(USAGE_COUNTS, 0))
+            for k in USAGE_COUNTS:
+                tot[k] += int((usage.get(cls) or {}).get(k) or 0)
+            if costs is not None:
+                priced = costs.get(cls)
+                if priced is None:
+                    self.unpriced.add(cls)
+                else:
+                    cur, exact = priced
+                    self.exact[cur] = self.exact.get(cur, 0) + exact
+
+    def out(self, *, priced: bool) -> dict:
+        body = {
+            "runs": self.runs, "wall_seconds": self.wall, "active_seconds": self.active,
+            "human_prompts": len(self.prompts), "marked_corrections": len(self.marked),
+            "interrupts": self.interrupts, "tool_denials": self.tool_denials,
+            "errors": {"tool_errors": self.tool_errors, **self.errors},
+            "models": sorted(self.models),
+            # money-marked (billing only):
+            "human_wait_seconds": self.human_wait,
+            "tokens": {m: self.tokens[m] for m in sorted(self.tokens)},
+        }
+        if priced:
+            body["cost"] = {"costs": MP.round_exact(self.exact),
+                            "unpriced": sorted(self.unpriced)}
+        return body
+
+
+def _run_costs(run: dict, book) -> dict | None:
+    if book is None:
+        return None
+    out = {}
+    for cls, counts in (run.get("usage") or {}).items():
+        row = book.at(cls, run["started_at"])
+        exact = MP.class_cost_exact(counts, row)
+        out[cls] = None if exact is None else (row.currency, exact)
+    return out
+
+
+def _keys(group_by: str, run: dict, epics: dict) -> list:
+    """``[(key, classes)]``: the rows a run counts in, with the usage keys each
+    counts. A run with no group value is in the ``None`` (unattributed) row."""
+    classes = sorted(run.get("usage") or {})
+    if group_by == GROUP_TASK:
+        return [(run.get("task_id"), classes)]
+    if group_by == GROUP_EPIC:
+        tid = run.get("task_id")
+        return [(epics.get(tid) if tid else None, classes)]
+    if group_by == GROUP_AGENT:
+        return [(run.get("agent_label"), classes)]
+    if group_by == GROUP_DAY:
+        return [(run["started_at"].date().isoformat(), classes)]
+    by_model: dict = {}
+    for c in classes:
+        by_model.setdefault(model_of(c), []).append(c)
+    return [(m, cs) for m, cs in sorted(by_model.items())] or [(None, [])]
+
+
+def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=None) -> dict:
+    """The summary body (``AgentRunSummaryOut``). Reads the range newest first
+    with the summary projection, at most ``MAX_RUNS_READ`` runs (else 422),
+    then one task -> epic map for ``group_by=epic``. Human prompts are DISTINCT
+    prompt ids per row, so parallel runs never multiply one prompt. With
+    ``group_by=model`` a run counts in every model row it used (its durations
+    in each), so model rows do not add up to the totals; every other grouping
+    partitions the runs. ``totals`` count each run once."""
+    runs: list = []
+    for rows in storage.iter_agent_runs(slug, start=start, end=end, chunk=SUMMARY_CHUNK,
+                                        summary=True):
+        runs.extend(rows)
+        if len(runs) > MAX_RUNS_READ:
+            raise _too_many()
+    epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in runs])
+             if group_by == GROUP_EPIC else {})
+    groups: dict = {}
+    totals = _Acc()
+    for run in runs:
+        costs = _run_costs(run, book)
+        for key, classes in _keys(group_by, run, epics):
+            groups.setdefault(key, _Acc()).add(run, classes, costs)
+        totals.add(run, sorted(run.get("usage") or {}), costs)
+    priced = book is not None
+    order = sorted(groups, key=lambda k: (k is None, k or ""))
+    return {
+        "group_by": group_by, "start": start, "end": end, "runs_read": len(runs),
+        "rows": [{"key": k, **groups[k].out(priced=priced)} for k in order],
+        "totals": totals.out(priced=priced),
+    }

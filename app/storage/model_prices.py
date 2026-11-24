@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import re
 import uuid
@@ -105,6 +106,38 @@ def _half_even(num: int, den: int) -> int:
     return q
 
 
+def class_cost_exact(counts: dict, row):
+    """The exact cost of one price class's counts under ``row``, in minor units
+    x 10^6 (no rounding), or None when ``row`` is None or does not price a
+    nonzero count (UNPRICED, never 0)."""
+    if row is None:
+        return None
+    counts = counts or {}
+    acc = 0
+    for k in TOKEN_KEYS:
+        n = int(counts.get(k) or 0)
+        if n:
+            if k not in row.per_mtok_minor:
+                return None
+            acc += n * int(row.per_mtok_minor[k])
+    for pk, ck in REQUEST_KEYS.items():
+        n = int(counts.get(ck) or 0)
+        if n:
+            if pk not in row.per_request_minor:
+                return None
+            acc += n * int(row.per_request_minor[pk]) * 10 ** 6
+    return acc
+
+
+#: The scale of ``class_cost_exact`` (minor units x 10^6).
+EXACT_SCALE = 10 ** 6
+
+
+def round_exact(totals: dict) -> dict:
+    """``{currency: exact}`` -> ``{currency: minor}``, half-even, once each."""
+    return {c: _half_even(v, EXACT_SCALE) for c, v in sorted(totals.items())}
+
+
 def price_usage(usage: dict, price_at) -> dict:
     """Price one run's ``usage`` (price class -> counts). ``price_at(cls)`` returns
     the row in force at the run's ``started_at`` (or None).
@@ -116,33 +149,40 @@ def price_usage(usage: dict, price_at) -> dict:
     totals: dict[str, int] = {}  # currency -> sum in minor x 10^6
     unpriced = []
     for cls in sorted(usage or {}):
-        counts = usage[cls] or {}
         row = price_at(cls)
-        if row is None:
-            unpriced.append(cls)
-            continue
-        acc, missing = 0, False
-        for k in TOKEN_KEYS:
-            n = int(counts.get(k) or 0)
-            if n:
-                if k not in row.per_mtok_minor:
-                    missing = True
-                    break
-                acc += n * int(row.per_mtok_minor[k])
-        if not missing:
-            for pk, ck in REQUEST_KEYS.items():
-                n = int(counts.get(ck) or 0)
-                if n:
-                    if pk not in row.per_request_minor:
-                        missing = True
-                        break
-                    acc += n * int(row.per_request_minor[pk]) * 10 ** 6
-        if missing:
+        acc = class_cost_exact(usage[cls], row)
+        if acc is None:
             unpriced.append(cls)
             continue
         totals[row.currency] = totals.get(row.currency, 0) + acc
-    return {"costs": {c: _half_even(v, 10 ** 6) for c, v in sorted(totals.items())},
-            "unpriced": unpriced}
+    return {"costs": round_exact(totals), "unpriced": unpriced}
+
+
+class PriceBook:
+    """The whole price table, read ONCE (``list_model_prices``) and answered in
+    memory: ``at(price_class, when)`` is exactly ``newest(rows, price_class,
+    when)`` -- the latest ``effective_from <= when``, ties broken by the latest
+    ``created_at`` then ``public_id`` (``sort_key``) -- by a bisect per class.
+
+    So pricing N runs costs one storage call, not one per run per class
+    (CCPLUGIN-13 prerequisite from the TELEM-3 performance gate)."""
+
+    def __init__(self, rows):
+        by_class: dict = {}
+        for r in sorted(rows, key=sort_key):
+            by_class.setdefault(r.price_class, []).append(r)
+        self._rows = by_class
+        self._effs = {c: [r.effective_from for r in rs] for c, rs in by_class.items()}
+
+    def at(self, price_class: str, when: datetime):
+        effs = self._effs.get(price_class)
+        if not effs:
+            return None
+        i = bisect.bisect_right(effs, when)
+        return self._rows[price_class][i - 1] if i else None
+
+    def price_usage(self, usage: dict, when: datetime) -> dict:
+        return price_usage(usage, lambda cls: self.at(cls, when))
 
 
 def require_created_by(v) -> str:

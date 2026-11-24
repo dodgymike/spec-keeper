@@ -224,6 +224,11 @@ def canonical_json(v):
     return None if v is None else json.dumps(v, sort_keys=True, separators=(",", ":"))
 
 
+#: The fields a ``summary=True`` run read leaves out (CCPLUGIN-13): the
+#: aggregation never reads them, and ``events`` is the bulk of a run item.
+SUMMARY_OMIT = ("events", "producer", "prompt", "producer_cost")
+
+
 _TS_FIELDS = ("started_at", "first_received_at", "last_received_at", "ended_at",
               "last_activity_at")
 

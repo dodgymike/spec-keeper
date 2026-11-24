@@ -1010,6 +1010,36 @@ def require_agent_writer(slug: str) -> str:
     return str(sub)
 
 
+#: CCPLUGIN-12: the fixed 403 of an agent (or a shared API key) on a run READ.
+RUN_READ_HUMANS_ONLY = ("Agent-run reads are for people on the project. An agent reads "
+                        "its own run with GET .../agent-runs/{run_id}/ack.")
+
+
+def require_run_reader(slug: str) -> None:
+    """CCPLUGIN-12/13 (H-P3): the ONE gate of the agent-run list, detail and
+    summary. In this order:
+
+    1. auth-open local mode: allowed;
+    2. ``require_project_perm(slug, "read")`` (401/403, the non-member 404; a
+       client token already got the confinement 404: no ``agent-runs`` route
+       is on ``CLIENT_ALLOWED_ENDPOINTS``);
+    3. a client (unreachable after 2; fail closed): the confinement 404;
+    4. not a verified HUMAN (an agent, shared ``API_KEYS`` mode): 403. Agents
+       read only their own run's ``{seq, status}`` (``.../ack``, gated by
+       ``require_agent_writer``), never others' runs (§7.4).
+
+    What a reader sees inside is the ``money_field`` strip: tokens, cost and
+    prompt data only with billing on ``slug`` (``response_may_carry_money``)."""
+    cfg = current_app.config
+    if _auth_is_open(cfg):
+        return
+    require_project_perm(slug, _PERM_READ)
+    if caller_is_client():
+        _client_not_found()
+    if not caller_is_human():
+        abort(403, message=RUN_READ_HUMANS_ONLY)
+
+
 def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
     """Route gate for every money, rate and time-entry route (ACCESS-4/ACCESS-11).
 

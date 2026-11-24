@@ -3789,6 +3789,151 @@ class AgentRunBatchOut(Schema):
 
 
 # --------------------------------------------------------------------------- #
+# CCPLUGIN-12/13: agent-run READS (H-P3; CC_PLUGIN_DEEPDIVE.md §7.4). Readers are
+# human project members (``helpers.require_run_reader``). Durations, counts,
+# models and errors go to every reader; tokens, cost, producer cost, the prompt
+# hash/length, human-wait time and the run owner are ``money_field``s: ABSENT,
+# not null, without billing on the URL's project. Never prompt ids or text.
+# --------------------------------------------------------------------------- #
+_RUN_MODEL = validate.Regexp(r"\A[A-Za-z0-9._:@/-]{1,100}\Z",
+                             error="Must be a model id (the part of a price class before '|').")
+
+
+class _RunRangeQuery(Schema):
+    start = _ts(data_key="from", metadata={
+        "description": "Runs that STARTED at or after this instant (ISO 8601 with an offset)."})
+    end = _ts(data_key="to", metadata={
+        "description": "Runs that started BEFORE this instant."})
+
+    @validates_schema
+    def _ordered(self, data, **kwargs):
+        if data.get("start") and data.get("end") and data["start"] >= data["end"]:
+            raise ValidationError("'from' must be before 'to'.", "from")
+
+
+class AgentRunQuery(_RunRangeQuery):
+    task = fields.Str(validate=_canonical_uuid, metadata={
+        "description": "Only the runs bound to this task (its FULL public_id)."})
+    epic = fields.Str(validate=validate.Length(min=1, max=200), metadata={
+        "description": "Only the runs whose task is in this epic NOW (its key)."})
+    agent = fields.Str(validate=_RUN_SLUG, metadata={"description": "Only this agent_label."})
+    model = fields.Str(validate=_RUN_MODEL, metadata={
+        "description": "Only runs that used this model id."})
+    limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=100_000))
+
+
+class AgentRunSummaryQuery(_RunRangeQuery):
+    group_by = fields.Str(required=True, validate=validate.OneOf(
+        ["task", "epic", "agent", "model", "day"]), metadata={
+        "description": "task | epic (the task's epic now) | agent (agent_label) | model | "
+                       "day (UTC date of started_at)."})
+
+
+class AgentRunHumanOut(Schema):
+    prompt_count = fields.Int(dump_only=True, allow_none=True, metadata={
+        "description": "Human prompts while this run was open (during the task, not "
+                       "necessarily about it)."})
+    marked_corrections = fields.Int(dump_only=True, metadata={
+        "description": "Prompts marked with /spec-keeper:correction."})
+    interrupts = fields.Int(dump_only=True, allow_none=True)
+    tool_denials = fields.Int(dump_only=True, allow_none=True)
+
+
+class AgentRunCostOut(BillingGatedSchema):
+    """Only ever nested under a money-marked ``cost``; marked again here so the
+    strip also acts if it is ever nested elsewhere."""
+    costs = money_field(fields.Dict(keys=fields.Str(), values=fields.Int(), dump_only=True, metadata={
+        "description": "Integer minor units per ISO 4217 currency, priced at the run's "
+                       "started_at from the model price table; currencies never mix."}))
+    unpriced = money_field(fields.List(fields.Str(), dump_only=True, metadata={
+        "description": "Price classes with no price in force: NOT priced at 0."}))
+
+
+class AgentRunOut(BillingGatedSchema):
+    """One run as a reader sees it. Money-marked keys need billing."""
+    run_id = fields.Str(dump_only=True)
+    task_id = fields.Str(dump_only=True, allow_none=True)
+    task_missing = fields.Bool(dump_only=True, metadata={
+        "description": "The task did not exist when the run was first written: never billable."})
+    parent_run_id = fields.Str(dump_only=True, allow_none=True)
+    parent_missing = fields.Bool(dump_only=True)
+    chain_run_id = fields.Str(dump_only=True, allow_none=True)
+    chain_step = fields.Str(dump_only=True, allow_none=True)
+    agent_label = fields.Str(dump_only=True, allow_none=True, metadata={
+        "description": "Asserted by the producer, not verified (one principal per session)."})
+    binding_source = fields.Str(dump_only=True, allow_none=True)
+    status = fields.Str(dump_only=True)
+    source = fields.Str(dump_only=True, metadata={"description": "producer | reaped"})
+    seq = fields.Int(dump_only=True)
+    started_at = fields.DateTime(dump_only=True)
+    ended_at = fields.DateTime(dump_only=True, allow_none=True)
+    last_activity_at = fields.DateTime(dump_only=True, allow_none=True)
+    wall_seconds = fields.Int(dump_only=True, allow_none=True)
+    active_seconds = fields.Int(dump_only=True, allow_none=True)
+    shared_prompts = fields.Bool(dump_only=True, allow_none=True)
+    models = fields.List(fields.Str(), dump_only=True)
+    human = fields.Nested(AgentRunHumanOut, dump_only=True, allow_none=True)
+    errors = fields.Dict(dump_only=True, allow_none=True, metadata={
+        "description": "Counts and codes only (tool_errors by tool, api_errors, refusals, "
+                       "test_failures, hook_errors, spool_dropped, gate_rounds)."})
+    agent_sub = money_field(fields.Str(dump_only=True, metadata={
+        "description": "The verified principal that wrote the run. Billing only."}))
+    human_wait_seconds = money_field(fields.Int(dump_only=True, allow_none=True, metadata={
+        "description": "Time the run waited on a person. Billing only."}))
+    usage = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Token counts per price class. Billing only."}))
+    producer_cost = money_field(fields.Dict(dump_only=True, allow_none=True, metadata={
+        "description": "The producer's own estimate (informational, never billing). Billing only."}))
+    prompt = money_field(fields.Dict(dump_only=True, allow_none=True, metadata={
+        "description": "The prompt's sha256, length and redaction count. Billing only."}))
+    cost = money_field(fields.Nested(AgentRunCostOut, dump_only=True, metadata={
+        "description": "Server-priced cost. Billing only."}))
+
+
+class AgentRunDetailOut(AgentRunOut):
+    events = fields.List(fields.Dict(), dump_only=True)
+    producer = fields.Dict(dump_only=True, allow_none=True)
+
+
+class AgentRunAckOut(Schema):
+    """O-T4: the producer's read-back of its OWN run. Never tokens or money."""
+    run_id = fields.Str(dump_only=True)
+    seq = fields.Int(dump_only=True)
+    status = fields.Str(dump_only=True)
+
+
+class AgentRunSummaryRowOut(BillingGatedSchema):
+    key = fields.Str(dump_only=True, allow_none=True, metadata={
+        "description": "The group value; null is the unattributed row (no task, no epic, "
+                       "no agent_label, or no usage). Absent on totals."})
+    runs = fields.Int(dump_only=True)
+    wall_seconds = fields.Int(dump_only=True)
+    active_seconds = fields.Int(dump_only=True)
+    human_prompts = fields.Int(dump_only=True, metadata={
+        "description": "DISTINCT human prompt ids (human corrections, H-P2), so parallel "
+                       "runs never count one prompt twice."})
+    marked_corrections = fields.Int(dump_only=True)
+    interrupts = fields.Int(dump_only=True)
+    tool_denials = fields.Int(dump_only=True)
+    errors = fields.Dict(keys=fields.Str(), values=fields.Int(), dump_only=True)
+    models = fields.List(fields.Str(), dump_only=True)
+    human_wait_seconds = money_field(fields.Int(dump_only=True))
+    tokens = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Summed counts per model. Billing only."}))
+    cost = money_field(fields.Nested(AgentRunCostOut, dump_only=True))
+
+
+class AgentRunSummaryOut(Schema):
+    group_by = fields.Str(dump_only=True)
+    start = fields.DateTime(dump_only=True, allow_none=True, data_key="from")
+    end = fields.DateTime(dump_only=True, allow_none=True, data_key="to")
+    runs_read = fields.Int(dump_only=True)
+    rows = fields.List(fields.Nested(AgentRunSummaryRowOut), dump_only=True)
+    totals = fields.Nested(AgentRunSummaryRowOut, dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
 # TELEM-3: model prices (global, insert-only, effective-dated). Billing-gated
 # read only; written by the operator CLI. Amounts are money: absent, not null,
 # for a caller without billing on the URL's project.

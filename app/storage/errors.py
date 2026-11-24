@@ -285,6 +285,14 @@ class ReportTooLarge(InvalidInput):
     code = "report_too_large"
 
 
+class RunReadTooLarge(ReportTooLarge):
+    """CCPLUGIN-12/13: an agent-run list or summary would read more than
+    ``telemetry.MAX_RUNS_READ`` runs (-> 422 ``code=too_many_runs`` through the
+    ``ReportTooLarge`` handler). Never a partial result: narrow the range."""
+
+    code = "too_many_runs"
+
+
 class NotPermitted(StorageError):
     """TIME-3: the actor may not perform this operation at all (-> 403), e.g. an
     agent starting a timer (H10). The message is safe to return verbatim."""

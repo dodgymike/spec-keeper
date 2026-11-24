@@ -545,10 +545,13 @@ _NON_MONEY_BLUEPRINTS = frozenset({
     "admin", "agents", "api-docs", "chains", "clients", "enroll", "epics", "health",
     "jira_config", "jira_sync_retry", "locks", "log", "me", "members", "ports",
     "projects", "reservations", "signup", "tasks",
-    # "telemetry" (TELEM-2): agent-run INGESTION, agents only. Its one response,
-    # AgentRunWriteOut, is {run_id, seq, status, applied, prompt_stored}: no
-    # amount, token count or duration is ever dumped. The read routes that will
-    # serve tokens and cost (CCPLUGIN-12/13) must mark them money_field.
+    # "telemetry" (TELEM-2): agent-run INGESTION, agents only. Its write
+    # response, AgentRunWriteOut, is {run_id, seq, status, applied,
+    # prompt_stored}. CCPLUGIN-12/13 added the reads (human project members,
+    # helpers.require_run_reader); every token count, cost, prompt datum,
+    # human-wait time and run owner they serve is a money_field on a
+    # BillingGatedSchema (AgentRunOut, AgentRunSummaryRowOut, AgentRunCostOut),
+    # so the strip, not the route, keeps money from a reader without billing.
     "telemetry",
     # "milestones", "sprints" (SPRINT-4): plan entities (keys, names, dates, state).
     # No amount, rate or per-person time; progress counts (SPRINT-10) are task
@@ -838,6 +841,8 @@ def test_export_and_change_feeds_carry_no_membership_or_billing(app_on, h):
 #: Words that mark a field as money or per-person time, beyond the route words.
 _MONEY_FIELD_WORDS = helpers.MONEY_PATH_SEGMENTS | {
     "minutes", "minute", "duration", "durations", "seconds", "elapsed", "spent",
+    # CCPLUGIN-12 (from the TELEM-2 security gate): a producer's ``usd_micros``.
+    "usd", "micros",
 }
 
 #: ``Schema.field`` names that match a money word and are NOT money-marked, each
@@ -883,6 +888,16 @@ _FIELD_ALLOW_LIST = {
     # money_field (DECISIONS.md, TELEM-1 "Visibility").
     "AgentRunIn.wall_seconds", "AgentRunIn.active_seconds",
     "AgentRunIn.human_wait_seconds", "AgentRunIn.producer_cost",
+    "AgentRunProducerCostIn.usd_micros",
+    # CCPLUGIN-12/13 (H-P3): an agent RUN's wall and active time, which every
+    # human project reader sees (the route gate admits no agent and no client).
+    # They are an agent's time, not a person's. The person-shaped figure, the
+    # time a run waited on a human (``human_wait_seconds``), is a money_field on
+    # every read schema, as are tokens, cost, producer cost, prompt data and the
+    # run owner (tests/test_agent_runs_read.py).
+    "AgentRunOut.wall_seconds", "AgentRunOut.active_seconds",
+    "AgentRunDetailOut.wall_seconds", "AgentRunDetailOut.active_seconds",
+    "AgentRunSummaryRowOut.wall_seconds", "AgentRunSummaryRowOut.active_seconds",
     # TELEM-3: a price CLASS is the key '<model>|<speed>|<tier>|<context>', not
     # an amount (the amounts and currency on ModelPriceOut are money_fields).
     # ModelPriceQuery.price_class is the filter of the money-guarded route.
