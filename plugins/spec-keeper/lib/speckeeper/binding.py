@@ -246,8 +246,10 @@ def _resumed_needed(s) -> bool:
     """True when a seen context has stopped and no hook has marked it active since its last stop."""
     stops = s.get("stops") if isinstance(s, dict) and isinstance(s.get("stops"), list) else []
     last = max((t for t in stops if _ts_ok(t)), default=None)
-    r = s.get("resumed")
-    return last is not None and not (_ts_ok(r) and r > last)
+    rs = [t for t in (s.get("resumes") if isinstance(s.get("resumes"), list) else []) if _ts_ok(t)]
+    if _ts_ok(s.get("resumed")):
+        rs.append(s["resumed"])
+    return last is not None and not any(r > last for r in rs)
 
 
 def _valid_binding(b) -> bool:
@@ -381,7 +383,7 @@ class Bindings:
             return touched
 
     def adopt(self, context: str, agent_type: str | None, at: float | None = None,
-              parent: str = MAIN, note_active: bool = False, start: bool = True) -> list[dict]:
+              parent: str = MAIN, note_active: bool = False, start: bool = True, first=None) -> list[dict]:
         """``context`` is seen. At its FIRST sighting only, a context of ``agent_type`` with no binding of its own
         (open or closed) adopts the waiting binding for that agent, if exactly ONE is waiting and it was made
         before this sighting. Later sightings never adopt (a worker that finished its task must not take a claim
@@ -403,6 +405,10 @@ class Bindings:
             # "start": this sighting is the subagent's SubagentStart, so nothing of it came before ``at``; a later first
             # sighting (a PostToolUse) is not, and the metric hooks never clip a lifetime to it (CCPLUGIN-9)
             seen[context] = {"at": at, "parent": parent, "agent": agent_type, "start": bool(start)}
+            if not start:  # a late first sighting: the subagent's first row bounds its start instead (CCPLUGIN-9)
+                f = first() if callable(first) else first
+                if _ts_ok(f):
+                    seen[context]["first"] = float(f)
             waiting = [b for b in bs if b["context"] == AWAITING and b["unbound_at"] is None
                        and b.get("agent") == agent_type and b["bound_at"] <= at]
             if agent_type is None or any(b["context"] == context for b in bs) or len(waiting) != 1:
@@ -510,25 +516,42 @@ class Bindings:
             d = self._load(may_reset=True)
             s = d.get("seen", {}).get(context)
             if isinstance(s, dict) and _resumed_needed(s):
-                s["resumed"] = at
+                rs = [t for t in s.get("resumes", []) if _ts_ok(t)] if isinstance(s.get("resumes"), list) else []
+                s["resumes"] = (rs + [at])[-MAX_STOPS:]  # one per stop: the start of that segment's work is bounded by it
                 self._save(d)
 
-    def mark_stopped(self, context: str, at: float | None = None) -> None:
+    def mark_stopped(self, context: str, at: float | None = None, first=None) -> None:
         """At SubagentStop (CCPLUGIN-9): append when ``context`` stopped to ``seen[context]["stops"]``, so its runs end
         there instead of staying open while the session lives, and a RESUMED subagent's later work is a new segment
-        (a new child run), never lost. A context never seen gets ``at: None`` (its start is unknown, so no time of
-        its own is clipped away) and can never adopt a claim: it has finished."""
+        (a new child run), never lost. A context never seen gets ``at: None``, ``start: False`` and, when known,
+        ``first`` (its first row's time), and can never adopt a claim: it has finished. Past ``MAX_STOPS`` the oldest
+        stops are folded into ``folded`` (how many) and ``fold_at`` (the newest folded), so segment numbers, and the
+        run ids made from them, never shift (reviewer gate)."""
         from speckeeper.fsutil import locked
         if context in (MAIN, AWAITING, SESSION):
             return
         at = time.time() if at is None else float(at)
         with locked(self.path):
             d = self._load(may_reset=True)
-            s = d.setdefault("seen", {}).setdefault(context, {"at": None, "parent": MAIN, "agent": None})
+            seen = d.setdefault("seen", {})
+            if context not in seen:
+                seen[context] = {"at": None, "parent": MAIN, "agent": None, "start": False}
+                f = first() if callable(first) else first
+                if _ts_ok(f):
+                    seen[context]["first"] = float(f)
+            s = seen[context]
             stops = [t for t in s.get("stops", []) if _ts_ok(t)] if isinstance(s.get("stops"), list) else []
             if not stops or at > stops[-1]:
                 stops.append(at)
-            s["stops"] = stops[-MAX_STOPS:]
+            over = len(stops) - MAX_STOPS
+            if over > 0:
+                folded = s.get("folded", 0) if isinstance(s.get("folded"), int) and not isinstance(
+                    s.get("folded"), bool) else 0
+                s["folded"], s["fold_at"] = folded + over, stops[over - 1]
+                stops = stops[over:]
+                if isinstance(s.get("resumes"), list):
+                    s["resumes"] = [t for t in s["resumes"] if _ts_ok(t) and t > s["fold_at"]]
+            s["stops"] = stops
             self._save(d)
 
     def snapshot(self) -> dict:

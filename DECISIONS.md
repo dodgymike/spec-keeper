@@ -6449,8 +6449,12 @@ project. Existing settings migrate so nothing visible changes.
   binding closes (a binding of the subagent's own in between only cuts a gap), so later human prompts in main no
   longer change it, and a RESUMED subagent's later work is a new child run, never lost into a frozen one. The open
   segment after the last stop exists only once a hook saw the subagent active again (`seen[ctx]["resumed"]`).
-  Only a SubagentStart sighting bounds a lifetime's start; a first sighting at a tool call or at the stop does not,
-  so a missed SubagentStart loses nothing. A file the parser has not reached yet is never taken for an empty one.
+  Every segment start is BOUNDED, never open-ended (an open start overlapped every parent binding and made planning
+  quadratic): the first segment starts at the SubagentStart sighting, or for a late first sighting at the subagent's
+  first row (read once, `seen.first`), else an hour before; a segment after a stop starts no earlier than 30 minutes
+  before the hook that saw the resume (`seen.resumes`), or, for a resume no hook saw, 6 hours before its own stop.
+  Accepted limit: a resumed subagent that works longer than those lookbacks before its first hook loses the earlier
+  rows. Past 64 stops the oldest fold into `folded`/`fold_at`, so segment numbers (and run ids) never shift. A file the parser has not reached yet is never taken for an empty one.
   Planning uses a sweep line and bisection over the overlapping parent bindings: 2,000 bindings plan well under
   0.3 s (the first cut was quadratic: 200 bindings took 3.3 s). A child's status is `aborted` only when the binding
   that closed AT its end was aborted.

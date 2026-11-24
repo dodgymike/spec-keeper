@@ -181,7 +181,7 @@ def on_post_tool_use(payload: dict, cfg) -> None:
     if ctx != binding.MAIN:
         # adopts only at this context's first sighting (normally SubagentStart got it); a stopped subagent seen again
         # is marked resumed, so its later work opens a new segment (CCPLUGIN-9)
-        touched += store.adopt(ctx, ctype, note_active=True, start=False)
+        touched += store.adopt(ctx, ctype, note_active=True, start=False, first=_first_row(payload, sid, ctx))
     for n in binding.find_nonces(payload):
         rec = binding.claim_intent(d, n, sid)  # another session's intent is left pending, never consumed here
         if rec is None or rec.get("session") not in (None, sid):
@@ -246,8 +246,18 @@ def on_subagent_stop(payload: dict, cfg) -> None:
         log("SubagentStop", "transcript-path")  # not this session's file for agent_id: summarised by its listing
     # its runs end here (not at SessionEnd), so later prompts in main no longer change them. It never ADOPTS a waiting
     # claim: a finished subagent must not take a claim meant for the next worker (reviewer gate P2-2)
-    binding.Bindings(data_dir(), sid).mark_stopped(ctx)
+    binding.Bindings(data_dir(), sid).mark_stopped(ctx, first=_first_row(payload, sid, ctx))
     _report(payload, cfg, sid, contexts={ctx}, ctx=ctx)
+
+
+def _first_row(payload: dict, sid: str, ctx: str):
+    """A callable giving the subagent transcript's first-row time: read only when a context is first seen late (a
+    missed SubagentStart), so the metric hooks can bound its start (reliability gate round 3)."""
+    def first():
+        from speckeeper import metrics
+        main = metrics.main_transcript(payload, sid)
+        return metrics.first_row_ts(metrics.context_file(main, ctx)) if main else None
+    return first
 
 
 def _report(payload: dict, cfg, sid: str, ctx: str | None = None, **kw) -> None:

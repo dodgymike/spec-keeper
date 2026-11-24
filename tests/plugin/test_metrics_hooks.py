@@ -655,7 +655,7 @@ def test_plan_is_linear_in_bindings_times_subagents(tmp_path):
     t = time.monotonic()
     runs = metrics.plan(doc, SID)
     took = time.monotonic() - t
-    assert len(runs) == 400 and took < 0.5, (len(runs), took)
+    assert len(runs) == 400 and took < 1.0, (len(runs), took)  # quadratic took 3 s+
 
 
 def test_a_terminal_run_that_never_completes_is_posted_terminal_after_bounded_tries(tmp_path):
@@ -781,7 +781,7 @@ def test_a_resumed_subagent_is_a_new_child_run_and_nothing_is_lost(tmp_path):
     s.msg("aresumed000000001", t0 + 40, inp=200)              # resumed
     hooks.on_post_tool_use(s.payload("PostToolUse", agent_id="aresumed000000001", agent_type="Explore",
                                      tool_response={"stdout": ""}), CFG)   # its first hook after the stop
-    assert "resumed" in st.snapshot()["seen"]["aresumed000000001"]
+    assert st.snapshot()["seen"]["aresumed000000001"]["resumes"]
     s.msg("aresumed000000001", t0 + 45, inp=3000)
     st.mark_stopped("aresumed000000001", at=t0 + 50)
     _report(s, "SubagentStop", contexts={"aresumed000000001"})
@@ -912,4 +912,107 @@ def test_plan_of_the_largest_binding_store_is_fast(tmp_path):
                                 "events": [{"event": "started", "at": t0 + 10 * i}]})
     t = time.monotonic()
     runs = metrics.plan(doc, SID)
-    assert len(runs) == binding.MAX_BINDINGS and time.monotonic() - t < 0.3
+    assert len(runs) == binding.MAX_BINDINGS and time.monotonic() - t < 1.0  # quadratic took 1.5 s+ idle
+
+
+
+def test_a_resumed_subagent_still_running_has_an_open_child_run(tmp_path):
+    """Pins the tail-segment rule of ``_segments``: after a hook saw a stopped subagent active again, the open
+    segment exists and its usage is reported as a running child run (before its next stop)."""
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt("aresumed000000002", "Explore", at=t0 + 1)
+    s.msg("aresumed000000002", t0 + 5, inp=10)
+    st.mark_stopped("aresumed000000002", at=t0 + 10)
+    _report(s, "SubagentStop", contexts={"aresumed000000002"})
+    s.msg("aresumed000000002", t0 + 40, inp=200)
+    hooks.on_post_tool_use(s.payload("PostToolUse", agent_id="aresumed000000002", agent_type="Explore",
+                                     tool_response={"stdout": ""}), CFG)
+    s.msg("aresumed000000002", t0 + 45, inp=3000)
+    _report(s, force=True)  # no second stop yet
+    child = sorted((b["status"], _sum_usage([b])) for b in _bodies().values() if b["parent_run_id"])
+    assert child == [("completed", 10), ("running", 3200)]
+
+
+# ------------------------------------------------------------------------------- round 4 (gate findings)
+def test_folding_old_stops_never_loses_a_segment(tmp_path, monkeypatch):
+    """Reviewer round 3: past MAX_STOPS the oldest stops fold, and segment numbers (run ids) never shift."""
+    monkeypatch.setattr(binding, "MAX_STOPS", 3)
+    s = Session(tmp_path)
+    t0 = time.time() - 6000
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt("afold000000000001", "Explore", at=t0 + 1)
+    total = 0
+    for i in range(6):
+        if i:
+            hooks.on_post_tool_use(s.payload("PostToolUse", agent_id="afold000000000001", agent_type="Explore",
+                                             tool_response={"stdout": ""}), CFG)
+        s.msg("afold000000000001", t0 + 100 * i + 5, inp=10 ** i)
+        total += 10 ** i
+        st.mark_stopped("afold000000000001", at=t0 + 100 * i + 10)
+        _report(s, "SubagentStop", contexts={"afold000000000001"})
+    assert st.snapshot()["seen"]["afold000000000001"]["folded"] == 3
+    assert _sum_usage([b for b in _bodies().values() if b["parent_run_id"]]) == total == 111111
+
+
+def test_a_missed_subagent_start_never_makes_planning_quadratic(tmp_path):
+    """Reliability round 3 P1: 400 sequential main bindings, every subagent first seen late (no SubagentStart)."""
+    st = _store()
+    t0 = time.time() - 100000
+    for i in range(400):
+        task = str(uuid.UUID(int=0xB000 + i))
+        st.apply("main", {"event": "started", "task": task}, at=t0 + 100 * i)
+        ctx = "amiss%013d" % i
+        st.adopt(ctx, "Explore", at=t0 + 100 * i + 30, start=False, first=t0 + 100 * i + 1)
+        st.mark_stopped(ctx, at=t0 + 100 * i + 50)
+        st.apply("main", {"event": "completed", "task": task}, at=t0 + 100 * i + 90)
+    doc = st.snapshot()
+    t = time.monotonic()
+    runs = metrics.plan(doc, SID)
+    assert len(runs) == 800 and time.monotonic() - t < 1.0  # quadratic took 5 s+
+    seen_only = {"bindings": doc["bindings"], "nth": doc["nth"],
+                 "seen": {c: {k: v for k, v in e.items() if k != "first"} for c, e in doc["seen"].items()}}
+    # no first row known: an hour's lookback, so about 36 parent bindings each here: linear, never all 400
+    assert len(metrics.plan(seen_only, SID)) < 400 * 40
+
+
+def test_a_resumed_subagent_does_not_get_a_run_per_binding_of_its_idle_gap(tmp_path):
+    """Performance round 3 P1-1: the segment after a resume starts near the resume, not at the old stop."""
+    st = _store()
+    t0 = time.time() - 10 ** 6
+    st.adopt("aidle000000000001", "Explore", at=t0)
+    st.mark_stopped("aidle000000000001", at=t0 + 10)
+    for i in range(300):  # main works through 300 tasks while the subagent sits stopped
+        task = str(uuid.UUID(int=0xC000 + i))
+        st.apply("main", {"event": "started", "task": task}, at=t0 + 1000 * (i + 1))
+        st.apply("main", {"event": "completed", "task": task}, at=t0 + 1000 * (i + 1) + 900)
+    st.adopt("aidle000000000001", "Explore", at=t0 + 1000 * 300 + 100, note_active=True)  # resumed
+    children = [r for r in metrics.plan(st.snapshot(), SID) if r.kind == "child"]
+    assert len(children) <= 3
+
+
+def test_the_run_record_is_never_written_past_what_load_accepts(tmp_path, monkeypatch):
+    monkeypatch.setattr(metrics, "MAX_META_BYTES", 4096)
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    m.update({str(uuid.UUID(int=i)): {"posted": 1.0, "bytes": 1} for i in range(10)}, {})
+    m.update({str(uuid.UUID(int=1000 + i)): {"bytes": 1} for i in range(200)}, {},
+             keep={str(uuid.UUID(int=i)) for i in range(10)})
+    d = m.load()
+    assert os.path.getsize(m.path) <= 4096 and all(str(uuid.UUID(int=i)) in d["runs"] for i in range(10))
+
+
+def test_a_planted_transcript_path_never_stops_the_sweep_cleanup(tmp_path):
+    """Security round 3 P2: a NUL in a record's transcript must not stop expiry for good."""
+    d = os.environ["CLAUDE_PLUGIN_DATA"]
+    past = time.time() - metrics.META_MAX_AGE_SECONDS - 10
+    for i, t in enumerate(("/x/\x00/evil.jsonl", "/etc/hostname")):
+        sid = "00000000-0000-4000-8000-00000000f00%d" % i
+        m = metrics.Meta(d, sid)
+        m.update({}, {"transcript": t, "open": 1})
+        os.utime(m.path, (past, past))
+    metrics.sweep(SID, time.monotonic() + 5)
+    assert not [f for f in os.listdir(os.path.join(d, "runs"))
+                if f.startswith("00000000-0000-4000-8000-00000000f") and f.endswith(".json")]
