@@ -436,6 +436,53 @@ class Bindings:
                 self._save(d)
             return n
 
+    def abort_open(self, at: float | None = None) -> int:
+        """At SessionEnd (CCPLUGIN-9): every open binding of a real context (main or a subagent) is closed with an
+        ``aborted`` event marked ``by: session-end``, so its run is posted as ``aborted``. Waiting and session-level
+        bindings are left to ``close_unadopted`` and the orphan sweep. A resumed session re-opens main's
+        (``reopen_aborted``)."""
+        from speckeeper.fsutil import locked
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            n = 0
+            for b in d["bindings"]:
+                if b["unbound_at"] is None and b["context"] not in (AWAITING, SESSION):
+                    b["unbound_at"] = at
+                    b["events"].append({"event": "aborted", "at": at, "by": "session-end"})
+                    n += 1
+            if n:
+                self._save(d)
+            return n
+
+    def reopen_aborted(self, at: float | None = None) -> int:
+        """At a ``resume`` SessionStart (CCPLUGIN-9): each main-context task whose LATEST binding was closed by
+        ``abort_open`` gets a NEW binding (the next ``nth``, so a new run id: the aborted run is frozen on the
+        server). Idempotent: a re-fired resume finds the task open and opens nothing."""
+        from speckeeper.fsutil import locked
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            bs = d["bindings"]
+            latest: dict[str, dict] = {}
+            for b in bs:
+                if b["context"] == MAIN:
+                    latest[b["task"]] = b  # bindings are appended in order: the last one wins
+            n = 0
+            for task, b in latest.items():
+                ev = b["events"][-1] if b["events"] else {}
+                if b["unbound_at"] is not None and ev.get("event") == "aborted" and ev.get("by") == "session-end":
+                    nb = self._open_binding(bs, MAIN, task, at, b["source"], b.get("agent"), d)
+                    nb["events"].append({"event": "started", "at": at, "by": "resume"})
+                    n += 1
+            if n:
+                self._save(d)
+            return n
+
+    def snapshot(self) -> dict:
+        """The whole store as last saved (``bindings``, ``seen``, ``nth``), read without the lock."""
+        return self._load()
+
     def counts(self) -> dict:
         """The durable ``"<context>|<task>" -> bindings opened`` counter (never trimmed)."""
         return dict(self._load().get("nth", {}))

@@ -6407,3 +6407,37 @@ project. Existing settings migrate so nothing visible changes.
   shard) raises `OSError` for that session until that one shard is deleted.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as a technical design choice delegated by the
   orchestrator. Gates: listed in `AGENT_LOG.md`.
+
+## 2026-11-24 — CCPLUGIN-9 (563ca0b3): what a metric-hook run summary counts, its seq, and how a run ends
+
+- **Context.** CCPLUGIN-9 wires the transcript parser (CCPLUGIN-3/27/28), the binder (CCPLUGIN-8) and the spool
+  (CCPLUGIN-10) into the `Stop`, `SubagentStop`, `SessionEnd`, `SessionStart`, `SubagentStart` and `PostToolUse` hooks
+  (`plugins/spec-keeper/lib/speckeeper/metrics.py`). Five choices go beyond the deep-dive's text.
+- **Runs are planned per context from the binding intervals.** Where exactly one of a context's own bindings is open,
+  its time goes to that binding's run; where two or more are open, to an unattributed run (`task_id` null) of that
+  context, one per stretch of overlap; where a subagent has none and main has exactly one, to a child run
+  (`parent_run_id`), whose id is `uuid5("<session>|<context>|child|<parent run_id>")`. Usage is counted in half-open
+  windows `[start, end)`, so a message sits in exactly one run and the runs of a session sum to its deduped total.
+  Every binding still gets a run (for its events) even when none of its time is its own.
+- **seq = 2 × (bytes of the run's own file consumed + human prompts counted + events sent + spool drops since the run
+  began) + 1 when terminal.** The deep-dive's `2 × bytes + terminal` alone would let a `blocked` event, or a human
+  prompt in main counted by a subagent run, change the body without raising `seq`; the spool and the server would then
+  keep the OLDER body. Each added term only grows and is read from persisted state, so `seq` stays monotonic and a
+  re-fired hook with nothing new rebuilds the identical body and `seq`. (`shared_prompts` is not sent, because no
+  monotonic term covers it; rollups count distinct `prompt_ids` anyway.)
+- **SessionEnd closes the bindings it aborts** (`Bindings.abort_open`, event `aborted`, `by: session-end`), so their
+  runs post `aborted`. A `resume` SessionStart binds main's aborted tasks again with the next `nth`
+  (`Bindings.reopen_aborted`): a NEW run, because a producer-aborted run is frozen on the server.
+- **A killed session is never ended by the plugin.** Each SessionStart re-parses up to two other sessions that still
+  have runs to report (from the transcript path and offsets their own hooks saved under `<data dir>/runs/`) and
+  posts what is new, non-terminally. The server's TELEM-3 reaper closes a run 12 hours after its last post as
+  `aborted` with `source=reaped`, a soft freeze that a later post from its owner reopens. That is the "long idle
+  threshold, reversible" that DECISIONS.md "2026-11-21 — CCPLUGIN-2" asks for. It is used instead of the first
+  CCPLUGIN-9 note's "mark them aborted when the transcript has gone quiet", because a producer `aborted` is a hard
+  freeze that a resumed session could never reopen.
+- **A terminal state is posted only when its file was read to the end** (`complete`). Until then the run is posted
+  open, without its terminal event, and every later hook of the session (and the next SessionStart's sweep) retries.
+  Once a terminal body is queued the run is never posted again, so it never draws a `409 run_frozen` that the
+  spool would count as a drop. A child run is closed by its parent binding closing, not by `SubagentStop`.
+- **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical design choices within H-P1…H-P11. Gates:
+  listed in `AGENT_LOG.md`.

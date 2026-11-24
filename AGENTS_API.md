@@ -1007,6 +1007,14 @@ curl -s -H 'Content-Type: application/json' \
 separate from the task lease above (it does not renew anything). Contract: `agent-run/1`. The read
 routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only write.
 
+*Producer: the spec-keeper Claude Code plugin (CCPLUGIN-9).* In a project that opts in with
+`.claude/speckeeper.json`, the plugin's hooks (task events, `Stop`, `SubagentStop`, `SessionEnd`) build these
+bodies and queue them for its detached sender, which posts them to `/agent-runs/batch`; an agent need not call this
+route itself. Its `seq` is `2 x (bytes of the run's transcript consumed + human prompts + events sent + spool
+drops) + 1` when the body is terminal, so it only grows and a re-fired hook resends an equal `seq` (a no-op). A run
+is posted terminal only once its transcript was read to the end, and `SessionEnd` posts runs still open as
+`aborted`. Details: `plugins/spec-keeper/README.md` → "The plugin skeleton" → "H-6".
+
 **Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared
 `API_KEYS` mode gets **403** (no per-principal identity to own a run), and auth-open local mode stores
 the owner `local`. The run's owner is the verified token's `sub`, never a body field; another
