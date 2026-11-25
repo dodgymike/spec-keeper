@@ -126,3 +126,19 @@ describe("SprintHeader backlog not created yet (reviewer P3-1)", () => {
     expect(h).toContain("Tasks in the backlog sprint. Tasks with no sprint appear under All tasks.");
   });
 });
+
+describe("SprintHeader SPRINT-22", () => {
+  it("offers Edit to a writer on an iteration, never on the backlog or to a reader", () => {
+    expect(render({ selected: "S3", onEdit: vi.fn() })).toContain('data-sprint-edit="S3"');
+    expect(render({ selected: "S3" })).not.toContain("Edit sprint");
+    expect(render({ selected: "backlog", onEdit: vi.fn() })).not.toContain("Edit sprint");
+  });
+  it("says another sprint is active before Start", () => {
+    const h = render({ selected: "S3", onStart: vi.fn() });
+    expect(h).toContain("S2 is active. Only one sprint can be active: close S2 before starting S3.");
+    expect(h).toContain("Start sprint");
+    expect(render({ selected: "S3" })).not.toContain("is active. Only one");
+    // Start is not the prominent choice while another sprint holds the slot.
+    expect(h).not.toContain("sprint-header__button--primary");
+  });
+});

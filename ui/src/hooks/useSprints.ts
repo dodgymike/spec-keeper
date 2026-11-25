@@ -39,12 +39,14 @@ export function useSprints(slug: string, reload: number): { choices: SprintChoic
  * Every sprint of the project, all states (SPRINT-18: the board's sprint
  * picker and header). `null` while the first load runs or after it failed
  * (`failed`); the last good list stays through a failed refetch. `replace`
- * swaps in one sprint the page just wrote (a start).
+ * swaps in one sprint the page just wrote (a start, an edit); `add` appends
+ * one it just created, only while the list is still `forSlug`'s (SPRINT-22).
  */
 export function useSprintList(slug: string, reload: number): {
   sprints: ReadonlyArray<Sprint> | null;
   failed: boolean;
   replace: (sprint: Sprint) => void;
+  add: (sprint: Sprint, forSlug: string) => void;
   reloadList: () => void;
 } {
   const [state, setState] = useState<{ slug: string; sprints: ReadonlyArray<Sprint> | null; failed: boolean }>({ slug, sprints: null, failed: false });
@@ -69,6 +71,17 @@ export function useSprintList(slug: string, reload: number): {
       ),
     [],
   );
+  // A late answer from another project's page never lands in this one's list.
+  const add = useCallback((sprint: Sprint, forSlug: string) => setState((prev) => withAddedSprint(prev, sprint, forSlug)), []);
   const reloadList = useCallback(() => setOwn((n) => n + 1), []);
-  return { sprints: state.slug === slug ? state.sprints : null, failed: state.slug === slug && state.failed, replace, reloadList };
+  return { sprints: state.slug === slug ? state.sprints : null, failed: state.slug === slug && state.failed, replace, add, reloadList };
+}
+
+/**
+ * SPRINT-22: `prev` with `sprint` appended, only when `prev` is still
+ * `forSlug`'s loaded list and lacks that key; otherwise `prev` unchanged.
+ */
+export function withAddedSprint<S extends { slug: string; sprints: ReadonlyArray<Sprint> | null }>(prev: S, sprint: Sprint, forSlug: string): S {
+  if (prev.slug !== forSlug || prev.sprints === null || prev.sprints.some((s) => s.key === sprint.key)) return prev;
+  return { ...prev, sprints: [...prev.sprints, sprint] };
 }

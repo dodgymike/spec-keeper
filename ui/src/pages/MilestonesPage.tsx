@@ -15,14 +15,41 @@
  * per milestone per page load (`ProgressReadLedger`), never on a timer and
  * not on Refresh. Everything from the server renders as React text (CSP: no
  * inline styles; the bars are native `<progress>`).
+ *
+ * SPRINT-22: a writer gets "New milestone" in the header and, on each card,
+ * Edit, Close/Reopen (a PATCH of `state`, confirmed first; 409
+ * `milestone_has_open_sprints` names the sprints in the way) and, on an open
+ * milestone, "New sprint" (that milestone preselected). After a create the page
+ * links to the sprint board, where Start lives. Readers see none of it; the
+ * server enforces every write.
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import { ApiError } from "../api/client";
-import { getMilestoneProgress, listMilestones, type Milestone, type MilestoneProgress } from "../api/milestones";
-import { listSprints, type Sprint } from "../api/sprints";
+import {
+  createMilestone,
+  getMilestone,
+  getMilestoneProgress,
+  listMilestones,
+  updateMilestone,
+  type Milestone,
+  type MilestoneProgress,
+} from "../api/milestones";
+import { createSprint, getSprint, listSprints, type Sprint } from "../api/sprints";
+import { useAuth } from "../auth/AuthContext";
+import { isWriterUser } from "../auth/session";
 import { Card } from "../components/Card";
+import { PlanFormDialog } from "../components/PlanFormDialog";
+import {
+  blockingSprints,
+  milestoneChoices,
+  milestoneSpec,
+  milestoneStateFailure,
+  sprintSpec,
+  startHint,
+  type MilestoneStateOutcome,
+} from "../lib/planForm";
 import { useDeltaRefresh } from "../hooks/useDeltaRefresh";
 import { formatRelativeTime } from "../hooks/useLiveRefresh";
 import { HYDRATE_TASK_LIMIT } from "../lib/deltaSync";
@@ -64,8 +91,15 @@ export function progressReadError(err: unknown): { message: string; retry: boole
   return { message: "Server count failed.", retry: true };
 }
 
+type PlanForm = { kind: "milestone"; item?: Milestone } | { kind: "sprint"; milestone: string };
+
 export function MilestonesPage() {
   const { slug = "" } = useParams<{ slug: string }>();
+  const { status: authStatus, user } = useAuth();
+  // A permission 403 makes this page read-only until you open another project.
+  const [forcedReadOnly, setForcedReadOnly] = useState(false);
+  useEffect(() => setForcedReadOnly(false), [slug]);
+  const canWrite = !forcedReadOnly && (authStatus === "disabled" || isWriterUser(user));
   const [searchParams] = useSearchParams();
   const rawSelected = searchParams.get("milestone");
   const selected = rawSelected !== null && KEY.test(rawSelected) ? rawSelected : null;
@@ -130,6 +164,72 @@ export function MilestonesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverKey, slug]);
 
+  // --- SPRINT-22: create / edit / close -----------------------------------------
+  const [form, setForm] = useState<PlanForm | null>(null);
+  const [said, setSaid] = useState("");
+  // `blocked`: another sprint holds the single active slot, so the link opens the sprint rather than promising Start.
+  const [created, setCreated] = useState<{ slug: string; sprint: Sprint; hint: string; blocked: boolean } | null>(null);
+  // Selectors to focus after a dialog or action, first match wins; [] = New milestone (else the heading).
+  const [focusAfter, setFocusAfter] = useState<string[] | null>(null);
+  const newButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    setForm(null);
+    setCreated(null);
+  }, [slug]);
+  useEffect(() => {
+    if (focusAfter === null) return;
+    // Selectors into this page's own cards (keys are CSS-escaped); else New milestone, else the heading.
+    const el = focusAfter.map((sel) => document.querySelector<HTMLElement>(sel)).find((x) => x !== null) ?? null;
+    (el ?? newButtonRef.current ?? document.querySelector<HTMLElement>(".milestones-page__title"))?.focus();
+    setFocusAfter(null);
+  }, [focusAfter]);
+  const announce = (text: string) => {
+    setSaid("");
+    setTimeout(() => setSaid(text), 50);
+  };
+  const upsertMilestone = (m: Milestone) =>
+    setLists((prev) =>
+      prev.status !== "ready" || prev.slug !== slug
+        ? prev
+        : {
+            ...prev,
+            milestones: prev.milestones.some((x) => x.key === m.key) ? prev.milestones.map((x) => (x.key === m.key ? m : x)) : [...prev.milestones, m],
+          },
+    );
+  const addSprint = (sp: Sprint) =>
+    setLists((prev) =>
+      prev.status !== "ready" || prev.slug !== slug
+        ? prev
+        : { ...prev, sprints: prev.sprints.some((x) => x.key === sp.key) ? prev.sprints.map((x) => (x.key === sp.key ? sp : x)) : [...prev.sprints, sp] },
+    );
+  const sprintsNow = lists.status === "ready" ? lists.sprints : [];
+  const milestonesNow = lists.status === "ready" ? lists.milestones : [];
+  const setMilestoneState = async (m: Milestone, to: "open" | "closed"): Promise<MilestoneStateOutcome> => {
+    const verb = to === "closed" ? "closed" : "reopened";
+    try {
+      const updated = await updateMilestone(slug, m, { state: to });
+      upsertMilestone(updated);
+      return { kind: "done", message: `Milestone ${m.key} ${verb}.` };
+    } catch (err) {
+      const o = milestoneStateFailure(err, m.key, to, blockingSprints(m.key, sprintsNow));
+      if (o.kind === "read_only") setForcedReadOnly(true);
+      // Refused because of sprints: the page's sprint list may be behind; reload it for the next try.
+      if (o.kind === "refused") setListToken((n) => n + 1);
+      if (o.kind !== "reread" && o.kind !== "unknown") return o;
+      try {
+        const fresh = await getMilestone(slug, m.key);
+        upsertMilestone(fresh);
+        if (o.kind === "reread") return o;
+        return fresh.state === to
+          ? { kind: "done", message: `Milestone ${m.key} is now ${to === "closed" ? "closed" : "open"}.` }
+          : { kind: "refused", message: `No response from the Spec Server, and ${m.key} is still ${fresh.state === "closed" ? "closed" : "open"}. Try again.` };
+      } catch {
+        return { kind: "refused", message: `No response from the Spec Server, and ${m.key} couldn't be reloaded. Refresh the page and check it before trying again.` };
+      }
+    }
+  };
+  const editSelector = (key: string) => `[data-milestone-edit="${CSS.escape(key)}"]`;
+
   const loading = lists.status === "loading" || taskStatus === "loading";
   const serverTitle = serverKey ? milestones.find((m) => m.key === serverKey)?.title ?? serverKey : null;
 
@@ -139,8 +239,20 @@ export function MilestonesPage() {
         <Link to={`/projects/${encodeURIComponent(slug)}`}>&larr; {slug}</Link>
       </p>
       <header className="milestones-page__header">
-        <h1 className="milestones-page__title">Milestones</h1>
+        <h1 className="milestones-page__title" tabIndex={-1}>
+          Milestones
+        </h1>
         <div className="milestones-page__controls">
+          {canWrite && lists.status === "ready" && (
+            <button
+              ref={newButtonRef}
+              type="button"
+              className="milestones-page__button milestones-page__button--primary"
+              onClick={() => setForm({ kind: "milestone" })}
+            >
+              New milestone
+            </button>
+          )}
           {lastUpdated !== null && <span className="milestones-page__muted">Updated {formatRelativeTime(now - lastUpdated)}</span>}
           <button
             type="button"
@@ -154,6 +266,28 @@ export function MilestonesPage() {
           </button>
         </div>
       </header>
+
+      <p className="sr-only" role="status" aria-live="polite">
+        {said}
+      </p>
+      {created && created.slug === slug && (
+        <div className="milestones-page__created" role="group" aria-label={`Sprint ${created.sprint.key} created`}>
+          <p>
+            Sprint {created.sprint.key} created in milestone {created.sprint.milestone}. {created.hint}
+          </p>
+          <p className="milestones-page__created-actions">
+            <Link
+              className="milestones-page__button milestones-page__button--primary"
+              to={`/boards/${encodeURIComponent(slug)}?sprint=${encodeURIComponent(created.sprint.key)}`}
+            >
+              {created.blocked ? `Open ${created.sprint.key} on the sprint board` : `Start ${created.sprint.key} on the sprint board`}
+            </Link>
+            <button type="button" className="milestones-page__button" onClick={() => setCreated(null)}>
+              Dismiss
+            </button>
+          </p>
+        </div>
+      )}
 
       {/* Announced only when it warns; the routine count line changes with every poll and stays quiet. */}
       <p className="milestones-page__note" role="status">
@@ -189,7 +323,7 @@ export function MilestonesPage() {
 
       {!loading && lists.status === "ready" && milestones.length === 0 && (
         <Card>
-          <p>No milestones.</p>
+          <p>{canWrite ? "No milestones. Every sprint needs one: use New milestone." : "No milestones."}</p>
         </Card>
       )}
 
@@ -210,6 +344,16 @@ export function MilestonesPage() {
                   server={m.key === serverKey ? read ?? null : null}
                   onRetry={() => askServer(m.key, true)}
                   open={m.key === selected}
+                  writer={
+                    canWrite
+                      ? {
+                          onEdit: () => setForm({ kind: "milestone", item: m }),
+                          onNewSprint: () => setForm({ kind: "sprint", milestone: m.key }),
+                          setState: (to) => setMilestoneState(m, to),
+                          blockers: blockingSprints(m.key, sprintsNow),
+                        }
+                      : undefined
+                  }
                 />
               </li>
             );
@@ -218,6 +362,61 @@ export function MilestonesPage() {
       )}
       {lists.status === "ready" && lists.truncated && (
         <p className="milestones-page__muted">List truncated: some milestones or sprints are not shown.</p>
+      )}
+
+      {form?.kind === "milestone" && (
+        <PlanFormDialog
+          key={form.item?.key ?? "__new_milestone__"}
+          spec={milestoneSpec}
+          item={form.item}
+          existingKeys={milestonesNow.map((m) => m.key)}
+          create={(body) => createMilestone(slug, body)}
+          update={(seen, patch) => updateMilestone(slug, seen, patch)}
+          reload={(key) => getMilestone(slug, key)}
+          createNote="New milestones start open."
+          onDone={(m, isNew) => {
+            setForm(null);
+            upsertMilestone(m);
+            announce(isNew ? `Milestone ${m.key} created.` : `Milestone ${m.key} saved.`);
+            setFocusAfter([editSelector(m.key)]);
+          }}
+          onCancel={() => {
+            const key = form.item?.key;
+            setForm(null);
+            setFocusAfter(key ? [editSelector(key)] : []);
+          }}
+          onReadOnly={() => setForcedReadOnly(true)}
+        />
+      )}
+      {form?.kind === "sprint" && (
+        <PlanFormDialog
+          key={`__new_sprint__${form.milestone}`}
+          spec={sprintSpec}
+          defaults={{ milestone: form.milestone }}
+          existingKeys={sprintsNow.map((x) => x.key)}
+          create={(body) => createSprint(slug, body)}
+          update={() => Promise.reject(new Error("create only"))}
+          reload={(key) => getSprint(slug, key)}
+          options={{ milestone: { status: "ready", options: milestoneChoices(milestonesNow) } }}
+          onReloadOptions={() => setListToken((n) => n + 1)}
+          createNote="New sprints start planned. Nothing happens on their dates: you start and close them on the sprint board."
+          onDone={(sp) => {
+            setForm(null);
+            addSprint(sp);
+            const hint = startHint(sp, sprintsNow);
+            const blocked = sprintsNow.some((x) => x.kind !== "backlog" && x.key !== sp.key && (x.state === "active" || x.state === "closing"));
+            setCreated({ slug, sprint: sp, hint, blocked });
+            announce(`Sprint ${sp.key} created. ${hint}`);
+            setFocusAfter([".milestones-page__created a"]);
+          }}
+          onCancel={() => {
+            const key = form.milestone;
+            setForm(null);
+            // Its New sprint, or (the milestone closed meanwhile) its Edit.
+            setFocusAfter([`[data-milestone-new-sprint="${CSS.escape(key)}"]`, editSelector(key)]);
+          }}
+          onReadOnly={() => setForcedReadOnly(true)}
+        />
       )}
     </section>
   );
@@ -231,9 +430,20 @@ interface MilestoneCardProps {
   server: ServerRead | null;
   onRetry: () => void;
   open: boolean;
+  /** SPRINT-22: a writer's controls. Absent for a reader: none shown. */
+  writer?: MilestoneWriter;
 }
 
-export function MilestoneCard({ slug, milestone, progress, source, server, onRetry, open }: MilestoneCardProps) {
+export interface MilestoneWriter {
+  onEdit: () => void;
+  onNewSprint: () => void;
+  /** Close or reopen (PATCH `state` with If-Match); resolves to the outcome, with copy. */
+  setState: (to: "open" | "closed") => Promise<MilestoneStateOutcome>;
+  /** Sprints that keep it from closing (planned, active, closing), as "S2 (planned)". */
+  blockers: ReadonlyArray<string>;
+}
+
+export function MilestoneCard({ slug, milestone, progress, source, server, onRetry, open, writer }: MilestoneCardProps) {
   const id = useId();
   const due = dueLine(milestone.due_date, milestone.state, today());
   const c = progress;
@@ -294,6 +504,7 @@ export function MilestoneCard({ slug, milestone, progress, source, server, onRet
           )}
         </div>
       )}
+      {writer && <MilestoneActions milestone={milestone} writer={writer} />}
       {progress &&
         (progress.by_sprint.length === 0 ? (
           <p className="milestone-card__muted">No sprints.</p>
@@ -333,5 +544,125 @@ export function MilestoneCard({ slug, milestone, progress, source, server, onRet
           </details>
         ))}
     </article>
+  );
+}
+
+/**
+ * SPRINT-22: a writer's Edit, New sprint and Close/Reopen for one milestone.
+ * Close and reopen ask first; outcomes go to an always-mounted status line,
+ * refusals to an always-mounted alert.
+ */
+function MilestoneActions({ milestone, writer }: { milestone: Milestone; writer: MilestoneWriter }) {
+  const id = useId();
+  const [phase, setPhase] = useState<"idle" | "confirm" | "busy">("idle");
+  const [note, setNote] = useState<{ text: string; error: boolean }>({ text: "", error: false });
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const focusNext = useRef(false);
+  useEffect(() => {
+    if (phase === "confirm") confirmRef.current?.focus();
+    // While busy the confirm group is gone: hold focus on the toggle ("Closing…"), never <body>.
+    if (phase === "busy") toggleRef.current?.focus();
+    if (phase === "idle" && focusNext.current) toggleRef.current?.focus();
+    focusNext.current = false;
+  }, [phase]);
+  const closed = milestone.state === "closed";
+  const to = closed ? "open" : "closed";
+  const k = milestone.key;
+  const back = () => {
+    focusNext.current = true;
+    setPhase("idle");
+  };
+  const confirm = async () => {
+    if (phase === "busy") return;
+    setPhase("busy");
+    setNote({ text: closed ? `Reopening ${k}…` : `Closing ${k}…`, error: false });
+    const outcome = await writer.setState(to);
+    if (!mounted.current) return;
+    setNote({ text: outcome.message, error: outcome.kind !== "done" });
+    back();
+  };
+  return (
+    <div className="milestone-card__writer">
+      {phase !== "confirm" && (
+        <div className="milestone-card__actions">
+          <button type="button" className="milestones-page__button" data-milestone-edit={k} onClick={writer.onEdit}>
+            Edit<span className="sr-only"> milestone {k}</span>
+          </button>
+          {!closed && (
+            <button type="button" className="milestones-page__button" data-milestone-new-sprint={k} onClick={writer.onNewSprint}>
+              New sprint<span className="sr-only"> in milestone {k}</span>
+            </button>
+          )}
+          <button
+            ref={toggleRef}
+            type="button"
+            className="milestones-page__button"
+            aria-disabled={phase === "busy" || undefined}
+            onClick={() => {
+              if (phase !== "idle") return;
+              setNote({ text: "", error: false });
+              setPhase("confirm");
+            }}
+          >
+            {phase === "busy" ? (closed ? "Reopening…" : "Closing…") : closed ? "Reopen milestone…" : "Close milestone…"}
+            {phase !== "busy" && <span className="sr-only"> {k}</span>}
+          </button>
+        </div>
+      )}
+      {phase === "confirm" && (
+        <div
+          ref={confirmRef}
+          className="milestone-card__confirm"
+          role="group"
+          aria-labelledby={`${id}-q`}
+          aria-describedby={`${id}-d`}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              back();
+            }
+          }}
+        >
+          <p className="milestone-card__question" id={`${id}-q`}>
+            {closed ? `Reopen milestone ${k}?` : `Close milestone ${k}?`}
+          </p>
+          <p className="milestone-card__muted" id={`${id}-d`}>
+            {closed
+              ? "Sprints can target it again."
+              : writer.blockers.length > 0
+                ? `It can't close while sprints target it: ${writer.blockers.join(", ")}. Close or cancel them first, or move a planned one to another milestone.`
+                : "No sprint can target it while it is closed. You can reopen it later."}
+          </p>
+          <div className="milestone-card__actions">
+            <button
+              type="button"
+              // Not the prominent choice when known sprints will make the server refuse it.
+              className={!closed && writer.blockers.length > 0 ? "milestones-page__button" : "milestones-page__button milestones-page__button--primary"}
+              onClick={() => void confirm()}
+            >
+              {closed ? `Reopen ${k}` : `Close ${k}`}
+            </button>
+            <button type="button" className="milestones-page__button" onClick={back}>
+              {closed ? "Keep it closed" : "Keep it open"}
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="milestone-card__live">
+        <p role="status">{note.error ? "" : note.text}</p>
+        <p role="alert" className="milestones-page__error">
+          {note.error ? note.text : ""}
+        </p>
+      </div>
+    </div>
   );
 }
