@@ -1015,7 +1015,10 @@ bodies and queue them for its detached sender, which posts them to `/agent-runs/
 route itself. Its `seq` is `2 x (bytes of the run's transcript consumed + human prompts + events its binding ever had +
 spool drops) + 1` when the body is terminal, so it only grows and a re-fired hook resends an equal `seq` (a no-op). A
 subagent's runs end at its `SubagentStop`, one segment per stop (a child run is one per parent binding and segment, so a
-resumed subagent's later work is a new child run, and a missed `SubagentStart` loses nothing). A run is posted terminal
+resumed subagent's later work is a new child run, and a missed `SubagentStart` loses nothing). A killed or interrupted
+subagent's run is attributed only to the parent tasks active up to 30 minutes past its last activity, and stays
+`running` until its parent task closes or the session ends (or, for a killed session, until the server reaper closes
+it). A run is posted terminal
 only once its transcript was read to the end, and `SessionEnd` posts runs still open as `aborted`. Details: `plugins/spec-keeper/README.md` → "The plugin skeleton" → "H-6".
 
 **Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared

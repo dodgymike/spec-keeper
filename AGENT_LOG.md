@@ -16127,3 +16127,74 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 
 **Still open:** the wave 29 items (the two reconcile runs, `scripts/backfill_client_markers.py`, the `spec-agents`
 rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/13 follow-ups CCPLUGIN-44..49.
+
+## 2026-11-25 — feature-runner: CCPLUGIN-39 bound open subagent segments by an activity window; scale the run-record write reserve (task 589d7689-590a-4a26-96ff-1264e78b1d23)
+
+- **Branch** `agent/ccplugin-39-activity-window-589d7689`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-39`, from
+  `main` @ `34df011`; `main` moved to `a91323a` (SPRINT-22, UI-only) and was merged in after the gates (no file
+  overlap except this log; the full suite below ran on `932a9d7`, and `ui/**` holds no Python). Commits: `9bfda25` (feature), `00fb587` (docs), `28bf07b`, `279f687`,
+  `932a9d7` (gate rounds 1-3 fixes), plus this close-out. Never rebased. Treat `34df011..<this close-out>` as the change.
+- **Decision (human, 2026-11-24, the "activity window" option)** posted as a note on the task by spec-keeper before
+  work began. Implemented as: an OPEN subagent segment fans out only to the parent bindings overlapping
+  [segment start, last observed activity + `OPEN_SEGMENT_GRACE_SECONDS` (30 min)); the run at the bound stays open, so
+  later activity extends it. Interpretation (window start stays put, its end follows activity) recorded in
+  DECISIONS.md; the reviewer gate agreed it honours the decision.
+- **Chain:** spec-keeper (decision note; task to in_progress, owner `feature-runner`, via status + owner PATCH: there is
+  no per-task claim route, so no lease) → feature-runner implemented → documentation (README, AGENTS_API, DECISIONS;
+  its DECISIONS entry first split the CCPLUGIN-12/13 entry, moved to a pure append before commit) → reviewer, security,
+  reliability-reviewer, performance-reviewer, test-engineer, concurrently each round, each re-verifying its own
+  CHANGES-REQUESTED. Every gate and every mutation check ran in archive copies, never in the worktree.
+- **Surface added** (plugin only; no server, storage, schema or OpenAPI change): `metrics.OPEN_SEGMENT_GRACE_SECONDS`,
+  `ACT_FUTURE_SECONDS`, `META_WRITE_BYTES_PER_SECOND`; `plan(doc, session, activity=None)`; `_open_bound`,
+  `_stretch_close`/`_stretch_replay`, `_Overlap.first_below_two`, `_mtime`, `_replan_needed`, `_activity_map`;
+  `Run.soft`/`Run.closes_at`; `Meta.size`; run record key `act` (largest activity time per open context, max-merged
+  under the lock, clamped to a minute past the clock); `Meta.update` encodes once.
+- **Measured planning (the CCPLUGIN-9 way, `plan()` best-of-N; performance gate, archive copies):** 100 open tails x
+  2,000 bindings: base `main` 4.3-5.4 s, 199,620 child runs (every hook hit the 3 s watchdog, 0 posts) → `932a9d7`
+  0.08-0.09 s, 2,020 child runs. Whole Stop hook 0.28-0.40 s, SessionEnd ~1.0 s. Busy-main dead-tail shape 2,000 x 100:
+  plan 0.09 s. Run-record update for 60k closed + 12k open (5.3 MB): 0.31-0.40 s at 1 CPU, 0.68-0.74 s at 0.5 CPU;
+  reserve 1.47 s.
+- **Gate verdicts (final sha `932a9d7` for every gate):**
+  - reviewer: r1 CR `9bfda25` (P1 dead unattributed tail not closed at SessionEnd); r2 CR `28bf07b` (fix partial: a
+    later main binding kept it open); r3 APPROVED `279f687`; **r4 APPROVED `932a9d7`** (differential fuzz sweep vs
+    replay, ~155k layouts, 0 mismatches; tests/plugin 2477 passed, 1 skipped).
+  - security: r1 APPROVED `9bfda25` (P2 future mtime: not taken, see disagreements; P3 Meta.size cap, fixed);
+    r2 APPROVED `28bf07b`; r3 APPROVED `279f687`; **r4 APPROVED `932a9d7`** (tampered-store fuzz 4,000 plans, 0 hangs;
+    redaction guard CLEAN).
+  - reliability-reviewer: r1 CR `9bfda25` (P2 activity max not persisted: touch-back lowered seq, run refused every
+    hook); r2 CR `28bf07b` (P3-1 residual, probe p3b); r3 APPROVED `279f687`; **r4 APPROVED `932a9d7`** (diff fuzz vs
+    the unbounded plan 0 mismatches, 20k + 20k seeds).
+  - performance-reviewer: r1 CR `9bfda25` (P1 re-plan on any mtime change); r2 APPROVED `28bf07b`; r3 CR `279f687` (P1
+    per-tail replay O(bindings x tails), 0.8 s); **r4 APPROVED `932a9d7`** (all targets met, no regressions).
+  - test-engineer: r1 CR `9bfda25` (7 surviving mutants, patch applied); r2 CR `28bf07b` (patch applied, carry-on
+    test rewritten to the exact rule, xfail probe not taken); **r3 APPROVED `932a9d7`** (24 mutants: 20 killed, 3
+    equivalent, 1 optional P3 test filed as CCPLUGIN-53; tests/plugin 2477 passed, 1 skipped both backends).
+  - Gate disagreements, resolved: security (r1) and test-engineer (r2) proposed clamping the live mtime to the clock;
+    not taken, because a future mtime is indistinguishable from an actively writing tail (security's own probe showed
+    the same 202,000 runs capped and uncapped) and it would break an existing test; both gates accepted. The real
+    exposure (tails that keep writing) is CCPLUGIN-50.
+- **SubagentStop on interrupt/kill: UNTESTED.** It needs a real Claude Code session; not measured and not faked.
+  Recorded in DECISIONS.md and README, and as a note on CCPLUGIN-23. The design is safe either way.
+- **Flake investigated, not this change:** `test_two_parallel_subagents_give_three_runs_whose_sum_is_the_deduped_total`
+  (3 s deadline) failed a few times under load; under the same induced load main failed 1/90 and the branch 0/90, with
+  identical hook timing (median 0.08 s, p90 1.58 s). Pre-existing.
+- **Tests:** `tests/plugin` both backends at `932a9d7`: 2477 passed, 1 skipped (three gates independently). Full suite,
+  unsharded, both backends (own Postgres `cc39-pg` :55939 per-run database, own DynamoDB Local `cc39-ddb`
+  `-inMemory -sharedDb` :8939, 3-hour cap) on `932a9d7`: **8402 passed, 466 skipped, 0 failed** (1:01:04). Full runs on
+  `9bfda25`, `28bf07b` and `279f687` were stopped once a gate superseded the sha.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", under the existing
+    sub-bullet "**Run summaries (CCPLUGIN-9, `metrics.py`).**": the bullets "*Open segments are bounded (CCPLUGIN-39).*"
+    and "*Write reserve.*".
+  - `AGENTS_API.md` → existing section "Report agent-run telemetry (agent-run v1)", paragraph "*Producer: the
+    spec-keeper Claude Code plugin (CCPLUGIN-9).*": the sentence beginning "A killed or interrupted subagent's run is
+    attributed only to the parent tasks active up to 30 minutes past its last activity".
+- **Decisions:** `DECISIONS.md` entry "2026-11-24 — CCPLUGIN-39 (589d7689): bound open subagent segments by an activity
+  window".
+- **Reserved:** `task-key-CCPLUGIN` 50-53 (spec-keeper, follow-ups). No migration.
+- **Follow-ups filed:** CCPLUGIN-50 `2fb508f9-bb16-4fec-aa17-9442236e3ad8` (P2, fan-out of tails that keep writing /
+  late SubagentStop), CCPLUGIN-51 `de029d8a-10dd-45a1-a51f-a974b2e14655` (P3, log codes: orphaned posted, refused open,
+  re-plan), CCPLUGIN-52 `991f5456-250f-4965-b88f-528dfdeeea88` (P3, finite check overflow on a huge integer),
+  CCPLUGIN-53 `a218f037-dccf-4848-b39d-7bebcdb074d1` (P3, share the open-set sweep per parent, fast-path precondition,
+  test-engineer's optional dispatch test).
+- Code only: not merged to `main`, not deployed.

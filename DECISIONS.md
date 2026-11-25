@@ -6560,3 +6560,53 @@ project. Existing settings migrate so nothing visible changes.
   are all in `app/telemetry.py`, so the two backends cannot differ there.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical choices within H-P2/H-P3/H-P4. Gates:
   listed in `AGENT_LOG.md`.
+
+## 2026-11-24 — CCPLUGIN-39 (589d7689): bound open subagent segments by an activity window
+
+- **Context.** An open subagent segment (no `SubagentStop` after its start or last resume: killed, interrupted, or
+  still running) fanned out to every later binding of the session. 100 open tails x 2,000 bindings planned about
+  200,000 child runs in 4-7 s, past the 3 s watchdog, so the session posted nothing.
+- **Decision (human, 2026-11-24, the "activity window" option).** An open segment fans out only to the parent
+  bindings active up to `OPEN_SEGMENT_GRACE_SECONDS` (30 minutes) after its last observed activity. The same load now
+  plans about 2,000 runs in about 0.06 s.
+- **Interpretation (the implementer's reading, open to the human).** The window is the parent bindings that overlap
+  [segment start, last activity + grace). The literal reading, [last activity, last activity + grace], would drop the
+  usage of bindings that were active while the tail worked and closed before its last activity.
+- **Why mtime is the activity signal.** A row is written at or after its own timestamp, so the transcript's mtime is
+  never earlier than the last row. Last activity is the latest of that mtime, the segment start, its sighting, first
+  row and resumes, its own bindings, and the largest activity time an earlier hook of the session saw (kept in the
+  run record as `act`, max-merged under its lock, only for contexts still open, and clamped to a minute past the
+  hook's clock so a clock glitch or a planted record never pins a far-future window). Keeping it means a subagent
+  file touched back, restored or deleted never shrinks a window, which would lower `seq` and get the run refused on
+  every hook (reliability gate). The hook re-reads the mtimes after parsing and re-plans only when a write passed the
+  planned bound (old mtime plus the grace), so a row written during the parse is never left outside its window and a
+  still-writing tail never doubles the hook's cost (performance gate). Residual, accepted: on a network filesystem a
+  cached mtime (up to about a minute) can hide such a write; an open run heals at its next post, and only a child
+  closed at its parent's close inside that minute after 30 idle minutes would lose the row.
+- **Terminal rules.**
+  - The run that reaches the bound stays OPEN, not terminal, so later activity extends the same run.
+  - A child whose parent binding closed after the bound ends at that close, with the same status as before.
+  - An unattributed stretch that reaches the bound ends where the unbounded plan would have ended it: the opens and
+    closes of the context's and its parent's bindings after the bound are replayed until neither two of its own nor
+    (with none of its own) two of its parent's are open. Only while two are still open does it stay open. So
+    `SessionEnd` still posts it `aborted`, as in CCPLUGIN-9, however many tasks main bound later (reviewer and
+    reliability gates, rounds 1-2). A tail with no binding of its own at or after the bound (the usual case; its own
+    starts raise the bound) depends on the parent's timeline only, so one sweep per parent of "the times fewer than
+    two are open" answers every tail by bisection; replaying per tail cost 0.8 s at 2,000 bindings x 100 tails
+    (performance gate round 3).
+  - Both rules assume a row is on disk by the time a hook sees the binding that closed after it; a write lag of a
+    fraction of a second after 30 idle minutes is the same accepted risk as `STOP_SLACK_SECONDS`.
+- **Write reserve.** The time guard reserves the closing run-record write in proportion to its size:
+  `META_WRITE_SECONDS` (0.15 s) plus record bytes over `META_WRITE_BYTES_PER_SECOND` (4 MB/s, half the slowest
+  measured rate; the performance gate measured 0.31-0.40 s at one CPU and 0.68-0.74 s at half a CPU). A 5 MB record
+  (60k closed and 12k open runs) reserves about 1.5 s; the size used is capped at the record's 8 MB bound, so a
+  planted sparse file cannot reserve the whole hook. Over-reserving only defers posts to the next hook. `Meta.update`
+  serialises the record once (it was three times).
+- **Not bounded here (follow-up).** Tails that really are active across the bindings still fan out (about 50 µs per
+  child run per hook; roughly 25 tails writing across 2,000 bindings reach the watchdog), as do late `SubagentStop`s
+  that close a segment far past its activity. A ceiling or lazy creation of child runs is filed separately.
+- **`SubagentStop` on interrupt or kill: untested, not faked.** It needs a real Claude Code session; CCPLUGIN-21's
+  end-to-end proof and CCPLUGIN-23's hook spike follow-up can measure it. Either way the design is safe: with no
+  `SubagentStop` the segment stays open and the activity window bounds it.
+- **Who decided.** The human chose the option; the feature-runner made the technical reading above. Gates are in
+  `AGENT_LOG.md`.

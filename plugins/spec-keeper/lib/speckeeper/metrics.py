@@ -33,12 +33,18 @@ server freezes it).
 
 **Subagents end at their stop.** ``SubagentStop`` records the stop (``Bindings.mark_stopped``), and a subagent's
 runs are clipped to its lifetime: a child run ends at its subagent's stop or when its parent binding closes, never
-because the subagent bound a task of its own in between (that only cuts a gap).
+because the subagent bound a task of its own in between (that only cuts a gap). An OPEN segment (no SubagentStop
+after its start or last resume: killed, interrupted, or still running) is bounded by its activity (CCPLUGIN-39): only
+the parent bindings active up to ``OPEN_SEGMENT_GRACE_SECONDS`` (30 minutes) after its last observed activity (its
+transcript's mtime, never below the largest one kept in the run record's ``act``) get a child run, never every later
+binding of the session. A run that reaches that bound stays open, so later activity extends it; a child whose parent
+binding closed, and an unattributed stretch whose bindings closed, still end at those closes.
 
 **Selection.** A run is due when its own facts moved (its file's offset in the index, or the human prompts inside its
 own windows), or it must post (first sighting, an event, its end). Named contexts and events go first, then other
 musts, then never-posted runs, then the longest unposted; at most ``MAX_RUNS_PER_CALL`` per hook (``MAX_RUNS_FINAL``
-at SessionEnd and in the sweep), each only while the time guard allows. A terminal run whose file never reads to the
+at SessionEnd and in the sweep), each only while the time guard allows; the guard reserves the closing run-record
+write in proportion to the record's size (``META_WRITE_BYTES_PER_SECOND``). A terminal run whose file never reads to the
 end is posted terminal after ``MAX_TERMINAL_ATTEMPTS`` tries.
 
 **Throttle.** At most one post per run per ``THROTTLE_SECONDS``, except on a task event, a terminal state, a
@@ -57,6 +63,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -80,7 +87,19 @@ STOP_SLACK_SECONDS = 2.0            # rows of a subagent are written by the time
 #: its seq) is posted terminal anyway after this many tries, best effort (reliability gate P2-4).
 MAX_TERMINAL_ATTEMPTS = 30
 MAX_RUNS_FINAL = 64                 # SessionEnd and the sweep post more per call, still under the time guard
-META_WRITE_SECONDS = 0.15           # reserved after the loop for the run record and the sidecar
+META_WRITE_SECONDS = 0.15           # reserved after the loop for the sidecar and a small run record...
+#: ...plus the run record's own write, scaled by its size (CCPLUGIN-39): reading, merging, serialising and fsyncing
+#: a 5 MB record (60k closed plus 12k open runs) took about 0.6 s in the CCPLUGIN-9 performance gate (0.25-0.33 s on
+#: a fast disk), so half the slowest measured rate is reserved: 5.3 MB reserves 1.5 s.
+META_WRITE_BYTES_PER_SECOND = 4e6
+#: An OPEN subagent segment (no SubagentStop after its start or its last resume: killed, interrupted, or still
+#: running) fans out only to the parent bindings active up to this long after its LAST OBSERVED ACTIVITY (its
+#: transcript's mtime, or a binding, sighting or resume of its own), never to every later binding of the session
+#: (CCPLUGIN-39, the human's "activity window" decision). The run stays open, not terminal, so later activity still
+#: counts and moves the window on. 100 open tails x 2,000 bindings planned about 200,000 child runs (4-7 s, past the
+#: hook watchdog) before this bound.
+OPEN_SEGMENT_GRACE_SECONDS = 30 * 60.0
+ACT_FUTURE_SECONDS = 60.0  # a persisted activity time is never kept later than this past the hook's own clock
 SHARD_RESTORE_BYTES_PER_SECOND = 10e6  # a conservative restore rate (performance gate measured ~25 MB/s idle)
 SWEEP_SCAN = 20                     # meta files loaded per sweep, newest first
 SEGMENT_LOOKBACK = 6 * 3600.0       # fallback only: a resumed segment whose first row after the stop cannot be read
@@ -148,7 +167,7 @@ def state_path(data_dir: str, session: str) -> str:
 # ------------------------------------------------------------------------------------------------ plan
 class Run:
     __slots__ = ("run_id", "kind", "context", "task", "parent_run_id", "binding", "agent", "windows", "status",
-                 "ended_at", "events", "source", "event_total", "limit")
+                 "ended_at", "events", "source", "event_total", "limit", "soft", "closes_at")
 
     def __init__(self, run_id, kind, context, task=None, parent_run_id=None, binding=None, agent=None):
         self.run_id, self.kind, self.context, self.task = run_id, kind, context, task
@@ -157,6 +176,8 @@ class Run:
         self.status, self.ended_at, self.events, self.source = "running", None, [], "cli"
         self.event_total = 0
         self.limit = INF  # end of the subagent segment a derived run belongs to (INF: main, or not stopped)
+        self.soft = None  # an OPEN segment's activity bound (CCPLUGIN-39): a window ending here has not ended
+        self.closes_at = None  # an unattributed stretch at that bound: when its bindings ended it, if they did
 
     @property
     def terminal(self) -> bool:
@@ -206,6 +227,29 @@ class _Overlap:
         i = bisect.bisect_right(self.maxend, lo)  # before i every binding ended at or before lo
         z = bisect.bisect_left(self.starts, hi)
         return [b for b in self.bs[i:z] if b["unbound_at"] is None or b["unbound_at"] > lo]
+
+    def first_below_two(self, t) -> float | None:
+        """The first open or close time at or after ``t`` after which fewer than two of these bindings are open
+        (open at x: ``bound_at <= x < unbound_at``), or None. One sweep per context, shared by every tail that asks
+        (performance gate round 3: a replay per tail cost 0.8 s at 2,000 bindings x 100 tails)."""
+        if not hasattr(self, "_below"):
+            delta: dict = {}
+            for b in self.bs:
+                z = b["unbound_at"]
+                if z is not None and z <= b["bound_at"]:
+                    delta.setdefault(b["bound_at"], 0)  # never open, but still a time the replay looks at
+                    continue
+                delta[b["bound_at"]] = delta.get(b["bound_at"], 0) + 1
+                if z is not None:
+                    delta[z] = delta.get(z, 0) - 1
+            below, n = [], 0
+            for x in sorted(delta):
+                n += delta[x]
+                if n < 2:
+                    below.append(x)
+            self._below = below
+        i = bisect.bisect_left(self._below, t)
+        return float(self._below[i]) if i < len(self._below) else None
 
 
 def _closing_status(b) -> str:
@@ -325,12 +369,36 @@ def first_row_ts(path: str, offset: int = 0) -> float | None:
     return parse_timestamp(m.group(1).decode("ascii")) if m else None
 
 
-def plan(doc: dict, session: str) -> list[Run]:
+def _open_bound(seen, ctx, lo, own, activity) -> float:
+    """The end of an OPEN segment's planning window (CCPLUGIN-39): ``OPEN_SEGMENT_GRACE_SECONDS`` after the context's
+    last observed activity, which is the latest of the segment's start, the context's sighting, first row and
+    resumes, the start of a binding of its own, and ``activity(ctx)`` (its transcript's mtime: a row is written at or
+    after its own timestamp, so no row of the file is later than it). INF only when nothing at all was observed."""
+    s = seen.get(ctx) if isinstance(seen.get(ctx), dict) else {}
+    cands = [t for t in (lo, s.get("at"), s.get("first")) if _finite(t)]
+    cands += [t for t in (s.get("resumes") if isinstance(s.get("resumes"), list) else []) if _finite(t)]
+    cands += [b["bound_at"] for b in own]
+    if activity is not None:
+        try:
+            t = activity(ctx)
+        except (OSError, ValueError, TypeError):
+            t = None
+        if _finite(t):
+            cands.append(t)
+    return max(cands) + OPEN_SEGMENT_GRACE_SECONDS if cands else INF
+
+
+def plan(doc: dict, session: str, activity=None) -> list[Run]:
     """The runs of one session from its binding store (see the module docstring). Deterministic for one store.
 
     A subagent context's time is clipped to its lifetime (``Bindings.mark_stopped``), and only the parent bindings
     overlapping that lifetime are considered, so the cost is linear in contexts x overlapping bindings, not in
-    contexts x every binding of the session (reliability gate: quadratic at 200 bindings)."""
+    contexts x every binding of the session (reliability gate: quadratic at 200 bindings).
+
+    An OPEN segment is bounded by its activity (``_open_bound``; ``activity(ctx)`` gives the context's last write,
+    None when unknown): only the parent bindings active up to ``OPEN_SEGMENT_GRACE_SECONDS`` after its last observed
+    activity get a child run (CCPLUGIN-39). Its windows end at that bound, so nothing after it is counted yet, and a
+    run whose window reaches it stays open: later activity extends the same run."""
     from speckeeper.binding import AWAITING, MAIN, NS_SPECKEEPER, SESSION
     bs = [b for b in doc.get("bindings", []) if b.get("run_id") and b["context"] not in (AWAITING, SESSION)
           and _CTX.fullmatch(b["context"]) and _finite(b.get("bound_at"))
@@ -361,6 +429,7 @@ def plan(doc: dict, session: str) -> list[Run]:
     for ctx, k, lo, hi in [(c, k, lo, hi) for c in contexts
                            for k, lo, hi in ([(0, -INF, INF)] if c == MAIN else _segments(seen, c))]:
         own = by_ctx.get(ctx, [])
+        soft = None
         if ctx == MAIN:
             parent = None
         else:
@@ -368,6 +437,10 @@ def plan(doc: dict, session: str) -> list[Run]:
             pkey = p if isinstance(p, str) and p in by_ctx else MAIN
             if pkey not in overlaps:
                 overlaps[pkey] = _Overlap(by_ctx.get(pkey, []))
+            if hi == INF:  # an open segment: bounded by its last observed activity, the run kept open (CCPLUGIN-39)
+                hi = soft = _open_bound(seen, ctx, lo, [b for b in own if b["bound_at"] >= lo], activity)
+                if hi == INF:
+                    soft = None
             parent = overlaps[pkey].query(lo, hi)
             own = [b for b in own if b["bound_at"] < hi and (b["unbound_at"] is None or b["unbound_at"] > lo)]
             if not own and not parent:
@@ -398,7 +471,7 @@ def plan(doc: dict, session: str) -> list[Run]:
                 rid = str(uuid.uuid5(NS_SPECKEEPER, key))  # one child run per parent binding per segment
                 take(rid, lambda rid=rid, pb=pb: Run(rid, "child", ctx, pb["task"], parent_run_id=pb["run_id"],
                                                      binding=pb, agent=_seen_agent(seen, ctx)), a, z)
-                runs[rid].limit = hi
+                runs[rid].limit, runs[rid].soft = (INF, soft) if soft is not None else (hi, None)
                 continue
             if len(mine) > 1 or len(theirs) > 1:
                 if stretch is None:
@@ -406,7 +479,10 @@ def plan(doc: dict, session: str) -> list[Run]:
                 rid = str(uuid.uuid5(NS_SPECKEEPER, "%s|%s|unattributed|%.6f" % (session, ctx, stretch)))
                 take(rid, lambda rid=rid: Run(rid, "unattributed", ctx,
                                               agent=_seen_agent(seen, ctx) if ctx != MAIN else None), a, z)
-                runs[rid].limit = hi
+                runs[rid].limit, runs[rid].soft = (INF, soft) if soft is not None else (hi, None)
+                runs[rid].closes_at = (_stretch_close(mine, par_open[i] if parent is not None else [], hi,
+                                                      by_ctx.get(ctx, []), overlaps[pkey])
+                                       if soft is not None and z == hi else None)
                 continue
             stretch = None
     for b in bs:  # every binding is a run, even one with no time of its own (all of it overlapped, or zero length)
@@ -449,7 +525,17 @@ def plan(doc: dict, session: str) -> list[Run]:
             # SubagentStop); a stretch of the subagent's own binding in between only cuts a gap (reviewer gate P1-1).
             # An unattributed stretch ends with it.
             parent_closed = r.kind == "child" and r.binding["unbound_at"] is not None and end != INF
-            if (r.kind == "unattributed" and end != INF) or parent_closed or r.limit != INF:
+            # a window that reaches an open segment's activity bound has not ended: the run stays open, and later
+            # activity extends it (CCPLUGIN-39). A child whose parent binding closed has ended all the same (no row
+            # can lie between the bound and that close: it would have moved the bound), at the parent's close.
+            at_bound = r.soft is not None and end >= r.soft
+            if parent_closed and at_bound:
+                end = max(end, float(r.binding["unbound_at"]))
+            # ...and so has an unattributed stretch whose bindings closed after the bound (as at SessionEnd)
+            ended_stretch = r.kind == "unattributed" and end != INF and (not at_bound or r.closes_at is not None)
+            if ended_stretch and at_bound:
+                end = r.closes_at
+            if ended_stretch or parent_closed or r.limit != INF:
                 r.ended_at = end if end != INF else r.limit
                 # only a binding that closed AT this end decides how it ended (a later abort is not this run's)
                 closing = closed_near(r.context, r.ended_at)
@@ -457,6 +543,61 @@ def plan(doc: dict, session: str) -> list[Run]:
             r.events = []
         out.append(r)
     return out
+
+
+def _stretch_close(own_open, par_open, bound, own_all, parent: "_Overlap"):
+    """When an unattributed stretch that reaches an open segment's ``bound`` ended (CCPLUGIN-39, reviewer and
+    reliability gates), or None while it may still be going. It replays the unbounded plan's rule past the bound:
+    starting from the bindings open there (``own_open`` of the context, ``par_open`` of its parent), every later
+    open and close of either, in time order, until neither two of the context's own nor (with none of its own) two
+    of its parent's are open. No row lies past the bound (it would have moved it), so the time is safe to end at.
+
+    With no binding of its own open at the bound or begun after it (the usual tail), only the parent's timeline
+    decides, so the parent's shared sweep answers it (``_Overlap.first_below_two``); the replay is the general case."""
+    later_own = sorted((b for b in own_all if b["bound_at"] >= bound), key=lambda b: b["bound_at"])
+    if not own_open and not later_own:
+        return parent.first_below_two(bound)
+    return _stretch_replay(own_open, par_open, bound, later_own, parent)
+
+
+def _stretch_replay(own_open, par_open, bound, later_own, parent: "_Overlap"):
+    """``_stretch_close`` by replaying every open and close after the bound (``later_own`` sorted by start)."""
+    own = {id(b) for b in own_open}
+    par = {id(b) for b in par_open}
+    closes = [(b["unbound_at"], 0, id(b)) for b in own_open if b["unbound_at"] is not None]
+    closes += [(b["unbound_at"], 1, id(b)) for b in par_open if b["unbound_at"] is not None]
+    heapq.heapify(closes)
+    j, k = bisect.bisect_left(parent.starts, bound), 0
+
+    def going():
+        return len(own) > 1 or (not own and len(par) > 1)
+
+    while True:
+        nxt = [t for t in (closes[0][0] if closes else None,
+                           later_own[k]["bound_at"] if k < len(later_own) else None,
+                           parent.starts[j] if j < len(parent.starts) else None) if t is not None]
+        if not nxt:
+            return None  # nothing left that could end it: still going
+        t = min(nxt)
+        while closes and closes[0][0] <= t:
+            _, side, bid = heapq.heappop(closes)
+            (own if side == 0 else par).discard(bid)
+        for side, src in ((0, later_own), (1, parent.bs)):
+            while True:
+                i = k if side == 0 else j
+                if i >= len(src) or src[i]["bound_at"] > t:
+                    break
+                b = src[i]
+                if b["unbound_at"] is None or b["unbound_at"] > t:
+                    (own if side == 0 else par).add(id(b))
+                    if b["unbound_at"] is not None:
+                        heapq.heappush(closes, (b["unbound_at"], side, id(b)))
+                if side == 0:
+                    k += 1
+                else:
+                    j += 1
+        if not going():
+            return float(t)
 
 
 def _seen_agent(seen, ctx):
@@ -583,6 +724,27 @@ def _usage(ts_state, windows) -> dict:
     return {k: dict(zip(USAGE_FIELDS, map(_c, v[0])), api_calls=_c(v[1])) for k, v in acc.items()}
 
 
+def _mtime(path: str) -> float | None:
+    """``path``'s mtime (one ``lstat``, never following a symlink), or None."""
+    try:
+        return os.lstat(path).st_mtime
+    except (OSError, ValueError):
+        return None
+
+
+def _activity_map(v) -> dict:
+    """The run record's ``act`` (context -> largest activity time seen), with anything malformed dropped."""
+    if not isinstance(v, dict):
+        return {}
+    return {k: float(t) for k, t in v.items() if isinstance(k, str) and _CTX.fullmatch(k) and _finite(t)}
+
+
+def _replan_needed(old: float | None, new: float | None) -> bool:
+    """Whether a context's mtime moved, between the plan and the end of the parse, past the bound planned from
+    ``old`` (``old + OPEN_SEGMENT_GRACE_SECONDS`` at least; no bound from the file at all when ``old`` was None)."""
+    return new is not None and (old is None or new > old + OPEN_SEGMENT_GRACE_SECONDS)
+
+
 def _touched_since(path: str, run: Run) -> bool:
     """Whether ``path`` was written at or after the run's first window opened (rows are written at their own time,
     so an older file cannot hold a row inside the window). One ``lstat``, no read."""
@@ -683,19 +845,26 @@ def build_body(run: Run, facts: dict, *, terminal: bool, consumed: int, session:
 # ------------------------------------------------------------------------------------------------ run store
 class Meta:
     """``<data dir>/runs/<session>.json``: what this session's hooks reported, read-modified-written under
-    ``fsutil.locked``. ``{"v": 1, "transcript", "api", "project", "updated", "open", "clean", "swept_sig",
+    ``fsutil.locked``. ``{"v": 1, "transcript", "api", "project", "updated", "open", "clean", "swept_sig", "act",
     "done": [closed run ids, oldest first], "runs": {run_id: {"posted", "bytes", "prompts", "events", "attempts",
     "prompt", "dropped0", "dropped_delta"}}}``. Local only; the prompt entry is a hash. A closed run is only its id in
-    ``done`` (about 40 bytes), and ``load`` presents it as ``{"terminal": True}``."""
+    ``done`` (about 40 bytes), and ``load`` presents it as ``{"terminal": True}``. ``act`` maps each open subagent context
+to the largest activity time a hook saw (CCPLUGIN-39)."""
 
     def __init__(self, data_dir: str, session: str):
         self.dir = os.path.join(data_dir, "runs")
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.path = os.path.join(self.dir, session + ".json")
+        self.size = 0  # bytes of the record as last loaded (the write reserve scales with it)
 
     def load(self) -> dict:
         from speckeeper.binding import _read_json
         exists = os.path.lexists(self.path)
+        try:
+            # what update() can write is capped: a planted sparse file must not reserve the whole hook (security P3)
+            self.size = min(os.lstat(self.path).st_size, MAX_META_BYTES) if exists else 0
+        except OSError:
+            self.size = 0
         d = _read_json(self.path, MAX_META_BYTES) if exists else None
         if not (isinstance(d, dict) and d.get("v") == 1 and isinstance(d.get("runs"), dict)
                 and all(isinstance(v, dict) for v in d["runs"].values())
@@ -735,18 +904,25 @@ class Meta:
                 if e.get("terminal"):
                     runs[rid] = {"terminal": True}
                     done.append(rid)
+            if "act" in fields:  # max-merged with a concurrent hook's, and only for the contexts still open
+                cap = time.time() + ACT_FUTURE_SECONDS  # a planted or glitched far-future time never sticks
+                old = _activity_map(d.get("act"))
+                fields = dict(fields, act={k: min(cap, max(t, old.get(k, t)))
+                                           for k, t in _activity_map(fields["act"]).items()})
             d.update(fields)
             keep, ok, limit = set(keep), True, MAX_META_BYTES * 9 // 10  # always under what load() accepts
 
-            def size():
+            def encode() -> bytes:  # the record as written: closed runs are their id in "done" only
                 open_ = {k: v for k, v in runs.items() if not v.get("terminal")}
-                return len(json.dumps(dict(d, runs=open_), separators=(",", ":")).encode("utf-8")), open_
+                return json.dumps(dict(d, runs=open_), separators=(",", ":")).encode("utf-8")
 
-            if len(runs) > MAX_META_RUNS or size()[0] > limit:
+            blob = encode()  # serialised ONCE when it fits, as nearly every call does (CCPLUGIN-39)
+            if len(runs) > MAX_META_RUNS or len(blob) > limit:
                 for k in [k for k in runs if k not in keep]:
                     runs.pop(k, None)
                 done[:] = [k for k in done if k in runs]
-            while size()[0] > limit:
+                blob = encode()
+            while len(blob) > limit:
                 marks = [k for k, v in runs.items() if not v.get("terminal") and not v.get("posted")]
                 if marks:
                     for k in marks[: max(1, len(marks) // 2)]:
@@ -761,8 +937,8 @@ class Meta:
                     _log("metrics", "meta-bytes")
                     ok = False
                     break
-            _, open_ = size()
-            atomic_write(self.path, json.dumps(dict(d, runs=open_), separators=(",", ":")).encode("utf-8"))
+                blob = encode()
+            atomic_write(self.path, blob)
             return ok
 
 
@@ -802,29 +978,48 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
     store = binding.Bindings(d, session)
     if final:
         store.abort_open(now)
-    runs = plan(store.snapshot(), session)
-    if not runs:
-        out["clean"] = True
-        return 0
+    snap = store.snapshot()
     meta_store = Meta(d, session)
     meta = meta_store.load()
     reported = meta["runs"]
-    pending = [r for r in runs if not reported.get(r.run_id, {}).get("terminal")]
-    if not pending:
+    seen_act = {c: min(t, now + ACT_FUTURE_SECONDS) for c, t in _activity_map(meta.get("act")).items()}
+    mtimes: dict = {}
+    acts: dict = {}
+
+    def activity(ctx):
+        """An open segment's last observed write (CCPLUGIN-39): its file's mtime (one lstat per open context), never
+        below the largest one a hook of this session saw before, so a touched-back, restored or deleted file never
+        shrinks a window (reliability gate: seq fell and the run was refused every hook)."""
+        if ctx not in mtimes:
+            mtimes[ctx] = _mtime(context_file(main, ctx))
+        vals = [t for t in (mtimes[ctx], seen_act.get(ctx)) if _finite(t)]
+        acts[ctx] = max(vals) if vals else None
+        return acts[ctx]
+
+    runs = plan(snap, session, activity=activity)
+    if not runs:
         out["clean"] = True
-        return 0  # every run of the session is terminal and queued: nothing to parse for
+        return 0
 
     def posted(r):
         return bool(reported.get(r.run_id, {}).get("posted"))
 
-    # A binding's own run must be posted at its first sighting, on every event (however it was applied: the
-    # orphan and recovery sweeps pass no event_runs) and at its end. A derived run (child, unattributed) exists for
-    # every subagent seen while its parent was bound, so it is posted only once its window has activity, and its
-    # end is a must only if it was ever posted.
-    must = {r.run_id for r in pending if r.run_id in event_runs
-            or (r.kind == "own" and (r.terminal or not posted(r)
-                                     or r.event_total != reported.get(r.run_id, {}).get("events")))
-            or (r.kind != "own" and r.terminal and posted(r))}
+    def select(runs):
+        """``(pending, must)``. A binding's own run must be posted at its first sighting, on every event (however it
+        was applied: the orphan and recovery sweeps pass no event_runs) and at its end. A derived run (child,
+        unattributed) exists for every subagent seen while its parent was bound, so it is posted only once its
+        window has activity, and its end is a must only if it was ever posted."""
+        pending = [r for r in runs if not reported.get(r.run_id, {}).get("terminal")]
+        must = {r.run_id for r in pending if r.run_id in event_runs
+                or (r.kind == "own" and (r.terminal or not posted(r)
+                                         or r.event_total != reported.get(r.run_id, {}).get("events")))
+                or (r.kind != "own" and r.terminal and posted(r))}
+        return pending, must
+
+    pending, must = select(runs)
+    if not pending:
+        out["clean"] = True
+        return 0  # every run of the session is terminal and queued: nothing to parse for
     sp_path = state_path(d, session)
     try:
         ss = transcript.update_state(sp_path, main, deadline_at=deadline_at, force=force or bool(must),
@@ -835,6 +1030,14 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
     if ss is None:
         out["clean"] = True
         return 0  # nothing new since the last result was reported, and no run must be posted
+    # An open context written while the parser read it may hold parsed rows past the bound planned above: plan
+    # again with the new times, so every row parsed lies inside its segment's window (CCPLUGIN-39). Only when a write
+    # passed the old bound: that bound is at least the old mtime plus the grace, so a still-writing tail's rows are
+    # inside it already, and re-planning for it would double the hook's cost on most hooks (performance gate).
+    if any(_replan_needed(t, _mtime(context_file(main, c))) for c, t in mtimes.items()):
+        mtimes.clear()
+        runs = plan(snap, session, activity=activity)
+        pending, must = select(runs)
     # main's human prompt times from the index copy (no shard restored): a run is due again only when ITS OWN
     # count moved, never because a prompt landed outside its window (performance gate P0-1, P1-1)
     pts = sorted(t for t in ss.prompts.get(main, {}).values() if _finite(t))
@@ -871,10 +1074,12 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
         _log(event, "spool:" + type(e).__name__)
         return 0
     changes, queued, failed, slowest = {}, 0, False, 0.0
+    # the run record is read, merged and rewritten (fsync) after the loop: its time grows with its size (CCPLUGIN-39)
+    write_cost = META_WRITE_SECONDS + meta_store.size / META_WRITE_BYTES_PER_SECOND
     for _, _, r in todo:
         f = context_file(main, r.context)
         left = deadline_at - time.monotonic()
-        need = max(MIN_LEFT_SECONDS, slowest) + META_WRITE_SECONDS + (0.0 if f in ss.shards else _shard_cost(sp_path, f))
+        need = max(MIN_LEFT_SECONDS, slowest) + write_cost + (0.0 if f in ss.shards else _shard_cost(sp_path, f))
         if left < need:
             skipped = True
             if (final or sweeping) and r.terminal and (r.kind == "own" or posted(r)):
@@ -955,7 +1160,8 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
     still_open = sum(1 for r in pending if not changes.get(r.run_id, {}).get("terminal")
                      and (posted(r) or "posted" in changes.get(r.run_id, {}) or r.run_id in must
                           or r.run_id in unhandled))
-    fields = {"open": still_open}
+    # the activity the plan used, kept for the next hook; a future time is clamped, so a clock glitch never sticks
+    fields = {"open": still_open, "act": {c: min(t, now + ACT_FUTURE_SECONDS) for c, t in acts.items() if _finite(t)}}
     if not sweeping:  # a sweep never makes a dead session look live (it would never age out)
         fields.update(transcript=main, api=cfg.api, project=cfg.project, updated=now)
     try:
