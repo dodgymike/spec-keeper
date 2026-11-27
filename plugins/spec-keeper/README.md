@@ -35,6 +35,11 @@ plugins/spec-keeper/
   and not group- or world-writable. An invalid file stops the search. Without a valid file every hook is a silent no-op, which matters
   because a user-scope install runs in every project. **The one exception is the `PreToolUse` credential guard,
   which runs in every project** (below; 2cf2a6f2).
+  - **This repository is opted in** (CCPLUGIN-54): its tracked `.claude/speckeeper.json` names project
+    `spec-server` and the deployed API, so every Claude Code session and subagent in a checkout of it runs the
+    hooks. Git stores the file as 0644; under the usual umask 002 it checks out 0664 in a 0775 `.claude`, which the
+    loader accepts because the group is your own primary group (a group-writable file of another group, or any
+    world-writable one, is refused).
 - **Hooks** are thin: each one runs `speckeeper hook <Event>`, and the logic is in `lib/speckeeper/hooks.py`.
   The hard rules from CC_PLUGIN_DEEPDIVE §4.5 are enforced and tested in `tests/plugin/test_hooks_contract.py`:
   - **H-1:** exit 0 on every path, including no `python3`, bad stdin, an exception or the deadline. The planned
