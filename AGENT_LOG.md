@@ -16198,3 +16198,33 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
   CCPLUGIN-53 `a218f037-dccf-4848-b39d-7bebcdb074d1` (P3, share the open-set sweep per parent, fast-path precondition,
   test-engineer's optional dispatch test).
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-27 — CCPLUGIN-54 (016765b4-c2f4-49e3-a994-77a4c9be88ef): opt this repo into the spec-keeper plugin
+
+- **Agent:** feature-runner, branch `agent/ccplugin-optin`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-optin`,
+  base `main` @ 88388e3. Task filed and assigned by spec-keeper (key reserved from `task-key-CCPLUGIN` = 54; owner set
+  by PATCH, so the task holds no lease).
+- **Change (7cfe346):** a tracked `.claude/speckeeper.json` naming project `spec-server` and the deployed API, plus a
+  README sub-bullet saying this repo is opted in. Measured tier T1 (config plus docs, no code); both gates agreed.
+- **Gates on 7cfe346:** reviewer APPROVE (one P2: the older README sentence on file modes is stricter than
+  `config.py` `_private_enough`). Security APPROVE (three P2s: the spool sender posts every queued run under whichever
+  identity the sending session resolves; this repo's prompt hashes now go to the server, as H-P1 a intends; accepting
+  group-write for your own primary group assumes that group is private). No P0 or P1. All four were filed as
+  follow-ups instead of changing the reviewed sha.
+- **Proof:** `speckeeper whoami` run from the worktree root reports project `spec-server` and the deployed API. In a
+  git repo that has not opted in it reports no config. Fresh clones under umask 022 and 002 check out 644/755 and
+  664/775, and the loader accepts both. A world-writable file, a 777 dir, or a group-writable file or dir in another
+  group is refused. A SessionStart hook with a scratch plugin data dir wrote the session export line in the worktree
+  and did nothing in the control repo. No telemetry went to production. An end-to-end send to a loopback recorder
+  queued nothing. The fixture transcript produced no run, and I did not investigate why. `tests/plugin` (excluding
+  `test_cli.py`, dummy database URL): 2360 passed. The 7 database-backed tests errored because no database was given.
+- **Server-side opt-in:** none exists. `require_agent_writer` (`app/helpers.py`) needs only write permission on the
+  project, a Cognito identity, a caller that is not a human, and the agent marker only when `AUTH_REQUIRE_AGENT_GROUP`
+  is on.
+- **Side effects:** hook latency, measured as median per call opted-in versus control, is PreToolUse 45 vs 41 ms,
+  PostToolUse 82 vs 65 ms and Stop 95 vs 55 ms. Opting in does not change the credential guard, which already ran in
+  every project. With no credentials the sender pauses for 10 minutes per target and keeps up to 512 runs for 7 days.
+  Nothing is sent and nothing is shown to the user.
+- **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", bullet
+  "**Opt-in per project.**", added the sub-bullet "**This repository is opted in** (CCPLUGIN-54)".
+- Code only: not merged to `main`, not deployed.
