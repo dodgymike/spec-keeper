@@ -5,7 +5,7 @@
  * The write orchestration is covered in `lib/boardRun.test.ts`.
  */
 import { renderToStaticMarkup } from "react-dom/server";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Epic, Project, Task } from "../api/types";
@@ -13,6 +13,7 @@ import { StatusBoard } from "../components/StatusBoard";
 import type { ClientNames } from "../lib/clientCascade";
 import {
   BoardClientSettings,
+  BoardsPage,
   BoardFilters,
   BoardsProjectList,
   clientFilterOptions,
@@ -25,6 +26,23 @@ import {
   moveTargets,
   normalizeBoardQuery,
 } from "./BoardsPage";
+
+// BOARDUI-15: mocks for the page-level SSR tests at the bottom (they leave the pure tests above untouched).
+const mocks = vi.hoisted(() => ({
+  sprintList: { sprints: null as unknown, failed: false },
+  listTasks: vi.fn(() => new Promise(() => {})),
+}));
+vi.mock("../hooks/useSprints", () => ({
+  useSprintList: () => ({ ...mocks.sprintList, replace: () => {}, add: () => {}, reloadList: () => {} }),
+  useSprints: () => ({ choices: { status: "loading" }, reloadSprints: () => {} }),
+}));
+vi.mock("../auth/AuthContext", () => ({ useAuth: () => ({ status: "disabled", user: null }) }));
+vi.mock("../api/client", async (orig) => ({
+  ...(await orig<typeof import("../api/client")>()),
+  listTasks: mocks.listTasks,
+  getProject: () => new Promise(() => {}),
+  listEpics: () => new Promise(() => {}),
+}));
 
 const NOW = Date.parse("2026-11-19T12:00:00Z");
 
@@ -556,5 +574,63 @@ describe("CardActions order and epic items (BOARDUI-14)", () => {
       <CardActions labelId="k" targets={[]} busy={false} open={false} onToggle={vi.fn()} onPick={vi.fn()} reorder={{ up: true, down: false, onMove: vi.fn() }} />,
     );
     expect(html).toContain("Move to…");
+  });
+});
+
+// BOARDUI-15. renderToStaticMarkup runs no effects and there is no DOM here, so this proves only the FIRST render:
+// what the picker selects and that "Loading the board…" shows. NOT proved here (needs a DOM): that the default is
+// written to the URL with history replace, that listTasks is called exactly once with `sprint`, that other params
+// survive, and that a later list reload never re-defaults.
+describe("BoardsPage default sprint (first render)", () => {
+  const sprint = (key: string, kind: string, state: string) => ({ key, name: `Name ${key}`, kind, state });
+  const page = (search: string) =>
+    renderToStaticMarkup(
+      <MemoryRouter initialEntries={[`/boards/demo${search}`]}>
+        <Routes>
+          <Route path="/boards/:slug" element={<BoardsPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  const selected = (html: string) => html.match(/<option value="([^"]*)" selected/)?.[1];
+  const reset = (sprints: unknown, failed = false) => {
+    mocks.sprintList = { sprints, failed };
+    mocks.listTasks.mockClear();
+  };
+  const list = [sprint("backlog", "backlog", "active"), sprint("S1", "iteration", "active"), sprint("S0", "iteration", "closed")];
+
+  it("with no ?sprint= and the list unanswered: loading, picker not defaulted", () => {
+    reset(null);
+    const html = page("");
+    expect(html).toContain("Loading the board…");
+    expect(selected(html)).toBe("");
+  });
+
+  it("with no ?sprint= and one active iteration: the first render already selects it", () => {
+    reset(list);
+    expect(selected(page(""))).toBe("S1");
+  });
+
+  it("an explicit ?sprint= wins over the active sprint", () => {
+    reset(list);
+    expect(selected(page("?sprint=S0"))).toBe("S0");
+  });
+
+  it("?sprint=* is All tasks: nothing is selected even though a sprint is active", () => {
+    reset(list);
+    const html = page("?sprint=*");
+    expect(selected(html)).toBe("");
+    expect(html).not.toContain("not found");
+  });
+
+  it("a ?task= deep link suppresses the default", () => {
+    reset(list);
+    expect(selected(page("?task=00000000-0000-4000-8000-000000000001"))).toBe("");
+  });
+
+  it("no active iteration, or a failed list: no sprint is selected", () => {
+    reset([sprint("backlog", "backlog", "active"), sprint("S0", "iteration", "closed")]);
+    expect(selected(page(""))).toBe("");
+    reset(null, true);
+    expect(page("")).toContain("Loading the board…");
   });
 });

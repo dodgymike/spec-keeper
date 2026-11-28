@@ -36,6 +36,23 @@ export function parseSprintParam(raw: string | null): string | null {
   return raw !== null && KEY.test(raw) && !FILTER_KEYWORDS.has(raw.toLowerCase()) ? raw : null;
 }
 
+/**
+ * `?sprint=*`: the explicit "All tasks" board (BOARDUI-15). With no `?sprint=` the board opens the active
+ * sprint, so All tasks needs a URL value of its own. `*` can never be a sprint key (keys start with a letter
+ * or digit), unlike `all`, which a project may create. Not a key: {@link parseSprintParam} still says null.
+ */
+export const ALL_SPRINTS = "*";
+
+/**
+ * The sprint a board with no `?sprint=` opens (BOARDUI-15): the project's one active iteration, else null (all
+ * tasks). The backlog is always active and is never picked; `closing` is winding down and is not picked; two
+ * active iterations (the server allows one) is ambiguous, so none.
+ */
+export function pickDefaultSprint(sprints: ReadonlyArray<Pick<Sprint, "key" | "kind" | "state">>): string | null {
+  const active = sprints.filter((s) => s.kind === "iteration" && s.state === "active" && s.key !== BACKLOG_SPRINT);
+  return active.length === 1 && parseSprintParam(active[0].key) === active[0].key ? active[0].key : null;
+}
+
 export interface PickerGroups {
   /** The active (or closing) iteration: at most one, but tolerate more. */
   current: Sprint[];

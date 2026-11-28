@@ -6733,3 +6733,21 @@ project. Existing settings migrate so nothing visible changes.
   plugin-wide equivalent is filed as 0126df9e).
 - **Who decided.** The task body left the write-failure choice to the implementer. The design above came out of
   three gate rounds (reliability P1 drove the pre-flight temp). Gates are in `AGENT_LOG.md`.
+
+## 2026-11-28 — BOARDUI-15 (64c6cd1e): a board opens the active sprint; "All tasks" is `?sprint=*`
+
+- **Default.** `/boards/:slug` with no `?sprint=` and no `?task=` opens the project's one `active` iteration, written
+  to the URL by a history replace once the sprint list answers. The tasks are fetched once, already filtered. The
+  backlog (always active) is never picked. A `closing` sprint is not picked either, because its close is in progress.
+  Two active iterations, none, a failed list, or a list slower than 4 s (`DEFAULT_SPRINT_WAIT_MS`) all give all tasks.
+- **"All tasks" needs its own URL value, and it is `*`.** Clearing the param would be re-defaulted at once. `all` is a
+  legal sprint key (the server reserves only `backlog`, `none`, `active`), so `?sprint=all` would make such a sprint
+  unreachable. An empty `?sprint=` is easily stripped. `*` can never be a key, because keys start with a letter or
+  digit, and it is never sent to the server.
+- **`?task=` deep links skip the default** (TimerPill, My time). The dialog and its focus return want the task's card
+  on the board. Closing the dialog writes `sprint=*`, so the URL says what is shown.
+- **Accepted.** After the 4 s fallback the URL has no `sprint`, so a reload retries the default. ui-reviewer prefers
+  this; reliability-reviewer noted it as low and suggested writing `*`. An in-app link to the same, already-settled
+  board with no params shows all tasks without `sprint` in the URL. Both are documented in `ui/README.md`.
+- **Who decided.** The operator asked for the default; the feature-runner chose `*`, and ui-reviewer approved it over
+  `all` and empty.

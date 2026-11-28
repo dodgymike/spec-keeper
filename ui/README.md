@@ -378,10 +378,17 @@ modal. URL params:
   and `q` apply on top. A value that is not a plain sprint key, or the filter
   keywords `active`/`none`, is dropped from the URL and never sent. A key the project has no sprint for says "This
   project has no sprint <key>. Pick another sprint, or All tasks." instead of
-  loading.
+  loading. No `sprint` and no `task` opens the project's one `active` iteration
+  (BOARDUI-15), set in the URL by a history replace once the sprint list loads.
+  The board shows all tasks when there is no active iteration, more than one,
+  only a `closing` one, or the sprint list fails or takes more than about 4 s to
+  load. "All tasks" sets `sprint=*`, which is never a sprint key and is never
+  re-defaulted. A `task=` link opens on all tasks, and closing its dialog sets
+  `sprint=*`. Navigating in-app to a board URL with no params after the board
+  has settled shows all tasks without a `sprint` in the URL (accepted).
 
 Sprint picker and header (SPRINT-18). The "Sprint" select above the board
-offers "All tasks", "Backlog (unscheduled)", then the project's sprints in
+offers "All tasks" (which writes `?sprint=*`), "Backlog (unscheduled)", then the project's sprints in
 groups: Active, Planned and Past. With a sprint chosen, its header shows the
 name, state, dates, milestone and goal; the "Milestone <key>" in it links to that
 milestone on the Milestones page (`?milestone=<key>`). A writer also gets "Start sprint" on a

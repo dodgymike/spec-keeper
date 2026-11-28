@@ -9,7 +9,7 @@ vi.mock("../auth/session", () => ({
 import { ApiError } from "../api/client";
 import type { Sprint } from "../api/sprints";
 import { TaskConflictError, TaskForbiddenError, TaskNetworkError, TaskNotFoundError, TaskVersionConflictError } from "../api/tasksWrite";
-import { resumeTarget, canClose, canStart, closeFailure, closeOutcomeAfterReread, closedMessage, closeTargets, tasks, parseSprintParam, pickerGroups, sprintDates, startFailure, startOutcomeAfterReread, stateLabel } from "./sprintBoard";
+import { resumeTarget, canClose, canStart, closeFailure, closeOutcomeAfterReread, closedMessage, closeTargets, tasks, ALL_SPRINTS, pickDefaultSprint, parseSprintParam, pickerGroups, sprintDates, startFailure, startOutcomeAfterReread, stateLabel } from "./sprintBoard";
 
 const sp = (key: string, state: string, extra: Partial<Sprint> = {}) =>
   ({ key, name: key, state, kind: "iteration", start_date: null, end_date: null, ...extra }) as unknown as Sprint;
@@ -359,5 +359,32 @@ describe("resumeTarget (reviewer blocker: stale recorded target)", () => {
   });
   it("a status-0 failure reads as no response", () => {
     expect(closeFailure(new ApiError(0, "x", undefined), "S1").message).toBe("Not closed: no response from the server.");
+  });
+});
+
+describe("pickDefaultSprint (BOARDUI-15)", () => {
+  const backlog = sp("backlog", "active", { kind: "backlog" });
+  it("picks the one active iteration", () => {
+    expect(pickDefaultSprint([backlog, sp("S1", "closed"), sp("S2", "active"), sp("S3", "planned")])).toBe("S2");
+  });
+  it("ignores the always-active backlog", () => {
+    expect(pickDefaultSprint([backlog, sp("S3", "planned")])).toBeNull();
+    expect(pickDefaultSprint([sp("backlog", "active")])).toBeNull();
+  });
+  it("does not pick a closing sprint, nothing, or an ambiguous pair", () => {
+    expect(pickDefaultSprint([backlog, sp("S1", "closing")])).toBeNull();
+    expect(pickDefaultSprint([])).toBeNull();
+    expect(pickDefaultSprint([sp("S1", "active"), sp("S2", "active")])).toBeNull();
+  });
+  it("never picks a key the board could not use", () => {
+    expect(pickDefaultSprint([sp("a b", "active")])).toBeNull();
+    expect(pickDefaultSprint([sp("active", "active")])).toBeNull();
+  });
+});
+
+describe("ALL_SPRINTS", () => {
+  it("is not a sprint key, so no project's sprint (even one named all) collides with it", () => {
+    expect(parseSprintParam(ALL_SPRINTS)).toBeNull();
+    expect(parseSprintParam("all")).toBe("all");
   });
 });
