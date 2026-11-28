@@ -42,6 +42,13 @@ describe("chooseShell", () => {
     expect(chooseShell("signed-in", staff, "/boards")).toBe("staff");
   });
 
+  it("restoring: never redirects or picks a shell, on any URL", () => {
+    for (const path of ["/", "/boards", "/portal", "/portal/projects/a"]) {
+      expect(chooseShell("restoring", null, path)).toBe("restoring");
+      expect(chooseShell("restoring", client, path)).toBe("restoring");
+    }
+  });
+
   it("signed out or auth disabled: the URL decides, with no session to leak", () => {
     expect(chooseShell("signed-out", null, "/portal")).toBe("portal");
     expect(chooseShell("signed-out", null, "/")).toBe("staff");

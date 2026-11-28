@@ -7,7 +7,8 @@
  * This module holds NO app state and stores NO tokens - every function here
  * takes what it needs (access token, session, etc.) as an argument and
  * returns the raw result. `auth/session.ts` is the only place that keeps
- * tokens (in memory) and reacts to these results.
+ * tokens (access/id in memory; the refresh token also in sessionStorage) and
+ * reacts to these results.
  */
 
 // ---- config -----------------------------------------------------------
@@ -63,17 +64,42 @@ export class CognitoError extends Error {
  * the credential; user-scoped actions carry the caller's AccessToken in the
  * JSON body, still no SigV4.
  */
-async function idp<T = Record<string, unknown>>(action: string, body: Record<string, unknown>): Promise<T> {
-  const response = await fetch(idpEndpoint(), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-amz-json-1.1",
-      "X-Amz-Target": `AWSCognitoIdentityProviderService.${action}`,
-    },
-    body: JSON.stringify(body),
-  });
+async function idp<T = Record<string, unknown>>(
+  action: string,
+  body: Record<string, unknown>,
+  timeoutMs?: number,
+): Promise<T> {
+  // Optional abort bound (refresh only): a hung fetch must not hang the boot
+  // splash forever. The abort rejects with a DOMException (TimeoutError /
+  // AbortError), which session.ts classifies as transient.
+  let signal: AbortSignal | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (timeoutMs !== undefined) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      signal = AbortSignal.timeout(timeoutMs);
+    } else {
+      const controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      signal = controller.signal;
+    }
+  }
 
-  const text = await response.text();
+  let text: string;
+  let response: Response;
+  try {
+    response = await fetch(idpEndpoint(), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-amz-json-1.1",
+        "X-Amz-Target": `AWSCognitoIdentityProviderService.${action}`,
+      },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+    text = await response.text();
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   let json: Record<string, unknown> | null = null;
   try {
     json = text ? (JSON.parse(text) as Record<string, unknown>) : null;
@@ -419,13 +445,20 @@ export async function respondCustomAuth(
 // Refresh
 // =========================================================================
 
+/** Abort bound for the refresh call, so a hung network cannot hang the boot splash. */
+export const REFRESH_TIMEOUT_MS = 8000;
+
 /** Note: RefreshToken is NOT returned on refresh - callers must keep the original. */
 export async function refreshTokens(refreshToken: string): Promise<AuthenticationResult> {
-  const resp = await idp<AuthChallengeResponse>("InitiateAuth", {
-    AuthFlow: "REFRESH_TOKEN_AUTH",
-    ClientId: clientId(),
-    AuthParameters: { REFRESH_TOKEN: refreshToken },
-  });
+  const resp = await idp<AuthChallengeResponse>(
+    "InitiateAuth",
+    {
+      AuthFlow: "REFRESH_TOKEN_AUTH",
+      ClientId: clientId(),
+      AuthParameters: { REFRESH_TOKEN: refreshToken },
+    },
+    REFRESH_TIMEOUT_MS,
+  );
   if (!resp.AuthenticationResult) {
     throw new Error("Cognito did not return refreshed tokens.");
   }

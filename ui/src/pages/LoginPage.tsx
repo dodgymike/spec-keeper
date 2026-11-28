@@ -7,6 +7,7 @@ import {
   getRememberedEmail,
   setRememberedEmail,
 } from "../lib/rememberedEmail";
+import { RestoringSplash } from "../components/RestoringSplash";
 import "./LoginPage.css";
 
 type Mode = "passkey" | "otp-email" | "otp-code";
@@ -26,7 +27,9 @@ const STEP_HEADINGS: Record<Mode, string> = {
  * auth status to "signed-in" the instant the OTP completes, and App.tsx only
  * renders `LoginPage` while `status === "signed-out"`, so this component
  * would already have unmounted before any post-sign-in UI of its own could
- * paint.
+ * paint. Defence in depth: if it is ever rendered while a stored session is
+ * still being restored (`status === "restoring"`), it shows the neutral
+ * `RestoringSplash` instead of a sign-in form.
  */
 interface LoginPageProps {
   /** Card title. The client portal (PORTAL-4) passes its own brand. */
@@ -35,7 +38,15 @@ interface LoginPageProps {
   subtitle?: string;
 }
 
-export function LoginPage({ title = "Spec Server", subtitle = "Sign in to view the dashboard." }: LoginPageProps = {}) {
+// Reads session.getState() directly (not useAuth): LoginPage is rendered outside an
+// AuthProvider in tests, and a hook would throw there. The splash guard covers
+// the shells that mount LoginPage while the boot restore is still in flight.
+export function LoginPage(props: LoginPageProps = {}) {
+  if (session.getState().status === "restoring") return <RestoringSplash />;
+  return <LoginForm {...props} />;
+}
+
+function LoginForm({ title = "Spec Server", subtitle = "Sign in to view the dashboard." }: LoginPageProps) {
   const [mode, setMode] = useState<Mode>("passkey");
   // `remembered` is the email persisted from a prior opt-in sign-in (null when
   // none). When set, the passkey step is shown alone for that address; the

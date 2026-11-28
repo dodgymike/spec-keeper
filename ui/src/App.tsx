@@ -24,6 +24,7 @@ import * as cognito from "./auth/cognito";
 import * as session from "./auth/session";
 import { friendlyError } from "./auth/errors";
 import "./pages/LoginPage.css";
+import { RestoringSplash } from "./components/RestoringSplash";
 
 /**
  * One-shot "add a passkey?" offer shown right after an OTP/recovery-style
@@ -101,7 +102,9 @@ function PasskeyOfferScreen() {
  * status - a brand new human has no session yet. Otherwise `LoginPage`
  * (native WebAuthn passkey + email-OTP sign-in) replaces the app when
  * Cognito is configured and there is no session (`status ===
- * "signed-out"`). When Cognito is not configured, `status` is `"disabled"`
+ * "signed-out"`). While a stored refresh token is being exchanged at boot
+ * (`status === "restoring"`) `RestoringSplash` renders instead: never
+ * `LoginPage`, never a redirect. When Cognito is not configured, `status` is `"disabled"`
  * and the app behaves exactly as before (local-dev fallback). Right after an
  * OTP/recovery sign-in, `pendingPasskeyOffer` interposes `PasskeyOfferScreen`
  * before the routed app.
@@ -138,6 +141,7 @@ export default function App() {
   const shell = chooseShell(status, user, location.pathname);
   if (shell === "to-portal") return <Navigate to="/portal" replace />;
   if (shell === "to-staff") return <Navigate to="/" replace />;
+  if (shell === "restoring") return <RestoringSplash />;
   if (shell === "portal") return <PortalApp passkeyOffer={<PasskeyOfferScreen />} />;
 
   return (

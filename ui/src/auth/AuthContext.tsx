@@ -14,6 +14,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => session.subscribe(setState), []);
 
+  // Boot restore of a stored refresh token. Idempotent, so StrictMode's double
+  // effect run does not cause a second Cognito call.
+  useEffect(() => {
+    void session.restoreSession();
+  }, []);
+
   const value: AuthContextValue = {
     ...state,
     signOut: session.signOut,
