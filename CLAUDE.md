@@ -144,11 +144,28 @@ the same task. Hand off by releasing (`POST .../release`) or completing (`POST .
 5. **Run the stale-base pre-flight — mandatory before any commit** (see below).
 6. Commit on a feature branch; **never commit to `main`**.
 7. **Complete the task** (`POST .../complete` with `commit_sha`, `test_summary`, `proof_cmd`).
-   File discovered follow-ups (`POST .../tasks`), always with `sprint` (the active sprint's key, or `backlog`); read
+   File discovered follow-ups (`POST .../tasks`), always with `sprint` (the sprint of the milestone the work
+   delivers, usually the active one; `backlog` only if it is genuinely unplanned); read
    `advisories`, and on 422 `sprint_required` add the sprint and retry once. (The deployed server accepts `sprint` only
    after the sprint deploy, wave 28; an older one rejects the field with a 422.)
 8. Record decisions in `DECISIONS.md`; append to `AGENT_LOG.md`.
 9. Stop and report: files changed · test result · `git status` clean · next recommended task.
+
+**Planning cadence.** The Spec Server is the single record of work: work becomes a task before it
+starts, and a repo file or a chat is never its only record (`DECISIONS.md` → "planning cadence").
+Regenerate the `SPEC.md` mirror from `GET .../export` after backlog changes.
+- **Milestones** are outcomes a user or operator can verify, each with a `due_date` and a description
+  of what "done" means. Work that fits no open milestone gets a new milestone first.
+- **Sprints** are one-week `iteration`s, Friday → Thursday, each targeting exactly one open
+  milestone. Every task is placed in one. Keep the next one or two `planned` (dated, milestone
+  set, tasks placed), or milestone progress reads high.
+- **Every Friday** spec-keeper rolls over: close the old sprint with `carry_over_to` (prefer a
+  planned sprint of the SAME milestone), start the next with `If-Match`, and close any milestone
+  with nothing open and no open sprint. If carry-over would cross milestones, re-plan explicitly
+  (retarget the planned sprint or slip the due date) and leave a task note saying why.
+- **A missed Friday is caught up by the first session afterwards**, which dispatches spec-keeper to
+  roll over once per missed Friday. A session cron dies with its session, so the check on session
+  start is the durable rule.
 
 Do not batch unrelated tasks. Do not refactor unless the task asks for it. If the spec is wrong,
 fix the spec first. A task is not complete until documentation is updated.
