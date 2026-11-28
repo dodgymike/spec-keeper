@@ -2013,7 +2013,8 @@ curl -s -X PUT $B/me/project-folders -H 'If-Match: "v0"' -H 'Content-Type: appli
 ```
 
 - `PUT` replaces the **whole** layout. No `If-Match` → **428**; a stale one → **412** (re-GET, merge,
-  retry). Of concurrent PUTs on one version exactly one wins. Use `"v0"` for the first save.
+  retry). Of concurrent PUTs on one version exactly one wins. Use `"v0"` for the first save. A weak
+  `W/"v<n>"` (what Cloudflare hands back on a compressed response) is accepted as `"v<n>"`.
 - A folder `id` that is a valid UUID is kept, **normalised** to canonical lowercase 8-4-4-4-12 (so an
   uppercase or `{braced}` id comes back in canonical form — track folders by the id the server
   returns); omit it and the server assigns one. Array order is authoritative — `position` is accepted
