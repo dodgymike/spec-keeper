@@ -38,6 +38,9 @@ interface LoginPageProps {
   subtitle?: string;
 }
 
+// Reads session.getState() directly (not useAuth): LoginPage is rendered outside an
+// AuthProvider in tests, and a hook would throw there. The splash guard covers
+// the shells that mount LoginPage while the boot restore is still in flight.
 export function LoginPage(props: LoginPageProps = {}) {
   if (session.getState().status === "restoring") return <RestoringSplash />;
   return <LoginForm {...props} />;

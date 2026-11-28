@@ -60,9 +60,12 @@ OAuth/PKCE redirect. The auth code lives in `src/auth/`:
   **in memory only** (never in any storage); the refresh token is also kept in
   `sessionStorage` (key `spec.auth.refresh`, tab-scoped) so a reload restores
   the session behind a "Restoring your session" splash (`status ===
-  "restoring"`). Only a Cognito `NotAuthorizedException` signs the user out; a
-  network/5xx refresh failure keeps the session after one retry. See
-  `SECURITY.md` section 1 for the trade-off.
+  "restoring"`). Only a Cognito `NotAuthorizedException` signs a signed-in user
+  out; transient failures (network, the 8 s refresh timeout, 5xx, throttling)
+  get one retry and any other error is not retried, and both keep the session.
+  A failed boot restore drops the token and signs out. See `SECURITY.md`,
+  "Auth tokens: access/id in memory, refresh token in sessionStorage", for the
+  trade-off.
 - `src/auth/config.ts` / `src/auth/errors.ts` - env-driven config
   (region/user pool/client id) and typed Cognito error mapping.
 - `src/auth/AuthContext.tsx` - a small React context wrapping that singleton
@@ -1278,8 +1281,10 @@ npm run typecheck  # tsc --noEmit only
 
 ## Security
 
-Auth tokens live **in memory only** (no `localStorage`), so any XSS is
-session-theft-grade. `ui/SECURITY.md` records the standing guardrail:
+Access and id tokens live **in memory only**; the Cognito refresh token is
+also kept in tab-scoped `sessionStorage` (never `localStorage`), so an XSS can
+steal a refresh token that outlives the page and any XSS is session-theft-grade
+(see `ui/SECURITY.md`). `ui/SECURITY.md` records the standing guardrail:
 `dangerouslySetInnerHTML` / `innerHTML`, an untrusted markdown/HTML renderer,
 or relaxing the CSP to `'unsafe-inline'` / `'unsafe-eval'` are each an
 automatic **P0** requiring explicit security review before merge. The CSP is

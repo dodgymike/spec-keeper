@@ -6625,8 +6625,10 @@ project. Existing settings migrate so nothing visible changes.
 - **Mechanism.** A new `AuthStatus` "restoring" at boot when Cognito is configured and a token is stored; `AuthProvider`
   calls the idempotent `restoreSession()`; every shell (App, `chooseShell`, PortalApp, LoginPage) shows a neutral
   `RestoringSplash`, never `LoginPage` and never a redirect. A failed restore drops the token and goes signed-out.
-- **Refresh failures.** Sign out ONLY on `NotAuthorizedException`. Network error, 5xx, `TooManyRequestsException` and any
-  other unexpected error are treated as transient: one retry after 1000 ms, then the session is kept (the next call
-  tries again). The boot restore is the exception, since there is no session to keep.
+- **Refresh failures.** Sign out ONLY on `NotAuthorizedException`. Transient (network `TypeError`, abort/timeout,
+  5xx, `TooManyRequestsException`, `LimitExceededException`): one retry after 1000 ms, then the session is kept. Any
+  other error (deterministic 4xx, plain Error): no retry, session kept. The refresh fetch is bounded by an 8 s timeout
+  (`REFRESH_TIMEOUT_MS`) so the splash cannot hang. The boot restore is the exception (any final failure drops the
+  token and signs out). A session epoch discards a refresh result that lands after sign-out or a new sign-in.
 - **Cost.** An XSS can now steal a 30-day refresh token that outlives the page. Mitigations are in `ui/SECURITY.md`
-  section 1 (CSP, sign-out clears it and revokes, consider a shorter refresh-token validity).
+  (CSP, sign-out clears it and attempts to revoke it, consider a shorter refresh-token validity).

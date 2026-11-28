@@ -7,8 +7,9 @@ The dashboard holds the Cognito **access and id tokens in memory only**
 **refresh token is also kept in `sessionStorage`** (one key, `spec.auth.refresh`,
 nothing else), so a reload or a discarded tab restores the session silently
 (the app shows a "Restoring your session" splash, then the app). `sessionStorage`
-is tab-scoped: it survives a reload and a tab discard, but not a new tab or a
-browser restart. An opt-in *email* string is also persisted in `localStorage`
+is tab-scoped: it survives a reload and a tab discard, but not a brand-new tab
+or a browser restart. Note that "Duplicate tab" and `window.open` / opener
+navigations COPY the tab's `sessionStorage`, so the copy starts with the token. An opt-in *email* string is also persisted in `localStorage`
 (never a token).
 
 **Why (operator decision 2026-11-28, `DEC-HUMANAUTH-REFRESH-SESSIONSTORAGE`).**
@@ -31,13 +32,20 @@ So the automatic-P0 list below matters even more than before. Mitigations:
   baseline) is the primary defence; do not relax it.
 - Sign-out clears the stored token (`clearTokens`), and so does every path that
   ends the session (Cognito rejecting the refresh token, a failed boot restore).
-  Sign-out also calls Cognito `GlobalSignOut`, which revokes the refresh token.
+  Sign-out ATTEMPTS Cognito `GlobalSignOut` (best-effort: errors are swallowed,
+  and it is skipped when no live access token is in memory, e.g. while
+  restoring or after expiry). In those cases the refresh token may stay valid at
+  Cognito until its 30-day expiry even though it is gone from the tab.
 - Token revocation is enabled on the app client.
 - Consider shortening the refresh-token validity in the Cognito app client
   (infra change, not done here).
-- Failure handling never widens exposure: only a `NotAuthorizedException` signs
-  the user out, so a network blip no longer wipes the session, but storage is
-  best-effort and never a correctness dependency (every access is try/catch).
+- Failure handling: only a `NotAuthorizedException` signs a signed-in user out.
+  Transient failures (network, the 8 s refresh timeout, 5xx, throttling) get
+  one retry; any other error is not retried. All of these keep the session, so
+  a deterministic non-NotAuthorized error keeps the session, and its stored
+  token, until sign-out. A failed boot restore drops the token and signs out.
+  Storage is best-effort and never a correctness dependency (every access is
+  try/catch).
 
 ## Automatic P0 — requires explicit security review before merge
 

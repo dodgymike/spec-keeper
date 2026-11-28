@@ -10,7 +10,7 @@ export function RestoringSplash() {
   return (
     <div className="login">
       <div className="login__card">
-        <p className="login__status" role="status" aria-live="polite">
+        <p className="login__status" role="status">
           Restoring your session…
         </p>
       </div>

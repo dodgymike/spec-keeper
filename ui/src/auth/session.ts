@@ -4,7 +4,7 @@
  * AND in `sessionStorage` (one key, tab-scoped), so a reload or a discarded tab
  * restores the session silently instead of showing the sign-in screen (operator
  * decision 2026-11-28, DEC-HUMANAUTH-REFRESH-SESSIONSTORAGE; it reverses HA-4's
- * memory-only rule, see `ui/SECURITY.md` section 1). It drives them via the
+ * memory-only rule, see `ui/SECURITY.md`, "Auth tokens: access/id in memory, refresh token in sessionStorage"). It drives them via the
  * stateless Cognito-IDP client in `cognito.ts` (native WebAuthn passkeys +
  * email-OTP - no Hosted UI, no OAuth/PKCE redirect).
  *
@@ -15,10 +15,15 @@
  * dependency: every access is guarded like `lib/rememberedEmail.ts`.
  *
  * Refresh failures: only a Cognito `NotAuthorizedException` (the refresh token
- * is expired or revoked) signs the user out. Anything else (network error, 5xx,
- * throttling, any unexpected error) keeps the session and gets ONE retry after
- * `REFRESH_RETRY_DELAY_MS`. The exception is the boot restore, where there is no
- * session to keep, so a final failure drops the stored token and goes signed-out.
+ * is expired or revoked) signs a signed-in user out. TRANSIENT failures (network
+ * `TypeError`, an abort/timeout - the refresh fetch is bounded by
+ * `REFRESH_TIMEOUT_MS` = 8 s - a Cognito 5xx, `TooManyRequestsException`,
+ * `LimitExceededException`) get ONE retry after `REFRESH_RETRY_DELAY_MS`, then
+ * the session is kept. Any OTHER error (a deterministic 4xx, a plain Error) is
+ * not retried and also keeps the session. The exception is the boot restore,
+ * where there is no session to keep: any final failure drops the stored token
+ * and goes signed-out. A session epoch (bumped by sign-out and by a new
+ * sign-in) makes a late refresh result harmless: it is discarded.
  *
  * `client.ts` (the API client) is a plain module, not a React component, so
  * it talks to this singleton directly via `getAccessToken()` /
@@ -173,6 +178,13 @@ function initialStatus(): AuthStatus {
 }
 
 let tokens: TokenSet | null = null;
+/**
+ * Bumped by clearTokens() (sign-out) and adoptTokens() (a new ceremony sign-in),
+ * never by a refresh's own applyTokens. A refresh captures it at start and
+ * discards its result if it moved, so a late result can neither resurrect a
+ * signed-out session nor sign out / overwrite a newer one.
+ */
+let sessionEpoch = 0;
 let authState: AuthState = {
   status: initialStatus(),
   user: null,
@@ -227,6 +239,12 @@ function applyTokens(result: AuthenticationResult, pendingPasskeyOffer: boolean,
  * omit it (or pass `false`) for ordinary passkey sign-in.
  */
 export function adoptTokens(result: AuthenticationResult, options?: { offerPasskey?: boolean }): void {
+  // A new ceremony: supersede any in-flight refresh and inherit nothing from the
+  // previous session (a result with no RefreshToken must not keep the old one).
+  sessionEpoch++;
+  refreshInFlight = null;
+  tokens = null;
+  if (!result.RefreshToken) dropStoredRefreshToken();
   applyTokens(result, options?.offerPasskey ?? false);
 }
 
@@ -237,6 +255,8 @@ export function dismissPasskeyOffer(): void {
 }
 
 function clearTokens(): void {
+  sessionEpoch++;
+  refreshInFlight = null;
   tokens = null;
   dropStoredRefreshToken();
 }
@@ -253,6 +273,20 @@ function isRefreshTokenRejected(err: unknown): boolean {
   return err instanceof cognito.CognitoError && err.cognitoType === "NotAuthorizedException";
 }
 
+/** Worth one retry: network failure, abort/timeout, 5xx, throttling. Anything else is deterministic. */
+function isTransient(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof cognito.CognitoError) {
+    return (
+      err.status >= 500 ||
+      err.cognitoType === "TooManyRequestsException" ||
+      err.cognitoType === "LimitExceededException"
+    );
+  }
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
 function signedOutState(): void {
   clearTokens();
   setState({ status: "signed-out", user: null, pendingPasskeyOffer: false });
@@ -261,15 +295,18 @@ function signedOutState(): void {
 /**
  * Exchange the refresh token for fresh tokens (single-flight).
  *
- * Classification: `NotAuthorizedException` signs out. EVERYTHING else (network
- * `TypeError`, 5xx, `TooManyRequestsException`, any unexpected error) is
- * treated as transient: one retry after `REFRESH_RETRY_DELAY_MS`, and if that
- * fails too the session is left exactly as it was (tokens kept, a later call
- * tries again) and `undefined` is returned. During the boot restore there is
- * no session to keep, so a final failure signs out and drops the stored token.
+ * Classification: `NotAuthorizedException` signs out. Transient errors
+ * (see `isTransient`) get one retry after `REFRESH_RETRY_DELAY_MS`; any other
+ * error is not retried. After a final failure a signed-in session is left as it
+ * was (tokens kept, a later call tries again) and `undefined` is returned.
+ * During the boot restore there is no session to keep, so any final failure
+ * signs out and drops the stored token. If the session epoch moved while we
+ * waited (sign-out, or a new sign-in) the result - success or error - is
+ * discarded: no applyTokens, no sign-out, no storage write.
  */
 async function refresh(): Promise<string | undefined> {
   if (refreshInFlight) return refreshInFlight;
+  const epoch = sessionEpoch;
   const restoring = authState.status === "restoring";
   const refreshToken = restoring ? readStoredRefreshToken() : tokens?.refreshToken;
   if (!refreshToken) {
@@ -280,20 +317,20 @@ async function refresh(): Promise<string | undefined> {
     for (let tries = 0; ; tries++) {
       try {
         const result = await cognito.refreshTokens(refreshToken);
-        // A sign-out (or sign-in) that landed mid-restore wins; do not resurrect it.
-        if (restoring && authState.status !== "restoring") return undefined;
+        if (epoch !== sessionEpoch) return undefined;
         // A silent token refresh never changes whether a passkey offer is
         // pending - carry the current value forward rather than resetting it.
         applyTokens(result, authState.pendingPasskeyOffer, refreshToken);
         return tokens?.accessToken;
       } catch (err) {
-        if (restoring && authState.status !== "restoring") return undefined;
+        if (epoch !== sessionEpoch) return undefined;
         if (isRefreshTokenRejected(err)) {
           signedOutState();
           return undefined;
         }
-        if (tries === 0) {
+        if (tries === 0 && isTransient(err)) {
           await new Promise<void>((resolve) => setTimeout(resolve, REFRESH_RETRY_DELAY_MS));
+          if (epoch !== sessionEpoch) return undefined;
           continue;
         }
         if (restoring) signedOutState();
