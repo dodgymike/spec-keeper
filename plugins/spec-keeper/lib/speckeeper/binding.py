@@ -157,22 +157,53 @@ def _valid_intent(rec) -> bool:
             and isinstance(rec.get("at", 0), (int, float)) and not isinstance(rec.get("at", 0), bool))
 
 
-def claim_intent(data_dir: str, nonce: str, session: str | None = None) -> dict | None:
+def _fallback_ok(data_dir: str, sub: str, create: bool = False) -> bool:
+    """For a ``fallback`` directory (CCPLUGIN-72): it and its ``sub`` directory must be trusted (``fsutil.trusted_dir``:
+    a real directory, ours, not group/world-writable). ``create`` makes ``sub`` 0700 first."""
+    from speckeeper.fsutil import trusted_dir
+    if not trusted_dir(data_dir):
+        return False
+    p = os.path.join(data_dir, sub)
+    if create:
+        try:
+            os.makedirs(p, mode=0o700, exist_ok=True)
+        except OSError:
+            return False
+    return trusted_dir(p)
+
+
+def claim_intent(data_dir: str, nonce: str, session: str | None = None, fallback: bool = False) -> dict | None:
     """Claim a pending intent exactly once: an atomic rename into ``claimed/``, so of two racing hooks one wins and
     the other gets None. A malformed record is consumed and ignored. With ``session``, an intent written in ANOTHER
     session is left pending, untouched (a session that merely saw its nonce, e.g. by reading a shared log, must never
-    consume it; security gate). The pending file is write-once, so peeking first has no meaningful race."""
+    consume it; security gate). The pending file is write-once, so peeking first has no meaningful race.
+
+    ``fallback`` (the CCPLUGIN-72 fallback directory, see ``fsutil.fallback_dir``): only an intent naming exactly
+    ``session`` is claimed (never a session-less one, which any session could otherwise take), and only from trusted
+    ``pending/`` and ``claimed/`` directories. The claim stays inside that directory, so a different filesystem from
+    the data dir is never a cross-device rename."""
     if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
         return None
     src = os.path.join(data_dir, "pending", nonce + ".json")
-    if session is not None:
+    if fallback:
+        if not isinstance(session, str) or not _fallback_ok(data_dir, "pending"):
+            return None
+        peek = _read_json(src, MAX_PENDING_BYTES)
+        if not isinstance(peek, dict) or peek.get("session") != session:
+            return None
+    elif session is not None:
         peek = _read_json(src, MAX_PENDING_BYTES)
         if isinstance(peek, dict) and peek.get("session") not in (None, session):
             return None
     dst_dir = os.path.join(data_dir, "claimed")
     try:
-        os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+        if fallback:
+            if not _fallback_ok(data_dir, "claimed", create=True):
+                return None
+        else:
+            os.makedirs(dst_dir, mode=0o700, exist_ok=True)
         dst = os.path.join(dst_dir, "%s.%d.json" % (nonce, os.getpid()))
+        written = os.lstat(src).st_mtime  # the write time, before the claim's utime replaces it
         os.rename(src, dst)
     except OSError:
         return None
@@ -181,11 +212,31 @@ def claim_intent(data_dir: str, nonce: str, session: str | None = None) -> dict 
     except OSError:
         pass
     rec = _read_json(dst, MAX_PENDING_BYTES)
+    if fallback and not (isinstance(rec, dict) and rec.get("session") == session):
+        # swapped between the peek and the rename (the fallback is shared): never consume it, put it back with its
+        # own write time, so its session still sweeps it in write order
+        try:
+            os.rename(dst, src)
+            os.utime(src, (written, written))
+        except OSError:
+            pass
+        return None
     if not _valid_intent(rec):
         done_intent(dst)
         return None
     rec["_claimed"] = dst  # delete it with done_intent() only AFTER the binding is saved (reliability gate)
+    rec["_written"] = written_bound(rec, written)
     return rec
+
+
+def written_bound(rec: dict, *times) -> float:
+    """When an intent was written, at the latest: the minimum of its file time(s), its own ``at`` and now. A forged
+    value can only make it earlier, so a late close bounded by it (``Bindings.apply(written_at=...)``) closes less,
+    never more (CCPLUGIN-72)."""
+    cands = [time.time()] + [t for t in times if _ts_ok(t)]
+    if _ts_ok(rec.get("at")):
+        cands.append(float(rec["at"]))
+    return min(cands)
 
 
 def done_intent(path) -> None:
@@ -197,31 +248,43 @@ def done_intent(path) -> None:
             pass
 
 
-def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, now: float | None = None) -> int:
+def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, now: float | None = None,
+                    fallback: bool = False) -> int:
     """A hook killed between claiming an intent and saving its binding leaves it in ``claimed/``: re-claim this
     session's leftovers older than ``older_than`` (a rename to our own pid keeps the claim exclusive) and apply them
-    to the session context; re-applying is idempotent. Others' leftovers older than a day are deleted."""
+    to the session context; re-applying is idempotent. Others' leftovers older than a day are deleted, except in a
+    ``fallback`` directory (CCPLUGIN-72), which must be trusted and where nothing but this session's is touched."""
     now = time.time() if now is None else now
     d = os.path.join(data_dir, "claimed")
+    if fallback and not _fallback_ok(data_dir, "claimed"):
+        return 0
     try:
         names = os.listdir(d)
     except OSError:
         return 0
+
+    def _claim_time(name):
+        try:
+            return os.lstat(os.path.join(d, name)).st_mtime
+        except OSError:
+            return 0.0
+
     n = 0
-    for name in names:
+    for name in sorted(names, key=lambda nm: (_claim_time(nm), nm)):  # claim order, never directory order
         parts = name.split(".")
         if len(parts) != 3 or parts[2] != "json" or not _NONCE.fullmatch(parts[0]):
             continue
         path = os.path.join(d, name)
         try:
-            age = now - os.lstat(path).st_mtime
+            claimed_at = os.lstat(path).st_mtime  # the claim time: an upper bound on when it was written
         except OSError:
             continue
+        age = now - claimed_at
         if age < older_than:
             continue
         rec = _read_json(path, MAX_PENDING_BYTES)
         if not _valid_intent(rec) or rec.get("session") != store.session:
-            if age > 86400:
+            if age > 86400 and not fallback:
                 done_intent(path)
             continue
         mine = os.path.join(d, "%s.%d.json" % (parts[0], os.getpid()))
@@ -230,7 +293,8 @@ def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, 
             os.utime(mine)  # fresh mtime: a concurrent recoverer never takes it again while we apply it
         except OSError:
             continue
-        store.apply(SESSION, dict(rec, agent=None), at=now, source="recovered")
+        store.apply(SESSION, dict(rec, agent=None), at=now, source="recovered",
+                    written_at=written_bound(rec, claimed_at, now))
         done_intent(mine)
         n += 1
     return n
@@ -240,6 +304,13 @@ def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, 
 def _ts_ok(v) -> bool:
     """A finite, non-boolean number: a planted NaN or Infinity never reaches a run summary (security gate, CCPLUGIN-9)."""
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _since(b: dict) -> float:
+    """Since when a binding stands, for a late close (CCPLUGIN-72): the write time of the intent that opened it when
+    that intent was applied late (``written_at``), else ``bound_at``."""
+    w = b.get("written_at")
+    return float(w) if _ts_ok(w) else b["bound_at"]
 
 
 def _note_segment_start(s: dict, stop: float, first_after) -> None:
@@ -354,9 +425,14 @@ class Bindings:
         return b
 
     def apply(self, context: str, rec: dict, at: float | None = None, source: str = "cli",
-              context_agent: str | None = None) -> list[dict]:
+              context_agent: str | None = None, written_at: float | None = None) -> list[dict]:
         """Apply one claimed intent, under the session lock. ``context`` is the claiming hook's context and
-        ``context_agent`` its ``agent_type``. Returns the bindings it touched."""
+        ``context_agent`` its ``agent_type``. Returns the bindings it touched.
+
+        ``written_at`` (a swept or recovered intent, applied late; CCPLUGIN-72): a close then ends only bindings
+        bound at or before it was written, never a live binding opened since. A stranded ``released`` from days ago
+        must not end today's run of that task. Callers pass the minimum of the times they have, clamped to now, so
+        a forged value can only make it close less."""
         from speckeeper.fsutil import locked
         at = time.time() if at is None else float(at)
         event, task, agent = rec.get("event"), rec.get("task"), rec.get("agent")
@@ -366,9 +442,12 @@ class Bindings:
             d = self._load(may_reset=True)
             bs = d["bindings"]
             touched: list[dict] = []
+            def before(b):  # bound when this (late) intent was written; a binding opened late carries its own
+                return written_at is None or _since(b) <= written_at
+
             if event in CLOSING:
                 for b in bs:  # EVERY open or waiting binding of the task in the session, any context
-                    if b["task"] == task and b["unbound_at"] is None:
+                    if b["task"] == task and b["unbound_at"] is None and before(b):
                         b["events"].append({"event": event, "at": at})
                         b["unbound_at"] = at
                         touched.append(b)
@@ -381,7 +460,7 @@ class Bindings:
                 if explicit:  # an explicit bind takes over a waiting OR adopted binding of this task elsewhere
                     for b in bs:
                         if b["task"] == task and b["unbound_at"] is None and b["context"] != context and (
-                                b["context"] == AWAITING or b["source"] == "adopted"):
+                                b["context"] == AWAITING or b["source"] == "adopted") and before(b):
                             b["unbound_at"] = at
                             b["events"].append({"event": "taken-over-explicitly", "at": at, "by": context})
                 open_ = [b for b in bs if b["context"] == target and b["task"] == task and b["unbound_at"] is None
@@ -389,6 +468,11 @@ class Bindings:
                 if not open_:
                     open_ = [self._open_binding(bs, target, task, at, "explicit" if explicit else source,
                                                 agent if target == AWAITING else (agent or context_agent), d)]
+                    # when its opening intent was WRITTEN, which a later late close compares (CCPLUGIN-72): a live
+                    # binding's bound_at is the claim time, later than a close written in the same Bash call
+                    w = written_at if written_at is not None else rec.get("_written")
+                    if _ts_ok(w):
+                        open_[0]["written_at"] = float(min(w, at))
                 for b in open_:
                     b["events"].append({"event": event, "at": at})
                     touched.append(b)
@@ -436,6 +520,8 @@ class Bindings:
             w["unbound_at"] = at
             w["events"].append({"event": "adopted", "at": at, "by": context})
             b = self._open_binding(bs, context, w["task"], w["bound_at"], "adopted", agent_type, d)
+            if _ts_ok(w.get("written_at")):  # it stands since the waiting claim's intent was written (CCPLUGIN-72)
+                b["written_at"] = float(w["written_at"])
             b["events"].append({"event": "started", "at": w["bound_at"]})
             self._save(d)
             return [b]
@@ -608,40 +694,65 @@ class Bindings:
 
 
 def sweep_orphans(data_dir: str, store: Bindings, older_than: float = ORPHAN_AFTER_SECONDS,
-                  now: float | None = None, budget_seconds: float = 0.5) -> int:
+                  now: float | None = None, budget_seconds: float = 0.5, fallback: bool = False,
+                  also_fallback: str | None = None) -> int:
     """This session's unclaimed intents older than ``older_than`` become session-level bindings marked
-    ``orphaned`` (counted in reports). Another live session's intents are never swept."""
+    ``orphaned``. Another live session's intents are never swept. (``metrics.plan`` never posts a session-level
+    binding: an orphan is kept as evidence in the store and never becomes an agent run.)
+
+    They are taken in the order they were WRITTEN (file time, then name; ``atomic_write`` sets it once and nothing
+    here touches a pending file), never directory order: a ``completed`` applied before its ``started`` would close
+    nothing and leave the binding open for good (CCPLUGIN-72, where a whole session's intents are recovered at once).
+    A late close ends only bindings bound before the intent was written (``Bindings.apply(written_at=...)``), so a
+    stale ``released`` never ends a live run of the same task.
+
+    ``fallback`` (CCPLUGIN-72): ``data_dir`` is the fallback directory a CLI with no data-dir variable wrote to.
+    ``also_fallback``: sweep that directory too, in the SAME write-ordered pass as ``data_dir``, so an older
+    ``started`` stranded there is never applied after a newer ``completed`` from the data dir. A fallback directory
+    must be trusted (``fsutil.trusted_dir``) and only this session's intents are claimed from it. The only other
+    file removed there is a session-less intent older than a day, which no session can ever claim (as in the data
+    dir); another session's intents are left for that session."""
     now = time.time() if now is None else now
-    d = os.path.join(data_dir, "pending")
-    try:
-        names = os.listdir(d)
-    except OSError:
-        return 0
-    n = 0
-    budget_end = time.monotonic() + budget_seconds  # the whole directory, bounded by time rather than a name cap
-    for name in names:
-        if time.monotonic() > budget_end:
-            break
-        if not (name.endswith(".json") and _NONCE.fullmatch(name[:-5])):
+    sources = [(data_dir, fallback)] + ([(also_fallback, True)] if also_fallback else [])
+    entries = []
+    for src_dir, is_fb in sources:
+        if is_fb and not _fallback_ok(src_dir, "pending"):
             continue
-        path = os.path.join(d, name)
+        d = os.path.join(src_dir, "pending")
         try:
-            age = now - os.lstat(path).st_mtime
+            names = os.listdir(d)
         except OSError:
             continue
+        for name in names:  # one lstat each: cheap next to the read and the store write per intent below
+            if not (name.endswith(".json") and _NONCE.fullmatch(name[:-5])):
+                continue
+            try:
+                entries.append((os.lstat(os.path.join(d, name)).st_mtime, name, src_dir, is_fb))
+            except OSError:
+                continue
+    entries.sort()
+    n = 0
+    budget_end = time.monotonic() + budget_seconds  # the whole directory, bounded by time rather than a name cap
+    for mtime, name, src_dir, is_fb in entries:
+        if time.monotonic() > budget_end:
+            break
+        path = os.path.join(src_dir, "pending", name)
+        age = now - mtime
         if age < older_than:
             continue
         peek = _read_json(path, MAX_PENDING_BYTES)
         # only THIS session's intents: one with no session (a CLI run outside Claude Code) is never swept here, or
         # every session's Stop would race to orphan it (security gate); another session's, or a session-less one,
-        # is garbage-collected after a day so the directory cannot grow without bound
+        # is garbage-collected after a day so the directory cannot grow without bound. In the fallback directory,
+        # which other sessions share, only a session-less one is: another session's waits for that session.
         if not isinstance(peek, dict) or peek.get("session") != store.session:
-            if age > 86400:
+            if age > 86400 and (not is_fb or (isinstance(peek, dict) and peek.get("session") is None)):
                 done_intent(path)
             continue
-        rec = claim_intent(data_dir, name[:-5], store.session)
+        rec = claim_intent(src_dir, name[:-5], store.session, fallback=is_fb)
         if rec:
-            store.apply(SESSION, dict(rec, agent=None), at=now, source="orphaned")
+            store.apply(SESSION, dict(rec, agent=None), at=now, source="orphaned",
+                        written_at=rec.get("_written"))
             done_intent(rec.get("_claimed"))
             n += 1
     return n

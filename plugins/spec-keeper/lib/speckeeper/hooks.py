@@ -37,6 +37,8 @@ MAX_STDIN_BYTES = 1024 * 1024
 STDIN_WAIT_SECONDS = 1.0
 _EVENT = re.compile(r"[A-Za-z]{1,32}")
 _SESSION = re.compile(r"[A-Za-z0-9-]{1,64}")
+#: A data-dir path that is safe inside ``'...'`` in a sourced shell file: printable ASCII, no quote (CCPLUGIN-72).
+_SAFE_PATH = re.compile(r"/[\x20-\x26\x28-\x7e]{0,1023}", re.ASCII)
 LOG_NAME = "log"
 MAX_LOG_BYTES = 256 * 1024
 
@@ -106,8 +108,26 @@ def log(event: str, what: str) -> None:
 
 
 # ---------------------------------------------------------------------------------------- handlers
+def _exportable_data_dir() -> str | None:
+    """This hook's ``$CLAUDE_PLUGIN_DATA`` for ``SPECKEEPER_DATA_DIR`` (CCPLUGIN-72), or None: an absolute path of
+    printable ASCII with no single quote (so it is one shell word inside ``'...'``), and a trusted directory once
+    ``fsutil.data_dir()`` has created it (ours, not a symlink, not group/world-writable)."""
+    from speckeeper import fsutil
+    base = os.environ.get("CLAUDE_PLUGIN_DATA")
+    if not base or not os.path.isabs(base) or not _SAFE_PATH.fullmatch(base):
+        return None
+    try:
+        fsutil.data_dir()
+    except OSError:
+        return None
+    return base if fsutil.trusted_dir(base) else None
+
+
 def on_session_start(payload: dict, cfg) -> None:
-    """Export ``SPECKEEPER_SESSION_ID`` to the session's Bash commands through ``$CLAUDE_ENV_FILE``.
+    """Export ``SPECKEEPER_SESSION_ID`` and ``SPECKEEPER_DATA_DIR`` to the session's Bash commands through
+    ``$CLAUDE_ENV_FILE``. The data dir matters because a ``speckeeper`` CLI run from the Bash tool does NOT get
+    ``CLAUDE_PLUGIN_DATA``: without it the CLI wrote its intents to the fallback directory, where no hook looked, so
+    nothing was ever bound or sent (CCPLUGIN-72). It is exported only when ``_exportable_data_dir`` accepts it.
 
     Observed on Claude Code 2.1.329: each SessionStart hook gets its OWN env file (``.../sessionstart-hook-<n>.sh``),
     and the file does NOT exist yet when the hook runs; the hook creates it. So this function:
@@ -115,16 +135,19 @@ def on_session_start(payload: dict, cfg) -> None:
     * creates the file with ``O_CREAT|O_EXCL|O_NOFOLLOW`` (mode 0600) in its existing parent directory; or, if it
       already exists (a re-fired SessionStart: resume, compact, fork), appends to it only if it is a regular file
       owned by this user with a single link, opened ``O_NOFOLLOW`` and checked with ``fstat`` on that descriptor;
-    * is idempotent: nothing is written when the LAST ``export SPECKEEPER_SESSION_ID=`` line already names this
-      session; a fork's new id is appended and, the file being sourced in order, wins;
-    * writes one ``\n``-terminated line in a single write, preceded by a newline if the file does not end in one;
+    * is idempotent per variable: a line is written only when the LAST ``export <NAME>=`` line for that variable does
+      not already say it; a fork's new id is appended and, the file being sourced in order, wins;
+    * writes its ``\n``-terminated lines in a single write, preceded by a newline if the file does not end in one;
       a short write (disk full) is truncated back so the sourced file never holds a torn line.
     Writes nothing when ``CLAUDE_ENV_FILE`` is unset or relative, or the session id is not id-shaped."""
     envfile = os.environ.get("CLAUDE_ENV_FILE")
     sid = payload.get("session_id")
     if not envfile or not os.path.isabs(envfile) or not (isinstance(sid, str) and _SESSION.fullmatch(sid)):
         return
-    line = ("export SPECKEEPER_SESSION_ID='%s'\n" % sid).encode("ascii")  # id-shaped: no quote can occur
+    wanted = [("SPECKEEPER_SESSION_ID", sid)]  # id-shaped: no quote can occur
+    dd = _exportable_data_dir()
+    if dd is not None:
+        wanted.append(("SPECKEEPER_DATA_DIR", dd))
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(envfile, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
@@ -140,10 +163,15 @@ def on_session_start(payload: dict, cfg) -> None:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
             return
         existing = os.pread(fd, min(st.st_size, MAX_ENV_FILE_BYTES), max(0, st.st_size - MAX_ENV_FILE_BYTES))
-        ours = [ln for ln in existing.split(b"\n") if ln.startswith(b"export SPECKEEPER_SESSION_ID=")]
-        if ours and ours[-1] + b"\n" == line:
+        lines = b""
+        for name, value in wanted:
+            line = ("export %s='%s'\n" % (name, value)).encode("ascii")
+            ours = [ln for ln in existing.split(b"\n") if ln.startswith(("export %s=" % name).encode("ascii"))]
+            if not (ours and ours[-1] + b"\n" == line):
+                lines += line
+        if not lines:
             return
-        buf = (b"\n" if existing and not existing.endswith(b"\n") else b"") + line
+        buf = (b"\n" if existing and not existing.endswith(b"\n") else b"") + lines
         n = os.write(fd, buf)
         if n != len(buf):
             os.ftruncate(fd, st.st_size)  # never leave a torn line in a file Claude Code sources
@@ -169,7 +197,7 @@ def on_post_tool_use(payload: dict, cfg) -> None:
     """Binder (CCPLUGIN-8): a subagent context seen for the first time adopts a binding waiting for its type, then
     each CLI intent named by a nonce in this call's output is claimed and bound (see ``binding``)."""
     from speckeeper import binding
-    from speckeeper.fsutil import data_dir
+    from speckeeper.fsutil import data_dir, fallback_dir
     sid = _session_of(payload)
     if sid is None:
         return
@@ -183,8 +211,13 @@ def on_post_tool_use(payload: dict, cfg) -> None:
         # is marked resumed, so its later work opens a new segment (CCPLUGIN-9)
         touched += store.adopt(ctx, ctype, note_active=True, start=False, first=_first_row(payload, sid, ctx),
                                first_after=_first_row_after(payload, sid, ctx))
+    fb = False  # resolved at the first nonce miss only: most Bash calls print no nonce
     for n in binding.find_nonces(payload):
         rec = binding.claim_intent(d, n, sid)  # another session's intent is left pending, never consumed here
+        if rec is None:
+            # a CLI that got neither data-dir variable wrote to the fallback: only THIS session's intent (CCPLUGIN-72)
+            fb = fallback_dir(d) if fb is False else fb
+            rec = binding.claim_intent(fb, n, sid, fallback=True) if fb else None
         if rec is None or rec.get("session") not in (None, sid):
             continue
         # claim time, not the intent's own "at": a forged or stale value must not reorder the adoption queue
@@ -210,15 +243,23 @@ def on_stop(payload: dict, cfg) -> None:
     """Stop: sweep this session's intents unclaimed for ``STOP_ORPHAN_AFTER_SECONDS`` (subagents may still be
     running). SessionEnd: the short sweep, and close bindings no worker adopted (CCPLUGIN-8)."""
     from speckeeper import binding
-    from speckeeper.fsutil import data_dir
+    from speckeeper.fsutil import data_dir, fallback_dir
     sid = _session_of(payload)
     if sid is None:
         return
     store = binding.Bindings(data_dir(), sid)
     end = payload.get("hook_event_name") == "SessionEnd"
+    older = binding.ORPHAN_AFTER_SECONDS if end else binding.STOP_ORPHAN_AFTER_SECONDS
+    # CCPLUGIN-72: this session's intents a CLI stranded in the fallback directory (it ran without either data-dir
+    # variable, e.g. in a session started before SessionStart exported SPECKEEPER_DATA_DIR) are recovered too: the
+    # fallback's claimed/ leftovers first (they predate the data dir's), then ONE write-ordered sweep of both
+    fb = fallback_dir(data_dir())
+    got = binding.recover_claimed(fb, store, fallback=True) if fb is not None else 0
     binding.recover_claimed(data_dir(), store)
-    binding.sweep_orphans(data_dir(), store,
-                          older_than=binding.ORPHAN_AFTER_SECONDS if end else binding.STOP_ORPHAN_AFTER_SECONDS)
+    got += binding.sweep_orphans(data_dir(), store, older_than=older, also_fallback=fb)
+    if fb is not None and got:
+        log(payload.get("hook_event_name") if isinstance(payload.get("hook_event_name"), str) else "Stop",
+            "swept:%d" % got)  # a count only, never a path
     if end:
         store.close_unadopted()
         # final parse; every run still open is posted aborted (Bindings.abort_open inside metrics.report)

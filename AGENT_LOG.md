@@ -16228,3 +16228,68 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
 - **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", bullet
   "**Opt-in per project.**", added the sub-bullet "**This repository is opted in** (CCPLUGIN-54)".
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — CCPLUGIN-72 (2547c1c7): the CLI in Bash and the hooks agree on the data directory (feature-runner-datadir)
+
+- **Task.** Plugin telemetry never sent. Hooks get `CLAUDE_PLUGIN_DATA`, but the `speckeeper` CLI run from the Bash
+  tool does not. Its intents landed in the fallback (`~/.local/state/speckeeper/pending/`), which no hook read, so
+  bindings stayed empty and nothing was planned, spooled or sent. P0, component `plugin-datadir`.
+- **Fix.**
+  - SessionStart exports `SPECKEEPER_DATA_DIR` through `CLAUDE_ENV_FILE`. `fsutil.data_dir` honours it when it is a
+    trusted directory.
+  - The binder and the Stop/SessionEnd sweep also read a trusted fallback, for this session's intents only, in one
+    write-ordered pass over both directories.
+  - Late (swept or recovered) closes end only bindings whose opening intent was written no later than they were.
+  - Plugin version 0.2.0 → 0.2.1.
+- **`binder store-reset` in the fallback log.** The source was the plugin TEST SUITE, not a hook:
+  `Bindings._load` → `hooks.log` → `fsutil.data_dir()` of the pytest process. Reproduced with `test_binding.py -k
+  corrupt`: 10 lines without isolation, 0 with the new `tests/plugin/conftest.py`.
+- **CHANGE PROFILE.**
+  - floor: T3 (concurrency primitives: rename-claim, flock'd store; a new env var `SPECKEEPER_DATA_DIR` is T2).
+  - measured: T3.
+  - escalators: existing tests edited for an intended output change, files outside the brief (conftest, version
+    files), 3+ surprises.
+  - surprises:
+    1. store-reset came from tests, not a hook (binding.py `Bindings._load`);
+    2. `sweep_orphans` applied in listdir order;
+    3. sorting by two-phase scanning broke the time-budget test, so that approach was abandoned;
+    4. a late close compared with a live binding's claim-time `bound_at` dropped same-call completes (gate-found,
+       round 2).
+- **Gates.** reviewer, security, test-engineer, documentation, data-reviewer and reliability-reviewer, over three
+  rounds. All APPROVE on the final staged tree 599621286362e9b6519baf3540c0ce4eac7ce013.
+  - Round 1: data-reviewer P1 (a stale close ended a live run), reliability P1 (cross-directory order), documentation
+    (stale spool/log text).
+  - Round 2: reviewer P1, reliability P1 and data-reviewer P2 on the same regression (write time compared with
+    claim time), documentation (one sentence).
+  - Round 3: all six re-verified and approved.
+  - Process incident: the test-engineer gate copied the worktree including its `.git` file, and its `git checkout`
+    in the copy reset this worktree's index for four lib files. The working tree was intact; the files were
+    re-staged and the tree id frozen for round 3.
+- **Tests.** Full `tests/plugin` with `TEST_BACKENDS=postgres,dynamodb` on a private Postgres (:55472) and DynamoDB
+  Local (:8272): 2505 passed, 1 skipped, 37 `[dynamodb]` params collected. The narrow slice `tests/plugin/test_datadir.py
+  tests/plugin/test_binding.py` gave 246 passed as uid 1000. `test_cli_wire::test_client_policy` and
+  `test_guard_everywhere::test_not_opted_in_deny...` fail as uid 1000 without a passwd entry ON MAIN TOO; that is
+  environmental.
+- **Consumer surface.** `plugins/spec-keeper/README.md`, in existing sections:
+  - "The plugin skeleton", **SessionStart** bullet: added the sub-bullet "It also writes `export
+    SPECKEEPER_DATA_DIR=...`".
+  - **Data directory** bullet: added the `$SPECKEEPER_DATA_DIR` step.
+  - "The binder", "**The CLI is the actor**" bullet: added the sentence about finding the directory through
+    `SPECKEEPER_DATA_DIR`. Also a new bullet "**The fallback directory (CCPLUGIN-72, defence in depth).**", and the
+    rewritten **Orphans** and **Bindings are attribution hints** bullets.
+  - "spool.py", **Where** bullet: the resolution order and the empty-spool troubleshooting line.
+  - "Tests": the conftest isolation sentence.
+- **Stranded intents.** The 31+ intents of session f7500d08 in the operator's fallback were not touched by hand.
+  They are recovered (consumed as session-level evidence, never posted: `metrics.plan` skips session bindings) only
+  by a Stop/SessionEnd of that same session id running plugin ≥0.2.1 with a trusted fallback.
+- **Not done here; filed as follow-ups.**
+  - The token-cache README line and `auth.py:97` docstring should name `$SPECKEEPER_DATA_DIR`. Deferred to avoid
+    churning CCPLUGIN-59's auth sections.
+  - Fallback sweep starvation by foreign-session files, an unbounded lstat pre-pass, and one on_stop deadline.
+  - Merging `claimed/` into the ordered sweep pass, with a write-time tie-break.
+  - SessionStart's `data_dir()` running before the session-id export.
+  - Log codes for an untrusted fallback or an exhausted budget.
+  - `SPECKEEPER_DATA_DIR` accepting a 0755 dir and symlinked ancestors.
+  - `utime` following symlinks on put-back.
+  - No test for adopt's `written_at` copy.
+- Code only: not merged to `main`, not deployed.

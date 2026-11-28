@@ -647,7 +647,7 @@ def test_a_well_formed_intent_with_every_optional_field_is_accepted(tmp_path):
     for rec in ({"event": "note", "task": TASK}, {"event": "started", "task": TASK, "session": SID,
                                                   "agent": "a.b:c@d-e", "at": 12}, {"event": "bound", "task": TASK, "at": 1.5}):
         got = B.claim_intent(str(tmp_path), _put_intent(tmp_path, rec))
-        assert {k: v for k, v in got.items() if k != "_claimed"} == rec
+        assert {k: v for k, v in got.items() if k not in ("_claimed", "_written")} == rec  # private keys
 
 
 @pytest.mark.parametrize("task", ["../x", "a b", "", "x" * 129])

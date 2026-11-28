@@ -6610,3 +6610,58 @@ project. Existing settings migrate so nothing visible changes.
   `SubagentStop` the segment stays open and the activity window bounds it.
 - **Who decided.** The human chose the option; the feature-runner made the technical reading above. Gates are in
   `AGENT_LOG.md`.
+
+## 2026-11-28 — CCPLUGIN-72 (2547c1c7): the CLI in Bash and the hooks agree on the data directory
+
+- **Problem.** Claude Code sets `CLAUDE_PLUGIN_DATA` for hooks but not for the model's Bash commands, so the
+  `speckeeper` CLI wrote intents to the fallback (`~/.local/state/speckeeper/pending/`). The binder and the orphan
+  sweep read only the hooks' directory, so no intent was bound, `metrics.plan` had no runs, and nothing was spooled
+  or sent (14 days of zero real `agent-runs` posts).
+- **A dedicated variable, not `CLAUDE_PLUGIN_DATA`.** SessionStart exports `SPECKEEPER_DATA_DIR` through
+  `CLAUDE_ENV_FILE`. Exporting `CLAUDE_PLUGIN_DATA` itself would leak spec-keeper's directory into every other
+  plugin's Bash-run tool, because the env file is session-wide. `fsutil.data_dir` honours `CLAUDE_PLUGIN_DATA` first
+  (hooks), then `SPECKEEPER_DATA_DIR` only if it is a trusted directory (exists, not a symlink, ours, not
+  group/world-writable), then the fallback. The token cache is untouched: it never followed the data dir
+  (`auth.token_dir`).
+- **Defence in depth over the fallback, this session only.** The binder (on a nonce miss) and the Stop/SessionEnd
+  sweep also read the fallback directory when it is a different, trusted directory. There they claim only an intent
+  naming exactly this session (never a session-less one, which every session would race for), and they never GC
+  other sessions' files: the directory is shared with CLI runs outside Claude Code. The claim renames into the
+  fallback's own `claimed/`, never across devices.
+- **Recovery is the sweep, not a migration.** Stranded intents of the current session are swept at its next
+  `Stop`/`SessionEnd`, once (each file is consumed). The sweep now takes files in write order (mtime, then name), not
+  directory order, because a batch with `completed` before `started` would leave a run open for good. The
+  intent's own `at` is not used for ordering: it is model-writable. Recovered bindings are `source: "orphaned"`
+  and session-level, as every orphan is, and `metrics.plan` never posts a session-level binding (`metrics.py:403`).
+  Recovery therefore consumes the stranded files into the store as evidence. It does NOT backfill the missing runs,
+  and nobody should expect the 14 days of telemetry to appear (data-reviewer P2-1).
+- **Round 2 (data-reviewer P1, reliability-reviewer P1).**
+  - **One write-ordered pass over both directories.** `sweep_orphans(also_fallback=...)` sweeps both directories
+    together. Two sequential sweeps applied an older fallback `started` after a newer data-dir `completed`, and so
+    left it open. The fallback's `claimed/` leftovers are re-claimed first.
+  - **A late close never ends a newer binding.** A swept or recovered intent carries `written_at`: the minimum of
+    its file time(s), its own `at` and now, so a forged value can only close less. `Bindings.apply` then lets a
+    close, or an explicit-bind takeover, end only bindings that stood before that time. A binding opened late
+    records its own `written_at` for that comparison. Without this, a days-old stranded `released` ended a live run
+    of the same task.
+  - **After the rename, a fallback claim re-checks the session** (security P2-2). On a mismatch the file is renamed
+    back to `pending/`.
+  - **A session-less fallback intent older than a day is deleted**, matching the data-dir policy. No session can
+    ever claim one, and leaving them let a growing directory starve the sweep (reliability P2-1). Other sessions'
+    intents are still never deleted from the fallback.
+  - **Round 3 (reviewer P1, data-reviewer P2 on round 2): compare write time with write time.** Every newly
+    opened binding records its opening intent's write time (`_written` from `claim_intent`, also on the live binder
+    path). An adopted binding inherits the waiting binding's. Round 2 compared a late close's write time with a
+    live binding's `bound_at`, which is the CLAIM time, so a `complete` written in the same Bash call as its
+    `start` was dropped and the run was posted `aborted`. `recover_claimed` now applies leftovers in claim order
+    too. Merging `claimed/` into the sweep's ordered pass is a follow-up. After the fallback put-back, the file's
+    own write time is restored (security P2-A), and a record that doesn't name this session is put back rather
+    than deleted (P2-B).
+  - **The remaining starvation risk is filed as a follow-up.** With tens of thousands of foreign-session files
+    the time budget still runs out, and the lstat pre-pass is not time-bounded.
+- **"binder store-reset" in the fallback log was the test suite, not a hook.** `Bindings._load(may_reset=True)` logs
+  via `hooks.log` → `fsutil.data_dir()`, which a pytest process resolves to the fallback. Reproduced with
+  `test_binding.py -k corrupt` (10 lines without isolation, 0 with). `tests/plugin/conftest.py` now gives every
+  plugin test a private `XDG_STATE_HOME` and unsets both data-dir variables. That also protects the real data dir
+  now that Bash sessions carry `SPECKEEPER_DATA_DIR`.
+- **Who decided.** feature-runner-datadir, within the task's stated fix; gates in `AGENT_LOG.md`.
