@@ -16228,3 +16228,45 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
 - **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", bullet
   "**Opt-in per project.**", added the sub-bullet "**This repository is opted in** (CCPLUGIN-54)".
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — BOARDUI-15 (64c6cd1e-2a02-4a05-b8e5-65b4d400721e): opening a board defaults to the active iteration sprint
+
+- **Agent:** feature-runner `feature-runner-boardsprint`, branch `agent/board-default-sprint`, worktree
+  `/mnt/sdb4/claude-tmp/wt-boardsprint`, base `main` @ db59158. spec-keeper filed it under epic BOARDUI (key
+  reserved from `task-key-BOARDUI` = 15), P1, sprint S1, component `board-default-sprint`, and claimed it via
+  claim-next. The operator asked for it in their own message: "when going to a board it should default to opening the
+  active sprint".
+- **Change:** `ui/src/pages/BoardsPage.tsx` (default, 4 s fallback, `?task=` settle, `closeTask` and the picker write
+  `sprint=*`), `ui/src/lib/sprintBoard.ts` (`pickDefaultSprint`, `ALL_SPRINTS`), tests in `sprintBoard.test.ts` and
+  `BoardsPage.test.tsx`, and `ui/README.md`. Design: `DECISIONS.md` BOARDUI-15.
+- **Tier:** floor T2 (consumer-visible URL param semantics). Measured T3, by two escalators: a file the brief did not
+  name (`sprintBoard.test.ts`), and 2 surprises (the brief assumed component tests in `BoardsPage.test.tsx`, but the
+  page harness is SSR-only; and tests landed in that unnamed file). The implementer first reported 0 surprises, and I
+  corrected it. Gates: reviewer, security, ui-reviewer (path), test-engineer, documentation, data-reviewer,
+  reliability-reviewer.
+- **Round 1:**
+  - security, documentation, data-reviewer and reliability-reviewer: APPROVE.
+  - reviewer: CHANGES-REQUESTED. No CHANGE PROFILE was passed to it; P2: closing a `?task=` dialog early re-defaults.
+  - ui-reviewer: CHANGES-REQUESTED. `closeTask` must write `sprint=*`.
+  - test-engineer: CHANGES-REQUESTED. The effects were untested.
+  - A scratch jsdom probe reproduced the `?task=` re-default: listTasks was called `(all)`, then `S1`.
+- **Fix round:**
+  - `?task=` settles the default at once, and `closeTask` writes `sprint=*`.
+  - A 4 s fallback to all tasks, which covers a hanging list and auto-refresh starvation.
+  - README copy rewritten.
+- **Round 2, on the frozen diff (md5 e453fc4e):** all seven APPROVE. reviewer's approval is on condition that the
+  `ui/node_modules` scratch symlink is removed (done). test-engineer's is on condition that the jsdom follow-up is
+  filed.
+- **Proof:**
+  - `cd ui && npx vitest run --configLoader runner` gives 68 files and 1256 tests passed; `npx tsc --noEmit -p .` is
+    clean. The flag is needed because the shared node_modules is root-owned.
+  - The scratch jsdom probe, mounting the real page with jsdom installed only in the scratchpad and never committed,
+    passed 9/9 on this branch.
+  - The same probe fails 6/9 on main's code (test-engineer reproduced both).
+- **Consumer surface:** `ui/README.md` → the existing section "Boards view", bullet `sprint=<key>`. Added: "No
+  `sprint` and no `task` opens the project's one `active` iteration (BOARDUI-15)…", plus `(which writes ?sprint=*)`
+  in the existing "Sprint picker and header (SPRINT-18)" paragraph.
+- **Not skipped:** no required gate was skipped.
+- **Portal:** `ui/src/portal/**` has no sprint board, so nothing needed aligning. Other board links either pass an
+  explicit sprint (MilestonesPage) or `?task=` (TimerPill, MyTimePage).
+- Code only: not merged, not deployed.

@@ -35,7 +35,13 @@
  * its own column is placed before it.
  *
  * Sprints (SPRINT-18): `?sprint=<key>` (or `backlog`) shows only that
- * sprint's tasks, filtered by the server (`GET .../tasks?sprint=`). A sprint
+ * sprint's tasks, filtered by the server (`GET .../tasks?sprint=`). BOARDUI-15:
+ * with no `?sprint=` (and no `?task=`) the board opens the project's one active
+ * iteration, written to the URL by a history replace after the sprint list
+ * loads (tasks are fetched once, filtered); "All tasks" is the explicit
+ * `?sprint=*`, which is never re-defaulted. If the list fails or takes over ~4 s
+ * the board shows all tasks. A `?task=` link opens on all tasks and closing its
+ * dialog sets `sprint=*`. A sprint
  * picker and the sprint header (`SprintHeader`: state, dates, milestone, goal)
  * sit above the filters; a writer gets Start on a planned iteration
  * (`POST .../sprints/{key}/start` with `If-Match`). Close is SPRINT-9: the
@@ -75,7 +81,9 @@ import { PlanFormDialog } from "../components/PlanFormDialog";
 import { useMilestoneOptions } from "../hooks/useMilestoneOptions";
 import { sprintSpec } from "../lib/planForm";
 import {
+  ALL_SPRINTS,
   SPRINT_PARAM,
+  pickDefaultSprint,
   closeFailure,
   closeOutcomeAfterReread,
   closedMessage,
@@ -322,6 +330,9 @@ interface Announcement {
   urgent: boolean;
 }
 
+/** BOARDUI-15: how long the board waits for the sprint list before showing all tasks. */
+const DEFAULT_SPRINT_WAIT_MS = 4000;
+
 export function BoardsPage() {
   const { slug = "" } = useParams<{ slug: string }>();
   const { status: authStatus, user } = useAuth();
@@ -404,7 +415,16 @@ export function BoardsPage() {
   const clientParam = isClientId(rawClientParam) ? rawClientParam : null;
   // SPRINT-18: `?sprint=`: only a plain key is sent; anything else is dropped from the URL.
   const rawSprintParam = searchParams.get(SPRINT_PARAM);
-  const sprintParam = parseSprintParam(rawSprintParam);
+  const urlSprint = parseSprintParam(rawSprintParam);
+  // BOARDUI-15: with no `?sprint=` (and no `?task=` deep link) the board opens the project's active sprint. Until
+  // the sprint list has answered nothing is fetched (`awaitingSprints`), so the tasks load once, already filtered.
+  // `settledSlug`: the list answered once for this project (or the URL chose), so a later list reload never re-defaults.
+  const listResolved = sprintList.sprints !== null || sprintList.failed;
+  const [settledSlug, setSettledSlug] = useState<string | null>(null);
+  const defaultOpen = rawSprintParam === null && rawTaskParam === null && settledSlug !== slug;
+  const awaitingSprints = defaultOpen && !listResolved;
+  const defaultSprint = defaultOpen && listResolved ? pickDefaultSprint(sprintList.sprints ?? []) : null;
+  const sprintParam = urlSprint ?? defaultSprint;
   // Another project or another `?client=` is another board: the open form (and its `before`) does not carry over.
   useEffect(() => setNewTask(null), [slug, clientParam, sprintParam]);
   // BOARDUI-9: client overrides are offered only to a billing holder who may write.
@@ -429,6 +449,26 @@ export function BoardsPage() {
     [setSearchParams],
   );
 
+  // The default is written to the URL by a history REPLACE (one entry; Back leaves the board).
+  useEffect(() => {
+    if (!listResolved) return;
+    if (defaultSprint !== null) updateParams((p) => p.set(SPRINT_PARAM, defaultSprint));
+    else setSettledSlug(slug);
+  }, [listResolved, defaultSprint, slug, updateParams]);
+  useEffect(() => {
+    if (listResolved && rawSprintParam !== null) setSettledSlug(slug);
+  }, [listResolved, rawSprintParam, slug]);
+  // A `?task=` deep link opens on all tasks at once: closing its dialog before the list answers must not re-default.
+  useEffect(() => {
+    if (rawTaskParam !== null) setSettledSlug(slug);
+  }, [rawTaskParam, slug]);
+  // A sprint list that never answers (or is cancelled by every auto-refresh) must not hang the board: after
+  // DEFAULT_SPRINT_WAIT_MS give up on the default and load all tasks. A later list does not re-default (settled).
+  useEffect(() => {
+    if (!awaitingSprints) return;
+    const timer = setTimeout(() => setSettledSlug(slug), DEFAULT_SPRINT_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [awaitingSprints, slug]);
   useEffect(() => {
     if (rawTaskParam !== null && openTaskId === null) updateParams((p) => p.delete(TASK_PARAM));
   }, [rawTaskParam, openTaskId, updateParams]);
@@ -436,8 +476,8 @@ export function BoardsPage() {
     if (rawClientParam !== null && clientParam === null) updateParams((p) => p.delete(CLIENT_PARAM));
   }, [rawClientParam, clientParam, updateParams]);
   useEffect(() => {
-    if (rawSprintParam !== null && sprintParam === null) updateParams((p) => p.delete(SPRINT_PARAM));
-  }, [rawSprintParam, sprintParam, updateParams]);
+    if (rawSprintParam !== null && rawSprintParam !== ALL_SPRINTS && urlSprint === null) updateParams((p) => p.delete(SPRINT_PARAM));
+  }, [rawSprintParam, urlSprint, updateParams]);
 
   // Load and background-refresh. A card with a write in flight, or with a
   // newer local version, keeps its local copy (`mergeLoadedTasks`).
@@ -446,6 +486,7 @@ export function BoardsPage() {
     // A different project, or a different `?client=`, is a new board: never show the old tasks under the new filter.
     const same = (prev: BoardState) => sameBoard(prev, slug, clientParam, sprintParam);
     setState((prev) => (same(prev) ? prev : { status: "loading" }));
+    if (awaitingSprints) return;
     const taskQuery = {
       limit: TASK_FETCH_LIMIT,
       ...(clientParam ? { client: clientParam } : {}),
@@ -486,7 +527,7 @@ export function BoardsPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, reload, clientParam, sprintParam]);
+  }, [slug, reload, clientParam, sprintParam, awaitingSprints]);
 
   // Return focus to a card after it moved (it remounts in its new column) or
   // after a dialog closed.
@@ -847,7 +888,11 @@ export function BoardsPage() {
 
   const openTask = useCallback((publicId: string) => updateParams((p) => p.set(TASK_PARAM, publicId)), [updateParams]);
   const closeTask = useCallback(() => {
-    updateParams((p) => p.delete(TASK_PARAM));
+    // BOARDUI-15: leave the URL saying what is shown (all tasks), so a reload or share is the same view.
+    updateParams((p) => {
+      p.delete(TASK_PARAM);
+      if (!p.has(SPRINT_PARAM)) p.set(SPRINT_PARAM, ALL_SPRINTS);
+    });
     if (openTaskId) {
       const opener = document.querySelector<HTMLElement>(`[data-task-open="${CSS.escape(openTaskId)}"]`);
       (opener ?? document.querySelector<HTMLElement>(".boards-page__title"))?.focus();
@@ -1174,7 +1219,7 @@ export function BoardsPage() {
         sprints={sprintList.sprints}
         sprintsFailed={sprintList.failed}
         selected={sprintParam}
-        onSelect={(key) => updateParams((p) => (key ? p.set(SPRINT_PARAM, key) : p.delete(SPRINT_PARAM)))}
+        onSelect={(key) => updateParams((p) => (key ? p.set(SPRINT_PARAM, key) : p.set(SPRINT_PARAM, ALL_SPRINTS)))}
         onStart={canWrite ? onStartSprint : undefined}
         onClose={canWrite ? onCloseSprint : undefined}
         onEdit={canWrite ? (sprint) => setSprintForm({ sprint }) : undefined}
