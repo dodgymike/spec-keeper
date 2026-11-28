@@ -6610,3 +6610,28 @@ project. Existing settings migrate so nothing visible changes.
   `SubagentStop` the segment stays open and the activity window bounds it.
 - **Who decided.** The human chose the option; the feature-runner made the technical reading above. Gates are in
   `AGENT_LOG.md`.
+
+## 2026-11-28 — CCPLUGIN-73 (745d842b): planning cadence (milestones, Friday→Thursday sprints, Friday rollover)
+
+- **Decision.** The operator's planning rule is now project protocol, recorded in `CLAUDE.md` → "Work in atomic
+  increments" ("Planning cadence" block after the list, and step 7's `sprint` wording) and in
+  `.claude/agents/spec-keeper.md`, whose "Always set `sprint`" bullet was reworded to match step 7 (the sprint of the
+  milestone the task delivers, not simply the active one) and is followed by the rollover and missed-Friday bullets.
+- **The rule.** The Spec Server is the single record; work is a task before it starts. Work to milestones phrased as
+  verifiable outcomes, each with a `due_date` and a "done means". Sprints are one-week Friday→Thursday iterations, each
+  targeting exactly one open milestone; every task is placed in a sprint (`backlog` only if genuinely unplanned); keep
+  one or two sprints `planned`. Every Friday: close the old sprint with `carry_over_to` (prefer the same milestone),
+  start the next with `If-Match`, close finished milestones. Re-plan explicitly (with a task note) when carry-over
+  would cross milestones.
+- **Why spec-keeper owns the rollover.** It is the only agent that mutates backlog state, so the rollover is its duty.
+  A session cron dies with its session, so the durable trigger is "check for a missed Friday when dispatched" (once
+  per missed Friday, oldest first, before any other backlog work, because a task filed before the rollover would land
+  in a stale sprint). The trigger also covers "closed but never started" (no active iteration, a planned sprint whose
+  `start_date` has passed). Every close/start/milestone PATCH carries `If-Match`, so two instances dispatched at once
+  cannot double-roll: the loser re-reads and stops. A retarget or `due_date` slip is reported to the caller, not only
+  noted on a task, because a milestone due date is an operator commitment.
+- **State at adoption.** Milestones M1-M4; S1 active (2026-11-27 → 2026-12-03, M1); S2 and S3 planned.
+- **Not done here.** CLI verbs for milestones/sprints (a `rollover` verb), sprint/milestone blocks in the markdown
+  export, bulk sprint assignment after a markdown import, standardised sprint keys: plugin gaps for the CCPLUGIN
+  backlog, not this change.
+- **Who decided.** The operator ("yes, set it up"); the feature-runner chose the wording and placement.

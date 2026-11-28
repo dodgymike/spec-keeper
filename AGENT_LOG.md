@@ -16228,3 +16228,25 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
 - **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", bullet
   "**Opt-in per project.**", added the sub-bullet "**This repository is opted in** (CCPLUGIN-54)".
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — CCPLUGIN-73 (745d842b): planning cadence recorded in CLAUDE.md and spec-keeper.md
+
+- **Agent:** feature-runner-cadence. **Tier:** T1 (estimated, measured and recomputed; `CLAUDE.md` and
+  `.claude/agents/**` are pinned T1). Gates: reviewer, security. Skipped beyond T1: none required.
+- **Change:** the operator's planning cadence (milestones as verifiable outcomes, Friday→Thursday iteration sprints,
+  Friday rollover, missed-Friday catch-up) is now protocol. Decision: `DECISIONS.md` → CCPLUGIN-73.
+- **Consumer surfaces (pre-existing sections):**
+  - `CLAUDE.md` → "Work in atomic increments", step 7: `sprint` is now "the sprint of the milestone the work delivers,
+    usually the active one; `backlog` only if it is genuinely unplanned"; plus the "**Planning cadence.**" block right
+    after the numbered list.
+  - `.claude/agents/spec-keeper.md` → the "**Always set `sprint`**" bullet (reworded to match step 7), followed by
+    "**Friday rollover is your duty**" and "**Check for a missed Friday whenever you are dispatched.**".
+- **Gates:** round 1 reviewer CHANGES-REQUESTED (step 7 contradicted the spec-keeper sprint bullet; SPEC.md regen
+  missing; missed-Friday trigger missed "closed but never started"; DECISIONS gaps), security APPROVE with 4 P2s
+  (report due-date slips to the caller; CLAUDE.md should say spec-keeper does the rollover; If-Match/412 race;
+  sprint-rule drift). All fixed; round 2 reviewer APPROVE and security APPROVE (re-verified). Security P2-A
+  (repeat If-Match/report rule in the CLAUDE.md bullet) left out deliberately to keep the non-union-merged diff tight;
+  the binding text is in spec-keeper.md.
+- **Tests:** none; no code changed. Pre-flight `scripts/worktree_preflight.sh` exit 0, redaction guard CLEAN.
+- **Follow-up:** align `.claude/agents/backlog-triage.md` (~288) and `AGENTS_API.md` (~1554, 1558, 1579, 1597), which
+  still say "the active sprint's key, or backlog".

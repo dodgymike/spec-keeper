@@ -40,15 +40,30 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
   `completed` event payload. Read the task first, pass its `owner`, and never guess the value.
 - Add discovered follow-up tasks immediately (`POST .../tasks`). Set `priority`, `component`,
   `epic_key`, and a clear `proof_cmd` (the command that proves the task done).
-  **Always set `sprint`** on every task create: the active iteration's key
-  (`GET .../sprints?state=active&kind=iteration`; the backlog sprint is always `active` too, so never take
-  row 0 of `?state=active`), or `"backlog"` when that list is empty. Read `advisories` in the response: `sprint_missing` means it went in without one, so
+  **Always set `sprint`** on every task create: the sprint of the milestone the task delivers — the
+  active iteration's key (`GET .../sprints?state=active&kind=iteration`; the backlog sprint is always
+  `active` too, so never take row 0 of `?state=active`) when it targets that milestone, otherwise that
+  milestone's planned sprint (`GET .../sprints?milestone=<key>&state=planned`). Use `"backlog"` only
+  for genuinely unplanned work. Read `advisories` in the response: `sprint_missing` means it went in without one, so
   fix it with a PATCH. A 422 with `code: "sprint_required"` means the project's policy is `enforced`:
   add the sprint and retry once. Epics take `sprints: ["<key>"]` on create, later
   `POST .../epics/{key}/sprints`. You may create sprints and milestones; close a sprint only with an
   explicit `carry_over_to`. The deployed server accepts `sprint` only after the sprint deploy (wave 28);
   before it the field is a 422, so leave it off there. Do not change a project's `sprint_policy` (or run `sprint-backfill` to prepare a switch) unless a human
   operator asks: the flip is a manual operator decision (H-S6).
+- **Friday rollover is your duty** (CLAUDE.md → "Planning cadence"). Sprints run Friday → Thursday,
+  one open milestone each. On Friday: `POST .../sprints/{old}/close` with `carry_over_to` (prefer a
+  planned sprint of the SAME milestone), `POST .../sprints/{next}/start` with `If-Match`, then close
+  (`PATCH state: closed`) any milestone with nothing open and no open sprint. If carry-over would
+  cross milestones, do not just move it: re-plan explicitly (retarget the planned sprint or slip the
+  `due_date`), leave a task note saying why, and name every retarget or slip in your report to the
+  caller so a human sees it. Keep the next one or two sprints `planned`. Send `If-Match` on every
+  close, start and milestone PATCH; on 412/409 re-read, and stop if the rollover is no longer due
+  (another instance did it). Afterwards regenerate the `SPEC.md` mirror from `GET .../export`.
+- **Check for a missed Friday whenever you are dispatched.** If the active iteration's `end_date`
+  is before today, or no iteration is active while a planned sprint's `start_date` is on or before
+  today, roll over once per missed Friday, oldest first, before any other backlog work (tasks filed
+  before it would land in a stale sprint).
 - Keep each agent's in-flight specs separate via the `owner` field (claim stamps it). To list one
   agent's specs: `GET /projects/spec-server/tasks?owner=<agent>`.
 - Use `If-Match: "v<version>"` on edits when you read-then-write, so a concurrent change yields 412
