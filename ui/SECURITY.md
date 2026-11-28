@@ -33,8 +33,9 @@ So the automatic-P0 list below matters even more than before. Mitigations:
 - Sign-out clears the stored token (`clearTokens`), and so does every path that
   ends the session (Cognito rejecting the refresh token, a failed boot restore).
   Sign-out ATTEMPTS Cognito `GlobalSignOut` (best-effort: errors are swallowed,
-  and it is skipped when no live access token is in memory, e.g. while
-  restoring or after expiry). In those cases the refresh token may stay valid at
+  it is skipped when no access token is in memory, e.g. while restoring, and it
+  fails (swallowed) when the in-memory one has expired). In those cases the
+  refresh token may stay valid at
   Cognito until its 30-day expiry even though it is gone from the tab.
 - Token revocation is enabled on the app client.
 - Consider shortening the refresh-token validity in the Cognito app client

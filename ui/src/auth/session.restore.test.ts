@@ -158,12 +158,13 @@ describe("refresh failure classification (signed in)", () => {
     expect(session.map.get(KEY)).toBe(REFRESH);
   });
 
-  it("an unexpected error is treated as transient", async () => {
+  it("an unexpected error is not retried and keeps the session", async () => {
     const s = await signedInExpired();
     m.refreshTokens.mockRejectedValue(new Error("Cognito did not return refreshed tokens."));
     const p = s.getAccessToken();
     await vi.advanceTimersByTimeAsync(s.REFRESH_RETRY_DELAY_MS);
     await p;
+    expect(m.refreshTokens).toHaveBeenCalledTimes(1);
     expect(s.getState().status).toBe("signed-in");
   });
 

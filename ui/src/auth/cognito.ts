@@ -7,7 +7,8 @@
  * This module holds NO app state and stores NO tokens - every function here
  * takes what it needs (access token, session, etc.) as an argument and
  * returns the raw result. `auth/session.ts` is the only place that keeps
- * tokens (in memory) and reacts to these results.
+ * tokens (access/id in memory; the refresh token also in sessionStorage) and
+ * reacts to these results.
  */
 
 // ---- config -----------------------------------------------------------
