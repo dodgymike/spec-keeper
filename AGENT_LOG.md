@@ -16228,3 +16228,50 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
 - **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", bullet
   "**Opt-in per project.**", added the sub-bullet "**This repository is opted in** (CCPLUGIN-54)".
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — HUMANAUTH (f3c4fbe6-5a34-4f62-ba5b-f2be9db3d013): survive reload by keeping the Cognito refresh token in sessionStorage
+
+- **Agent:** feature-runner (task owner `feature-runner-login`), branch `agent/humanauth-login-persist-f3c4fbe6`,
+  worktree `/mnt/sdb4/claude-tmp/wt-login-persist`, base `main` @ db59158. Root cause came from investigation task
+  88a61fa8. Operator decision 2026-11-28 (option a): only the refresh token goes in sessionStorage. Access and id
+  tokens stay in memory.
+- **Commits:**
+  - 6949fe8: the feature.
+  - 3287e90: gate fixes. A session epoch guards against races, the refresh fetch times out after 8 s, failures are
+    classified, adoptTokens without a RefreshToken drops the stored token, and doc wording is corrected.
+  - dd77a25: test-engineer's gap tests and doc nits. No behaviour change.
+- **Tier:** the path floor is T1 (only `ui/**` and `DECISIONS.md`; no route, param, env var or backend file). It was
+  raised to T3 at the operator's request because it changes the auth posture. ui-reviewer ran by path. The implementer
+  declared fix round 2 as T1, and I overrode that to T3.
+- **Gates, first round on 6949fe8:**
+  - reviewer: CHANGES-REQUESTED, all P2.
+  - security: CHANGES-REQUESTED, P1 because the race guard was untested.
+  - ui-reviewer: CHANGES-REQUESTED, B1 because the splash could hang with no fetch timeout.
+  - test-engineer: APPROVE.
+  - documentation: APPROVE, after fixing the README `## Security` paragraph.
+- **Gates, re-verify on 3287e90:** reviewer, security, ui-reviewer, test-engineer, documentation, data-reviewer and
+  reliability-reviewer all APPROVE.
+- **Gates, final delta dd77a25:** reviewer and security both APPROVE (tests, docs and comments only).
+- **Disagreement, not adjudicated:** security P2-a and the reviewer disagreed on how to treat non-NotAuthorized Cognito
+  4xx errors. The shipped middle ground: transient errors get one retry, and any other error gets no retry and keeps a
+  signed-in session, following the operator's rule. On re-verify, security accepted it as non-blocking and documented.
+- **Tests:** `cd ui && npx tsc --noEmit` is clean. `npx vitest run` gives 73 files / 1291 passed.
+- **Consumer surface:** `ui/README.md`, existing section "### Human sign-in (UI-7 / AUTH-5 / HA-4)", bullet
+  `src/auth/session.ts`. It now says the refresh token is also kept in `sessionStorage` (key `spec.auth.refresh`), and
+  describes the restoring splash and the sign-out rule (only on NotAuthorizedException). Also changed: the existing
+  section "## Security" in `ui/README.md`, and the first section of `ui/SECURITY.md`, which was rewritten.
+- **Decisions:** `DECISIONS.md` entry DEC-HUMANAUTH-REFRESH-SESSIONSTORAGE.
+- **Gate skips:** none. All seven T3 and by-path gates ran.
+- **Follow-ups filed (sprint backlog):**
+  - `3663ac2c-84ea-472e-91fb-ee4761f14933` (P2): use the unexpired access token after a transient failure, and do not
+    send an unauthenticated request while signed in.
+  - `2f64b336-7026-4597-9ce6-38a33ee71880` (P3): jitter and a cool-down on the retry.
+  - `c8ac2238-c49a-4120-a55e-440f79459a6c` (P3): sign-out clears the local session before a bounded GlobalSignOut.
+  - `4b6636a0-9bdb-4efc-9303-332bb57da8da` (P3): a splash escape and a restore-failure notice, plus an operator call
+    on deterministic errors.
+  - `7a2a09dc-1f1a-463b-827b-cce4b3160164` (P3): coverage for TimerPill, the AuthProvider effect and the
+    AbortController fallback.
+  - `50fc8f2f-ab08-4e5d-8d84-a7baaf3a6c6b` (P3): Cognito throttle and API Gateway 4xx alarms.
+- **Manual check still owed:** hard-reload a deep link after signing in with a passkey and with OTP. That needs a
+  deployed or browser session, so it was not done here.
+- Code only: not merged to `main`, not deployed.
