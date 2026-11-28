@@ -1,16 +1,43 @@
 # UI security guardrails
 
-## Auth tokens live in memory — XSS = full session theft
+## Auth tokens: access/id in memory, refresh token in sessionStorage
 
-The dashboard holds the Cognito access / id / refresh tokens **in memory only**
-(`src/auth/session.ts`); they are never written to `localStorage` /
-`sessionStorage` (only an opt-in *email* string is persisted, never a token).
-That design deliberately trades "survives a reload" for "not readable by a
-stray script". The corollary is strict:
+The dashboard holds the Cognito **access and id tokens in memory only**
+(`src/auth/session.ts`); they are never written to any storage. The Cognito
+**refresh token is also kept in `sessionStorage`** (one key, `spec.auth.refresh`,
+nothing else), so a reload or a discarded tab restores the session silently
+(the app shows a "Restoring your session" splash, then the app). `sessionStorage`
+is tab-scoped: it survives a reload and a tab discard, but not a new tab or a
+browser restart. An opt-in *email* string is also persisted in `localStorage`
+(never a token).
 
-> **Any XSS in this SPA is token-exfiltration-grade — one injected script reads
-> the in-memory session and steals a live, authenticated session.** There is no
-> httpOnly-cookie backstop.
+**Why (operator decision 2026-11-28, `DEC-HUMANAUTH-REFRESH-SESSIONSTORAGE`).**
+This reverses the earlier memory-only rule (HA-4, commit 095984c). With
+memory-only tokens users were signed out on every reload, which they would not
+accept. Rejected alternatives: `localStorage` (also covers new tabs, wider
+exposure) and an httpOnly cookie through a backend route (best security, a much
+larger change).
+
+**The consequence is strict:**
+
+> **An XSS in this SPA can now exfiltrate a refresh token that outlives the
+> page** (30 days by default), not just a live in-memory session. One injected
+> script can read `sessionStorage` and mint access tokens from elsewhere until
+> the token expires or is revoked. There is no httpOnly-cookie backstop.
+
+So the automatic-P0 list below matters even more than before. Mitigations:
+
+- The Content-Security-Policy (CloudFront header and the `ui/index.html` meta
+  baseline) is the primary defence; do not relax it.
+- Sign-out clears the stored token (`clearTokens`), and so does every path that
+  ends the session (Cognito rejecting the refresh token, a failed boot restore).
+  Sign-out also calls Cognito `GlobalSignOut`, which revokes the refresh token.
+- Token revocation is enabled on the app client.
+- Consider shortening the refresh-token validity in the Cognito app client
+  (infra change, not done here).
+- Failure handling never widens exposure: only a `NotAuthorizedException` signs
+  the user out, so a network blip no longer wipes the session, but storage is
+  best-effort and never a correctness dependency (every access is try/catch).
 
 ## Automatic P0 — requires explicit security review before merge
 

@@ -56,9 +56,13 @@ OAuth/PKCE redirect. The auth code lives in `src/auth/`:
   encoding/decoding). No OIDC library, no CDN script - CSP-clean by
   construction.
 - `src/auth/session.ts` - a framework-agnostic singleton holding the
-  sign-in/sign-up/recovery flows and the access/id/refresh tokens **in
-  memory only** - never written to local/session storage. A page reload
-  requires re-authentication.
+  sign-in/sign-up/recovery flows and the tokens. Access and id tokens are
+  **in memory only** (never in any storage); the refresh token is also kept in
+  `sessionStorage` (key `spec.auth.refresh`, tab-scoped) so a reload restores
+  the session behind a "Restoring your session" splash (`status ===
+  "restoring"`). Only a Cognito `NotAuthorizedException` signs the user out; a
+  network/5xx refresh failure keeps the session after one retry. See
+  `SECURITY.md` section 1 for the trade-off.
 - `src/auth/config.ts` / `src/auth/errors.ts` - env-driven config
   (region/user pool/client id) and typed Cognito error mapping.
 - `src/auth/AuthContext.tsx` - a small React context wrapping that singleton

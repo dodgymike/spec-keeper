@@ -103,8 +103,9 @@ function buildUrl(path: string, params?: object): string {
  * Core fetch wrapper: base URL, JSON handling, auth header, error shape.
  *
  * On a 401 with Cognito configured, tries one silent token refresh and
- * retries the request once; if the refresh also fails, `session.ts` clears
- * the session to `signed-out` (no redirect - `App.tsx` then renders the
+ * retries the request once; if Cognito rejects the refresh token, `session.ts`
+ * clears the session to `signed-out` (a transient refresh failure keeps the
+ * session instead; no redirect - `App.tsx` then renders the
  * native `LoginPage`), so callers here just see the original 401 surfaced
  * as an `ApiError`, never a blank screen or a retry loop - `_retried`
  * bounds this to a single attempt).

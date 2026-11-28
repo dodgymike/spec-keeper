@@ -9,6 +9,7 @@
 import type { ReactNode } from "react";
 import { Link, Route, Routes } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
+import { RestoringSplash } from "../components/RestoringSplash";
 import { LoginPage } from "../pages/LoginPage";
 import { portalBrand } from "./access";
 import { NotFound } from "./common";
@@ -59,14 +60,16 @@ export function PortalRoutes() {
 }
 
 /**
- * Signed out: the shared Cognito sign-in, in portal colours and copy.
+ * Restoring a stored session: a neutral splash. Signed out: the shared Cognito sign-in, in portal colours and copy.
  * Right after an OTP sign-in: the shared "add a passkey?" offer (`passkeyOffer`).
  */
 export function PortalApp({ passkeyOffer }: { passkeyOffer: ReactNode }) {
   const { status, pendingPasskeyOffer } = useAuth();
   return (
     <PortalLayout>
-      {status === "signed-out" ? (
+      {status === "restoring" ? (
+        <RestoringSplash />
+      ) : status === "signed-out" ? (
         <LoginPage title={portalBrand()} subtitle="Sign in to see your projects." />
       ) : status === "signed-in" && pendingPasskeyOffer ? (
         passkeyOffer

@@ -108,7 +108,7 @@ export function AppLayout({ children }: AppLayoutProps) {
         </nav>
         {/* TIME-7: your running timer. Reads /me/timer whenever someone may be
             signed in; renders nothing unless a timer runs. */}
-        <TimerPill sub={user?.sub ?? null} enabled={status !== "signed-out"} authDisabled={status === "disabled"} />
+        <TimerPill sub={user?.sub ?? null} enabled={status === "signed-in" || status === "disabled"} authDisabled={status === "disabled"} />
         {status === "signed-in" ? <AutoRefreshControl /> : null}
         <div className="app-layout__auth" role="status" aria-live="polite">
           {status === "signed-in" ? (

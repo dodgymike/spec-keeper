@@ -39,15 +39,18 @@ export function isPortalPath(pathname: string): boolean {
  * - `to-portal`: a client on a staff URL; redirect to `/portal`, render nothing staff.
  * - `staff`: the staff dashboard (`AppLayout` and the staff routes).
  * - `to-staff`: a staff session on a portal URL; redirect to `/`.
+ * - `restoring`: the boot session restore is in flight, so we do not yet know
+ *   who this is. Render a neutral splash: no redirect, no sign-in screen, no routes.
  *
  * Signed out, a portal URL keeps the portal shell, so the sign-in screen a
  * client sees carries the portal's look and copy. With auth disabled (local
  * dev only: production always configures Cognito) the portal is reachable on
  * its own URLs so it can be developed against a local or mock server.
  */
-export type Shell = "portal" | "to-portal" | "staff" | "to-staff";
+export type Shell = "portal" | "to-portal" | "staff" | "to-staff" | "restoring";
 
 export function chooseShell(status: AuthStatus, user: AuthUser | null, pathname: string): Shell {
+  if (status === "restoring") return "restoring";
   const portalPath = isPortalPath(pathname);
   if (status === "signed-in") {
     if (isClientUser(user)) return portalPath ? "portal" : "to-portal";

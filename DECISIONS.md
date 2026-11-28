@@ -6610,3 +6610,23 @@ project. Existing settings migrate so nothing visible changes.
   `SubagentStop` the segment stays open and the activity window bounds it.
 - **Who decided.** The human chose the option; the feature-runner made the technical reading above. Gates are in
   `AGENT_LOG.md`.
+
+## 2026-11-28 — DEC-HUMANAUTH-REFRESH-SESSIONSTORAGE (f3c4fbe6): the dashboard keeps the Cognito refresh token in sessionStorage
+
+- **Problem.** Every reload of the dashboard showed `LoginPage`, because all Cognito tokens were memory-only (HA-4,
+  commit 095984c), and any refresh error, even a network blip, signed the user out.
+- **Options put to the operator.** (a) the refresh token in `sessionStorage`; (b) `localStorage`; (c) an httpOnly cookie
+  through a new backend route.
+- **Decision (operator, 2026-11-28): (a).** Only the refresh token is stored (key `spec.auth.refresh`); access and id
+  tokens stay in memory and are never written to any storage. This **reverses HA-4's memory-only rule**.
+  `sessionStorage` is tab-scoped: it survives a reload or a tab discard, not a new tab or a browser restart. (b) was
+  rejected for the wider exposure (every tab, survives browser restart). (c) is the best security but a much larger,
+  backend-touching change.
+- **Mechanism.** A new `AuthStatus` "restoring" at boot when Cognito is configured and a token is stored; `AuthProvider`
+  calls the idempotent `restoreSession()`; every shell (App, `chooseShell`, PortalApp, LoginPage) shows a neutral
+  `RestoringSplash`, never `LoginPage` and never a redirect. A failed restore drops the token and goes signed-out.
+- **Refresh failures.** Sign out ONLY on `NotAuthorizedException`. Network error, 5xx, `TooManyRequestsException` and any
+  other unexpected error are treated as transient: one retry after 1000 ms, then the session is kept (the next call
+  tries again). The boot restore is the exception, since there is no session to keep.
+- **Cost.** An XSS can now steal a 30-day refresh token that outlives the page. Mitigations are in `ui/SECURITY.md`
+  section 1 (CSP, sign-out clears it and revokes, consider a shorter refresh-token validity).

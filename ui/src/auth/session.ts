@@ -1,9 +1,24 @@
 /**
- * Framework-agnostic auth session singleton. Holds the access/id/refresh
- * tokens **in memory only** (never written to localStorage/sessionStorage -
- * a page reload always starts a fresh session) and drives them via the
+ * Framework-agnostic auth session singleton. Holds the access/id tokens **in
+ * memory only** (never in any storage) and the Cognito refresh token in memory
+ * AND in `sessionStorage` (one key, tab-scoped), so a reload or a discarded tab
+ * restores the session silently instead of showing the sign-in screen (operator
+ * decision 2026-11-28, DEC-HUMANAUTH-REFRESH-SESSIONSTORAGE; it reverses HA-4's
+ * memory-only rule, see `ui/SECURITY.md` section 1). It drives them via the
  * stateless Cognito-IDP client in `cognito.ts` (native WebAuthn passkeys +
  * email-OTP - no Hosted UI, no OAuth/PKCE redirect).
+ *
+ * Boot: when Cognito is configured and a refresh token is stored, the status
+ * starts as "restoring" and `restoreSession()` (called once by `AuthProvider`)
+ * trades it for fresh tokens. The UI shows a neutral splash meanwhile, never
+ * the sign-in screen. Storage is a convenience, never a correctness
+ * dependency: every access is guarded like `lib/rememberedEmail.ts`.
+ *
+ * Refresh failures: only a Cognito `NotAuthorizedException` (the refresh token
+ * is expired or revoked) signs the user out. Anything else (network error, 5xx,
+ * throttling, any unexpected error) keeps the session and gets ONE retry after
+ * `REFRESH_RETRY_DELAY_MS`. The exception is the boot restore, where there is no
+ * session to keep, so a final failure drops the stored token and goes signed-out.
  *
  * `client.ts` (the API client) is a plain module, not a React component, so
  * it talks to this singleton directly via `getAccessToken()` /
@@ -89,7 +104,12 @@ function readGroups(claims: Record<string, unknown>): string[] {
   return [];
 }
 
-export type AuthStatus = "disabled" | "signed-out" | "signed-in";
+/**
+ * `restoring`: Cognito is configured and a stored refresh token is being
+ * exchanged at boot. Not signed in, not signed out: render a neutral splash,
+ * never the sign-in screen and never a redirect.
+ */
+export type AuthStatus = "disabled" | "restoring" | "signed-out" | "signed-in";
 
 export interface AuthState {
   status: AuthStatus;
@@ -116,9 +136,45 @@ interface TokenSet {
 
 type Listener = (state: AuthState) => void;
 
+/** sessionStorage key for the refresh token. The ONLY thing this module ever stores. */
+const REFRESH_KEY = "spec.auth.refresh";
+
+/** Delay before the single retry of a transiently failed refresh. */
+export const REFRESH_RETRY_DELAY_MS = 1000;
+
+function readStoredRefreshToken(): string | null {
+  try {
+    const raw = window.sessionStorage.getItem(REFRESH_KEY);
+    return raw ? raw : null;
+  } catch {
+    return null; // storage unavailable (private mode, no window) - nothing to restore.
+  }
+}
+
+function storeRefreshToken(token: string): void {
+  try {
+    window.sessionStorage.setItem(REFRESH_KEY, token);
+  } catch {
+    /* storage unavailable - the session just won't survive a reload. */
+  }
+}
+
+function dropStoredRefreshToken(): void {
+  try {
+    window.sessionStorage.removeItem(REFRESH_KEY);
+  } catch {
+    /* storage unavailable - nothing to clear. */
+  }
+}
+
+function initialStatus(): AuthStatus {
+  if (!cognito.isCognitoConfigured()) return "disabled";
+  return readStoredRefreshToken() !== null ? "restoring" : "signed-out";
+}
+
 let tokens: TokenSet | null = null;
 let authState: AuthState = {
-  status: cognito.isCognitoConfigured() ? "signed-out" : "disabled",
+  status: initialStatus(),
   user: null,
   pendingPasskeyOffer: false,
 };
@@ -142,13 +198,15 @@ export function isCognitoConfigured(): boolean {
   return cognito.isCognitoConfigured();
 }
 
-function applyTokens(result: AuthenticationResult, pendingPasskeyOffer: boolean): void {
+function applyTokens(result: AuthenticationResult, pendingPasskeyOffer: boolean, knownRefreshToken?: string): void {
   const claims = cognito.decodeJwtPayload(result.IdToken);
+  // Only the refresh token is ever persisted; access and id tokens never are.
+  if (result.RefreshToken) storeRefreshToken(result.RefreshToken);
   tokens = {
     accessToken: result.AccessToken,
     idToken: result.IdToken,
     // RefreshToken is only returned on the initial authentication, not on refresh.
-    refreshToken: result.RefreshToken ?? tokens?.refreshToken,
+    refreshToken: result.RefreshToken ?? knownRefreshToken ?? tokens?.refreshToken,
     expiresAt: Date.now() + (result.ExpiresIn ?? 3600) * 1000,
   };
   setState({
@@ -180,6 +238,7 @@ export function dismissPasskeyOffer(): void {
 
 function clearTokens(): void {
   tokens = null;
+  dropStoredRefreshToken();
 }
 
 const EXPIRY_SKEW_MS = 30_000;
@@ -189,21 +248,57 @@ const EXPIRY_SKEW_MS = 30_000;
 // de-duplication both would POST the same refresh token concurrently.
 let refreshInFlight: Promise<string | undefined> | null = null;
 
+/** True only when Cognito says the refresh token itself is dead (expired/revoked). */
+function isRefreshTokenRejected(err: unknown): boolean {
+  return err instanceof cognito.CognitoError && err.cognitoType === "NotAuthorizedException";
+}
+
+function signedOutState(): void {
+  clearTokens();
+  setState({ status: "signed-out", user: null, pendingPasskeyOffer: false });
+}
+
+/**
+ * Exchange the refresh token for fresh tokens (single-flight).
+ *
+ * Classification: `NotAuthorizedException` signs out. EVERYTHING else (network
+ * `TypeError`, 5xx, `TooManyRequestsException`, any unexpected error) is
+ * treated as transient: one retry after `REFRESH_RETRY_DELAY_MS`, and if that
+ * fails too the session is left exactly as it was (tokens kept, a later call
+ * tries again) and `undefined` is returned. During the boot restore there is
+ * no session to keep, so a final failure signs out and drops the stored token.
+ */
 async function refresh(): Promise<string | undefined> {
   if (refreshInFlight) return refreshInFlight;
-  if (!tokens?.refreshToken) return undefined;
-  const refreshToken = tokens.refreshToken;
+  const restoring = authState.status === "restoring";
+  const refreshToken = restoring ? readStoredRefreshToken() : tokens?.refreshToken;
+  if (!refreshToken) {
+    if (restoring) signedOutState();
+    return undefined;
+  }
   const attempt = (async (): Promise<string | undefined> => {
-    try {
-      const result = await cognito.refreshTokens(refreshToken);
-      // A silent token refresh never changes whether a passkey offer is
-      // pending - carry the current value forward rather than resetting it.
-      applyTokens(result, authState.pendingPasskeyOffer);
-      return tokens?.accessToken;
-    } catch {
-      clearTokens();
-      setState({ status: "signed-out", user: null, pendingPasskeyOffer: false });
-      return undefined;
+    for (let tries = 0; ; tries++) {
+      try {
+        const result = await cognito.refreshTokens(refreshToken);
+        // A sign-out (or sign-in) that landed mid-restore wins; do not resurrect it.
+        if (restoring && authState.status !== "restoring") return undefined;
+        // A silent token refresh never changes whether a passkey offer is
+        // pending - carry the current value forward rather than resetting it.
+        applyTokens(result, authState.pendingPasskeyOffer, refreshToken);
+        return tokens?.accessToken;
+      } catch (err) {
+        if (restoring && authState.status !== "restoring") return undefined;
+        if (isRefreshTokenRejected(err)) {
+          signedOutState();
+          return undefined;
+        }
+        if (tries === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, REFRESH_RETRY_DELAY_MS));
+          continue;
+        }
+        if (restoring) signedOutState();
+        return undefined;
+      }
     }
   })();
   refreshInFlight = attempt;
@@ -213,13 +308,30 @@ async function refresh(): Promise<string | undefined> {
   return attempt;
 }
 
+let restorePromise: Promise<void> | null = null;
+
+/**
+ * Boot restore: when the status is "restoring", exchange the stored refresh
+ * token once. Idempotent (StrictMode double-invokes effects): later calls
+ * return the same promise, and `refresh()` is single-flight besides. A no-op
+ * when there is nothing to restore.
+ */
+export function restoreSession(): Promise<void> {
+  if (authState.status !== "restoring") return Promise.resolve();
+  restorePromise ??= refresh().then(() => undefined);
+  return restorePromise;
+}
+
 /**
  * Current access token, silently refreshing first if it's expired or about
- * to expire. Returns `undefined` when Cognito isn't configured (callers
- * fall back to `VITE_DEV_TOKEN`) or when there is no session yet.
+ * to expire (or joining the boot restore while "restoring"). Returns
+ * `undefined` when Cognito isn't configured (callers fall back to
+ * `VITE_DEV_TOKEN`), when there is no session, or when a refresh failed
+ * transiently (the session is kept; the next call tries again).
  */
 export async function getAccessToken(): Promise<string | undefined> {
   if (!cognito.isCognitoConfigured()) return undefined;
+  if (authState.status === "restoring") return refresh();
   if (tokens && tokens.expiresAt - EXPIRY_SKEW_MS > Date.now()) {
     return tokens.accessToken;
   }
@@ -227,16 +339,17 @@ export async function getAccessToken(): Promise<string | undefined> {
 }
 
 /**
- * Called by `client.ts` on a 401: try one silent refresh; on failure, clear
- * the session and return `undefined` (no redirect - `App.tsx` renders
- * `LoginPage` for `status === "signed-out"`).
+ * Called by `client.ts` on a 401: try one silent refresh. Signs out (no
+ * redirect - `App.tsx` renders `LoginPage` for `status === "signed-out"`) only
+ * when there is no refresh token or Cognito rejected it; after a transient
+ * refresh failure the session is kept and `undefined` is returned.
  */
 export async function recoverFromUnauthorized(): Promise<string | undefined> {
   if (!cognito.isCognitoConfigured()) return undefined;
   const refreshed = await refresh();
   if (refreshed) return refreshed;
-  clearTokens();
-  setState({ status: "signed-out", user: null, pendingPasskeyOffer: false });
+  if (authState.status === "signed-in" && tokens?.refreshToken) return undefined; // transient
+  if (authState.status !== "signed-out") signedOutState();
   return undefined;
 }
 
