@@ -2833,6 +2833,10 @@ curl -s -H 'Content-Type: application/json' \
   **AccessToken**, not the IdToken. If server-side sign-in is unavailable or fails, `access_token`/
   `expires_in`/`refresh_token` are `null` and `note` explains to run `USER_PASSWORD_AUTH` yourself
   with the returned `username`/`password`/`client_id`/`region` and use its AccessToken.
+- **Claude Code agents** (spec-keeper plugin >= 0.3.0): `speckeeper enrol <file-with-the-enrollment-URL>` does
+  preview, a single never-retried redeem and the credential save for you, writing only
+  `{username, password, client_id, region}` to the plugin's default credentials file and dropping the access/refresh
+  tokens and `import_curl`. See the plugin README → "The `speckeeper` CLI" for its exit codes (7 = token may be spent).
 - **`import_url`/`import_curl`**: `import_curl` is a literal, copy-paste `curl` (with the Bearer
   already substituted) that `POST`s a local `SPEC.md` to `import_url` to migrate a local backlog
   into the enrolled project — see "Migrate a SPEC.md in and out (round-trip)" above for the

@@ -11,6 +11,7 @@
     speckeeper block <task> --note-file F
     speckeeper note <task> --body-file F           (F may be "-" for stdin)
     speckeeper reserve <namespace>
+    speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]   (CCPLUGIN-59; see enrol.py)
     speckeeper lock acquire <resource> [--ttl S] [--note-file F]
     speckeeper lock renew <resource> --fence N [--ttl S]
     speckeeper lock release <resource> --fence N
@@ -65,6 +66,35 @@ def _is_refused(fd: int, path: str) -> bool:
         st = os.fstat(fd)
     except OSError:
         return True
+    try:
+        from speckeeper import paths
+        cred = paths.trusted_credentials_file()
+        cdir = os.stat(os.path.dirname(cred)) if cred else None
+    except Exception:  # noqa: BLE001
+        cdir = None
+    if cdir is not None:  # enrol's ``.<hex>.<basename>`` recovery file (NOT every file in that directory)
+        base = os.path.basename(cred)
+
+        def _is_cred_name(n: str) -> bool:
+            return n == base or (n.startswith(".") and n.endswith("." + base))
+        try:
+            pst = os.stat(os.path.dirname(os.path.realpath(path)))
+            if (pst.st_dev, pst.st_ino) == (cdir.st_dev, cdir.st_ino) and _is_cred_name(
+                    os.path.basename(os.path.realpath(path))):
+                return True
+        except OSError:
+            pass
+        try:  # a hard link to such a file, placed elsewhere, is the same inode
+            with os.scandir(os.path.dirname(cred)) as it:
+                for ent in it:
+                    try:
+                        es = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _is_cred_name(ent.name) and stat.S_ISREG(es.st_mode) and (es.st_dev, es.st_ino) == (st.st_dev, st.st_ino):
+                        return True
+        except OSError:
+            pass
     for p in _refused_paths():
         try:
             s2 = os.stat(p)
@@ -134,6 +164,10 @@ def _parser() -> argparse.ArgumentParser:
     rl.add_argument("--if-match")
     b = sub.add_parser("block"); b.add_argument("task"); b.add_argument("--note-file", required=True)
     n = sub.add_parser("note"); n.add_argument("task"); n.add_argument("--body-file", required=True)
+    en = sub.add_parser("enrol", help="redeem an agent enrollment token into the default credentials file")
+    en.add_argument("invite", help="a file (or - for stdin) holding the enrollment URL or token; a URL is accepted "
+                                   "but leaks the token to ps and shell history")
+    en.add_argument("--allow-admin", action="store_true", help="accept a token that grants the admin role")
     bd = sub.add_parser("bind"); bd.add_argument("task")
     rs = sub.add_parser("reserve"); rs.add_argument("namespace")
     rs.add_argument("--idempotency-key", help="re-send a reservation that timed out with the key it printed")
@@ -219,6 +253,9 @@ def run(argv: list[str]) -> int:
     if args.verb == "version":
         sys.stdout.write(f"speckeeper {__version__}\n")
         return 0
+    if args.verb == "enrol":
+        from speckeeper import enrol
+        return enrol.run(args)
     cfg, c = _client()
     try:
         if args.verb == "whoami":  # the agent the mutations would send (same resolution, never fatal)

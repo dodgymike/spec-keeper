@@ -6610,3 +6610,24 @@ project. Existing settings migrate so nothing visible changes.
   `SubagentStop` the segment stays open and the activity window bounds it.
 - **Who decided.** The human chose the option; the feature-runner made the technical reading above. Gates are in
   `AGENT_LOG.md`.
+
+## 2026-11-28 — CCPLUGIN-59 (4018932d): `speckeeper enrol` never loses a redeemed password silently
+
+- **Problem.** Redeem is single-use and returns the password exactly once. A write failure after it would strand a
+  Cognito user whose password nobody holds.
+- **Decision.** Prove the write path before any network call, and never print the password as a fallback.
+  - Pre-flight creates the 0600 `O_EXCL|O_NOFOLLOW` temp through a `dir_fd` on the 0700 credentials directory, keeps
+    its fd open, and probes that `link()` works. An unwritable directory, or a filesystem without hard links, refuses
+    at exit 2 before the token is touched.
+  - After redeem, the four fields go into that fd and are fsynced, then `link()`ed to the final name. `link()` never
+    clobbers.
+  - If only the link fails, the temp stays as `recovery_file` (exit 7, `saved_elsewhere`; a human moves it, and must
+    not re-mint, since re-minting rotates the password). If the write itself fails, exit 7 `not_saved` says the
+    password is lost and that an admin re-minting for the same agent and project rotates it on the same user.
+  - An interrupt after the link is exit 0. One before it, after redeem, is exit 7.
+- **Trust.** Only the password-database default file is written, because an env-named file counts as
+  environment-supplied for region/client_id trust. The approved origin must pin a region, and the redeemed region
+  (and client_id, when pinned) must match it. The enrol opener ignores proxy and CA environment variables (the
+  plugin-wide equivalent is filed as 0126df9e).
+- **Who decided.** The task body left the write-failure choice to the implementer. The design above came out of
+  three gate rounds (reliability P1 drove the pre-flight temp). Gates are in `AGENT_LOG.md`.
