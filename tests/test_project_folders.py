@@ -102,12 +102,23 @@ def test_if_match_required_428_and_stale_412(client):
     assert _put(client, [], 0).status_code == 200
     assert _put(client, [], 0).status_code == 412      # v0 again: already created
     assert _put(client, [], 5).status_code == 412
-    for bad in ("*", '"vabc"', 'W/"v1"', '"v-1"', '"v99999999999999999999"',
+    for bad in ("*", '"vabc"', 'w/"v1"', 'W/W/"v1"', '"v-1"', '"v99999999999999999999"',
                 '"v\xb2"', '"v\xb9"', '"v' + "1" * 5000 + '"'):
         r = client.put(URL, json={"folders": []}, headers={"If-Match": bad})
         assert r.status_code == 412, (bad, r.get_json())
     assert _put(client, [], 1).status_code == 200
     assert client.get(URL).get_json()["version"] == 2
+
+
+def test_weak_etag_accepted_and_stale_weak_412(client):
+    """Cloudflare weakens ETag "v<n>" to W/"v<n>"; the client echoes it back."""
+    def put(v):
+        return client.put(URL, json={"folders": []}, headers={"If-Match": f'W/"v{v}"'})
+    assert put(0).status_code == 200
+    v = client.get(URL).get_json()["version"]
+    assert put(v).status_code == 200
+    assert put(v).status_code == 412  # stale weak tag still conflicts
+    assert put(0).status_code == 412
 
 
 @pytest.mark.parametrize("start_version", [0, 1])

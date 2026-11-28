@@ -186,3 +186,35 @@ def test_note_rejects_oversize_body(client, project):
     assert over.status_code == 422, over.get_data(as_text=True)[:400]
     at_cap = client.post(f"{BASE}/LEN-5/notes", json={"body": "n" * MAX_TEXT_LEN})
     assert at_cap.status_code == 201, at_cap.get_data(as_text=True)[:400]
+
+
+def test_weak_etag_patch_and_complete(client, project):
+    """A proxy-weakened ETag W/"v<n>" is accepted like "v<n>"; a stale one 412s."""
+    _make_task(client, key="W-1")
+    r = client.patch(f"{BASE}/W-1", json={"title": "a"}, headers={"If-Match": 'W/"v1"'})
+    assert r.status_code == 200, r.get_json()
+    r = client.patch(f"{BASE}/W-1", json={"title": "b"}, headers={"If-Match": 'W/"v1"'})
+    assert r.status_code == 412
+    v = client.get(f"{BASE}/W-1").get_json()["version"]
+    r = client.post(f"{BASE}/W-1/complete", headers={"If-Match": f'W/"v{v}"'},
+                    json={"commit_sha": "abc123", "test_summary": "ok"})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_weak_etag_status_and_release(client, project):
+    """W/"v<n>" also works on POST .../status and .../release (the same parser
+    feeds them); a stale weak tag 412s, and a missing header still skips the check."""
+    _make_task(client, key="W-2")
+    weak = lambda v: {"If-Match": f'W/"v{v}"'}  # noqa: E731
+    r = client.post(f"{BASE}/W-2/status", json={"status": "blocked"}, headers=weak(1))
+    assert r.status_code == 200, r.get_json()
+    r = client.post(f"{BASE}/W-2/status", json={"status": "todo"}, headers=weak(1))
+    assert r.status_code == 412
+    v = client.get(f"{BASE}/W-2").get_json()["version"]
+    r = client.post(f"{BASE}/W-2/release", json={}, headers=weak(v - 1))
+    assert r.status_code == 412
+    r = client.post(f"{BASE}/W-2/release", json={}, headers=weak(v))
+    assert r.status_code == 200, r.get_json()
+    # No header at all: the optimistic check is still skipped (lenient legacy).
+    r = client.post(f"{BASE}/W-2/status", json={"status": "blocked"})
+    assert r.status_code == 200, r.get_json()

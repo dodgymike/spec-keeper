@@ -195,7 +195,8 @@ class MyProjectFolders(MethodView):
         """Replace the caller's whole project-folder layout.
 
         ``If-Match: "v<n>"`` is REQUIRED (``"v0"`` for a caller with no layout
-        yet): missing -> 428, stale -> 412. Of concurrent PUTs on the same
+        yet; a weak ``W/"v<n>"`` is accepted as the same): missing -> 428,
+        stale -> 412. Of concurrent PUTs on the same
         version exactly one wins. Folder ``id``s that are valid UUIDs are kept;
         a folder without one is assigned one (ids are normalised to canonical
         lowercase 8-4-4-4-12). Array order is authoritative (``position`` is
