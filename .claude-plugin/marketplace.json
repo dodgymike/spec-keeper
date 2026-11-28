@@ -8,7 +8,7 @@
     {
       "name": "spec-keeper",
       "description": "Drive Spec Server task interactions from Claude Code and report per-task agent metrics. Silent in projects without .claude/speckeeper.json, except for its credential guard, which runs everywhere.",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "source": "./plugins/spec-keeper",
       "category": "development"
     }

@@ -418,6 +418,12 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
      a file named by the variable works, but counts as environment-supplied (a checkout under `umask 077` is 0600
      too, so permissions are not provenance);
   3. `AGENT_PASSWORD`, `COGNITO_CLIENT_ID` and `COGNITO_REGION` override single fields from either source.
+
+  `speckeeper enrol` (CCPLUGIN-59, see "The `speckeeper` CLI") is how the trusted default file gets created: it
+  redeems an enrollment token and writes `{username, password, client_id, region}` there (0600, never overwriting).
+  The written file is shadowed by the `AGENT_CREDENTIALS_SECRET*` secret (when `boto3` is importable),
+  `SPECKEEPER_CREDENTIALS_FILE`, and the single-field overrides `AGENT_PASSWORD`, `COGNITO_CLIENT_ID` and
+  `COGNITO_REGION`; `enrol` warns on stderr when any of them is set.
 - **Approved API origins (origin pinning).** The repo's `.claude/speckeeper.json` chooses `api`, and a repo can also
   set the session's environment (a tracked `.claude/settings.json`). Neither decides where a token or a password
   goes:
@@ -501,6 +507,7 @@ speckeeper [--agent SLUG] reserve <namespace>
 speckeeper [--agent SLUG] lock acquire <resource> [--ttl S] [--note-file F]
 speckeeper [--agent SLUG] lock renew <resource> --fence N [--ttl S]
 speckeeper [--agent SLUG] lock release <resource> --fence N
+speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]   # redeem an enrollment token (CCPLUGIN-59)
 speckeeper whoami | version
 speckeeper spool-send                                      # internal: the detached telemetry sender, started by hooks
 ```
@@ -523,7 +530,9 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   `$SPECKEEPER_AGENT`, else `$AGENT_USERNAME`.
 - **Free text is read from a file or stdin, never from an argument.** It is capped at 16 KiB, the server's limit,
   must be UTF-8 and a regular file (a FIFO never blocks), and the plugin's own token cache, credentials and
-  approved-origins files are refused, even through a symlink. JSON is built in-process, so no free text is ever
+  approved-origins files are refused, even through a symlink or a hard link. So is any file in the credentials
+  directory named as the credentials file or as `.<hex>.<that name>` (enrol's recovery file: any name that starts
+  with a dot and ends in `.<that name>`), and any hard link to one; other files in that directory are not. JSON is built in-process, so no free text is ever
   shell-quoted.
 - **Output.** Stdout gets one JSON object (a task is shown by id, key, title, status, owner, version, priority, lease
   and epic only). A task verb also prints `speckeeper-event: <nonce>` on its own line, on stdout AND stderr, for the
@@ -535,7 +544,7 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   2.
 - **Exit codes:** 0 OK; 1 any other error (including an auth error, whose message never carries a secret); 2 usage
   (including an API origin that is not approved); 3 nothing to claim (204); 4 conflict, a 409 (`lease_not_held`,
-  `already_complete`) or a 412 (stale `If-Match`): re-read the task, never retry blindly; **5 a possible Cloudflare
+  `already_complete`) or a 412 (stale `If-Match`) (for `enrol`, a 400 from redeem): re-read the task, never retry blindly; **5 a possible Cloudflare
   WAF block** (task 5582e608): the edge returned an HTML 403, not the server's JSON (a JSON 403 is never one); it is
   not an auth failure,
   remove shell-shaped text from the body; 6 a 503: honour `retry_after`; **7 check before re-running**: the
@@ -544,6 +553,46 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   `claim-next` or `reserve` only with the `--idempotency-key` they printed, and re-read the task before re-running
   anything else. A re-run `complete` that already landed with the same `--commit` (409 `already_complete`, or 412
   when it carried `--if-match`) is exit 0 with `replayed: true`.
+- **`enrol` (CCPLUGIN-59, `enrol.py`)** redeems an agent enrollment token (AGENTS_API.md → "Agent self-enrollment")
+  and writes the default credentials file, so a new agent needs no hand-copied secrets. Put the enrollment URL (or
+  the bare token) in a file, or pipe it to `-`, and run `speckeeper enrol <file>`; **prefer that to a URL argument,
+  which leaks the token to `ps` and shell history.** Only the `#token=` fragment is used: nothing is sent to the URL's
+  host, the API comes from `.claude/speckeeper.json`. Before any request it checks that the API origin is approved
+  AND pins a region (the built-in one pins eu-west-1), that the default file does not already exist (never
+  overwritten) and that its directory is yours with no group/other bits (created 0700 if absent), and it PROVES the
+  directory writable: the 0600 temp file that will hold the password is created and kept open, and `link()` is
+  probed, so an unwritable directory or a filesystem without hard links stops at exit 2 before the token is touched.
+  It then **previews** (public, no `Authorization`, real User-Agent, never following redirects): the token must be
+  valid, for THIS project, and not `admin` unless you pass `--allow-admin`. A 429, a 503 or no answer on preview is
+  retried up to 3 times, sleeping a numeric `Retry-After` (capped at 30 s); a retry starts only within 45 s of the first request (the request in flight may run past it). It then **redeems
+  exactly once and never retries it**, not on a 503, not on a timeout (socket timeout 35 s, above API Gateway's 30 s
+  cap). The enrol requests use their own opener: no proxy, and TLS verified against the CA paths compiled into
+  Python's OpenSSL (else a well-known system bundle, else exit 2), never `HTTPS_PROXY`, `SSL_CERT_FILE` or
+  `SSL_CERT_DIR`, because a repo can set the session environment. The answer's region (and client id, if the
+  approval pins one) and project/role must match or nothing is written. Only `{username, password, client_id,
+  region}` is kept, 0600, written into that temp file, `fsync`ed and `link()`ed into place (so it can never
+  clobber); `access_token`, `refresh_token`, `import_curl`, `recipe` and `next` are dropped, and a 201 whose
+  `access_token` is null still counts as success. Output is one JSON line with `enrolled: {username, project_slug,
+  role, credentials_file}`; failures are one JSON `error` line, never a traceback, even on an interrupt or SIGTERM.
+  Nothing secret is ever printed. Exit codes: **2 refused before redeem** (no config, unapproved origin or no pinned
+  region, existing file or an unsafe or unwritable directory, wrong project, admin role, a preview that says the
+  token is not valid, an unusable invite file); **1** the preview was refused with another HTTP status, enrollment is
+  turned off (501), redeem could not be sent (name not resolved, connection refused), or an internal error before
+  redeem; **6** a 429 or the app's own 503 on redeem, or exhausted preview retries (token untouched, run again); 4 the
+  server called the token invalid or already redeemed (400); 5 WAF block; **7 the token is spent or may be**: any
+  redeem answer other than 201/400/429/app-503/501 (a gateway 503 counts: it can come after the burn), no answer at all, a malformed
+  answer, a region/client/project mismatch, a write failure, or an interrupt or internal error after redeem (but an
+  interrupt or unexpected error after the credentials file is in place is exit 0, with a stderr warning that a temp file may be left
+  behind). **If `recovery_file` is
+  present a usable file EXISTS: a human moves it into place, and you must NOT mint a fresh token (that rotates the
+  password and strands the file); otherwise mint a fresh token.** The credential guard also denies a model's access
+  to `recovery_file` (it is named `.<hex>.credentials.json` in the credentials directory), so a human, not the agent,
+  moves it. If only the final `link()` fails, the 0600 temp file is kept and returned as `recovery_file`; if the write
+  itself fails the password is lost, the error says so, and an admin re-minting for the same agent name in the same
+  project rotates the password on the same Cognito user. The password is never printed as a fallback. If a source
+  that shadows the written file is set (`SPECKEEPER_CREDENTIALS_FILE`, an `AGENT_CREDENTIALS_SECRET*` variable, or
+  `AGENT_PASSWORD`, `COGNITO_CLIENT_ID`, `COGNITO_REGION`), a stderr warning says so. The credential guard still
+  denies a model's direct access to the file.
 - **Auth and origin.** A token is used only for an approved API origin (CCPLUGIN-6), and every request URL that
   carries it must have exactly that origin. An unapproved loopback `http` API is the auth-off local stack and is
   used without a token; an unapproved `https` API is refused before anything is sent. **Redirects are never

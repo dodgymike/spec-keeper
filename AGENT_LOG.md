@@ -16398,3 +16398,49 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
   - `utime` following symlinks on put-back.
   - No test for adopt's `written_at` copy.
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — CCPLUGIN-59 (4018932d-94b4-42eb-b46d-1a8125dd4bf7): `speckeeper enrol`
+
+- **Agent:** feature-runner, owner `feature-runner-enrol`, branch `agent/ccplugin-59-enrol`, worktree
+  `/mnt/sdb4/claude-tmp/wt-ccplugin59`, base `main` @ db59158. Task claimed by the orchestrator. The lease was
+  heartbeated every 9 minutes.
+- **Change:** a new `plugins/spec-keeper/lib/speckeeper/enrol.py` and an `enrol` verb in `cli.py`:
+  `speckeeper enrol <invite-file|-|url> [--allow-admin]`. It runs a preview, then exactly one redeem, then writes the
+  plugin's trusted default credentials file. `cli._is_refused` also refuses the recovery-file names (and hard links
+  to them) as `--*-file` input. Tests are in `tests/plugin/test_enrol.py`. The plugin version goes 0.2.0 -> 0.3.0 via
+  `scripts/plugin_release.py minor`. The write-failure choice is in `DECISIONS.md`.
+- **Tier:** floor T2 (new CLI verb and flag; nothing under `app/**`). Measured **T3**: it writes a credential trust
+  root, a gate returned CHANGES-REQUESTED on code, round 3 reported 2 surprises, and existing tests were reworked.
+  All six gates ran in every round.
+- **Gates:**
+  - Round 1: reviewer APPROVE, security APPROVE (2 P1, fixed), test-engineer APPROVE, data-reviewer APPROVE.
+    documentation CHANGES-REQUESTED. reliability-reviewer CHANGES-REQUESTED (P1: the directory was not proven
+    writable before the burn).
+  - Round 2: all closed. documentation CHANGES-REQUESTED (exit-7 wording) and test-engineer CHANGES-REQUESTED (the
+    SIGTERM-restore mutant survived).
+  - Round 3: reviewer, security, test-engineer, data-reviewer and reliability-reviewer APPROVE. documentation
+    CHANGES-REQUESTED (two wording gaps).
+  - Round 4, docs-only delta: documentation APPROVE, reviewer APPROVE (T0).
+  - A surprise worth keeping: the round-2 "refuse any file in the credentials dir" check broke 16 tests in
+    `tests/plugin/test_cli_gate.py`. No round-2 gate caught it because the brief's test slice omitted that file. The
+    round-3 implementer found it, and the check was narrowed to credential-name patterns.
+- **Tests:**
+  - `tests/plugin` on both backends: own Postgres 16 container on :55759 (db `specserver_test_feature_runner_enrol`)
+    and DynamoDB Local `-inMemory -sharedDb` on :8759, `TEST_BACKENDS=postgres,dynamodb`. Collected 37 `[dynamodb]`
+    params. Result: 2555 passed.
+  - After the final docs-only edit, the 6-file slice (test_enrol, test_cli_wire, test_guard, test_guard_everywhere,
+    test_cli_gate, test_hooks_contract): 887 passed.
+- **Follow-ups filed (sprint `backlog`):**
+  - 0126df9e (P1): plugin-wide openers honour proxy/CA environment variables.
+  - 12279798 (P2): preview should expose region/client_id.
+  - 30ee3ea3 (P2): an ambiguous `_burn` timeout gets the un-burned 503; no post-burn alarm.
+  - c7f62ff1 (P3): enrol polish.
+- **Consumer surface:**
+  - `AGENTS_API.md`, existing section "## Agent self-enrollment (ONBOARD-2/3/8)", added the bullet
+    "**Claude Code agents** (spec-keeper plugin >= 0.3.0): `speckeeper enrol <file-with-the-enrollment-URL>` ...".
+  - `plugins/spec-keeper/README.md`, existing section "The `speckeeper` CLI (`cli.py`, `api.py`; CCPLUGIN-7)":
+    added the usage line `speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]` and the
+    "**`enrol` (CCPLUGIN-59, `enrol.py`)**" bullet.
+  - Same file, existing section "`auth.py` and the credential guard (CCPLUGIN-6)", under "Credentials": a line
+    saying `speckeeper enrol` creates the trusted default file, and what shadows it.
+- Code only: not merged to `main`, not deployed.
