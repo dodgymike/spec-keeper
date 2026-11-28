@@ -16311,3 +16311,74 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
   - a26affcb (P3): delete the dead `check_if_match`.
   - f62c125e (P3): an alarm on the 412 rate.
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — deploy-coordinator: production wave 32 — `main` @ `e6bebc6` → API Lambda only
+
+**Authorisation.** The operator, in their own message ("yes, approved, fix both and deploy the folder fix"), relayed by
+the orchestrator. Pinned to `e6bebc620fdb86c39260a00554c2a154777124bb`, built from the detached worktree
+`/mnt/sdb4/claude-tmp/deploy-w32-e6bebc6`. Scope: `-target=aws_lambda_function.app`. The reaper and
+`aws_cognito_user_group.agents` stay excluded. No reconcile or backfill script was run, and Cloudflare and Cognito users
+were not touched.
+
+**What shipped (`a51c082..e6bebc6`).** ISO 6496d010 (`6496d010-160b-4811-9e5c-3e6ada1ea76f`):
+`app/helpers.py` `expected_version_from_request` strips a leading weak marker `W/` before parsing `If-Match`, so a
+Cloudflare-weakened ETag echoed back by the dashboard (`W/"v<n>"`) no longer 412s folder moves. Also the `me.py`
+docstring, tests, and AGENTS_API wording. OpenAPI stays at **110** paths.
+
+**Pre-checks.** `git diff a51c082..e6bebc6` is empty for `ui/`, `infra/`, `migrations/`, the requirements files,
+`scripts/build_lambda.sh`, `wsgi*.py`, `app/models.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`. No data
+shape change, so there is no DynamoDB migration step. `GET /locks` was empty before acquiring.
+
+**Pre-state.** API `364P6rqdTQ/e4lySvTSSXMt7F8VaaB47aJzjjMmnR5Q=` (wave 30, modified 2026-11-24 21:50:10Z). SPA
+`index-0zY1LmHE.js` + `index-BhXcQRw7.css` (wave 31).
+
+**Baseline (old Lambda).** As `deploy-coordinator`, `GET /me/project-folders` → `{"folders": [], "version": 0}`;
+`PUT /me/project-folders` `{"folders": []}` with `If-Match: W/"v0"` → **412** "If-Match does not match the current
+version." and the layout stayed at v0. This reproduces the defect.
+
+**Build.** `scripts/build_lambda.sh` gave `nxvJc9csBLETvm5Iqvcjb57RvnGNwd/cI1ixwa1FbTc=` (32,767,967 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`). The zip's `app/helpers.py` is identical to the pinned
+tree. The only `plugins/` entry is `redact.py`.
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 2 to change, 0 to destroy`. That is the standing baseline: the app
+  `source_code_hash` (`364P6rqd…` → `nxvJc9cs…`, plus the cosmetic `filename`, with no environment change), the reaper
+  `DISABLED -> ENABLED` (excluded) and `agents` (excluded). Nothing beyond it.
+- **API:** `-target=aws_lambda_function.app` `0/1/0`, applied at 16:23:32Z (modified 16:24:11Z). It read back as
+  `nxvJc9cs…`, 32,767,967 bytes, `Active`/`Successful`, which equals the local zip, so **no hash reconciliation was
+  needed**.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. The app Lambda is clean.
+
+**SPA: skipped.** `ui/` is unchanged since `a51c082`, the build that wave 31 deployed. `spec.elasticninja.com/index.html`
+still serves `index-0zY1LmHE.js` + `index-BhXcQRw7.css`. No S3 write and no invalidation.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON,
+**110** paths; `/api/v1/projects` with no token **401**; with an agent token **200**. No 5xx. CORS preflight for `PUT
+/api/v1/me/project-folders` (`authorization,content-type,if-match`) from `https://spec.elasticninja.com`: **204**.
+
+**Weak-ETag verification (new Lambda).** The same caller's own, empty layout: `PUT` `{"folders": []}` with `If-Match:
+W/"v0"` → **200** `{"folders": [], "version": 1}`. Repeating it with the now-stale `W/"v0"` → **412** "Version
+conflict: project folders are at v1, you sent If-Match "v0"", so the weak tag is still version-checked. The only data
+written is the `deploy-coordinator` principal's own folder document. It moved from v0 to v1 and is still empty. No
+project or task data was touched.
+
+**CloudWatch** since 16:23:30Z: **0** `[ERROR]`, `Traceback`, `Task timed out` and `[WARNING]` lines. `AWS/Lambda Errors`
+was 0 across 143 invocations. The only ALARMs in the account are the unrelated `birdup-*` ones (three now).
+
+**Rollback, if needed:** `update-function-code` with a wave 30 build (`364P6rqd…`, i.e. `main` @ `a51c082`). No data
+shape changed, so nothing else needs undoing.
+
+**Data.** Apart from the targeted apply and the folder-layout PUT above, the AWS and API calls were read-only. The
+copied `backend.hcl`/`terraform.tfvars`, `.terraform/` and the plan outputs (all containing the account id) were
+deleted after use, and no plan file was written with `-out`.
+
+**Lease.** `deploy:prod` **fence 56**. Acquired at 16:19:20Z with TTL 1800, heartbeat under `setsid` with a hard
+`timeout`. Released after this record.
+
+**Credential deviation (as in previous waves):** there is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:** the wave 29/30/31 items are unchanged (the two reconcile runs, `scripts/backfill_client_markers.py`, the
+`spec-agents` rollout 9e76b046, the reaper decision, the wave 24 items, CCPLUGIN-44..53). The manual dashboard check is
+now possible on the live stack: move a project into a folder, reload, and confirm it stays filed.
