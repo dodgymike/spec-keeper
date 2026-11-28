@@ -16275,3 +16275,69 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
 - **Manual check still owed:** hard-reload a deep link after signing in with a passkey and with OTP. That needs a
   deployed or browser session, so it was not done here.
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — deploy-coordinator: production wave 31 — `main` @ `a51c082` → SPA only
+
+**Authorisation.** The operator, in their own messages ("deploy the login fix too once merged"; earlier "fix both and
+deploy the folder fix"), relayed by the orchestrator. Pinned to `a51c08221a07586b0b6a82e66d5bc1e6bd9eca34`, built from
+the detached worktree `/mnt/sdb4/claude-tmp/deploy-w31-a51c082`. No reconcile or backfill script was run, and
+Cloudflare was not touched.
+
+**What shipped (`6feb2f9..a51c082`).** HUMANAUTH f3c4fbe6 (the SPA keeps the Cognito refresh token in sessionStorage
+and restores the session at boot, with a restoring splash), and SPRINT-22 (plan form dialog, milestone editing; UI only,
+merged after wave 30 and never deployed). CCPLUGIN-39 and CCPLUGIN-54 are plugin code that ships to agents, not to
+Lambda (`metrics.py`; the bundled `redact.py` is unchanged). The weak-ETag fix 6496d010 is not merged and is NOT in
+this wave.
+
+**Pre-checks.** `git diff 6feb2f9..a51c082` is empty for `app/`, `infra/`, `migrations/`, the requirements files,
+`scripts/build_lambda.sh`, `wsgi*.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`. Wave 30 recorded `34df011`,
+which is not an object in this clone; `6feb2f9` is the merge that main carries for it. The artifact comparison below is
+the proof that the trees are equivalent. No DynamoDB migration step (no data shape change).
+
+**Pre-state.** API `364P6rqdTQ/e4lySvTSSXMt7F8VaaB47aJzjjMmnR5Q=` (wave 30, modified 2026-11-24 21:50:10Z). SPA
+`index-BOcIVC7v.js` + `index-BhXcQRw7.css`, `index.html` md5 `62258508…`.
+
+**Lambda: skipped.** `scripts/build_lambda.sh` on `a51c082` gave `364P6rqdTQ/e4lySvTSSXMt7F8VaaB47aJzjjMmnR5Q=`
+(32,767,818 bytes). That is byte-identical to the deployed API, so no apply and no `update-function-code` were run, and
+there was nothing to reconcile.
+
+**Terraform: not applied.** Full plan (`-detailed-exitcode` 2) `1 to add, 2 to change, 0 to destroy`: the standing
+baseline only. That is the app Lambda's cosmetic `filename` (no `source_code_hash` or env change), the reaper
+`DISABLED -> ENABLED` (excluded) and `aws_cognito_user_group.agents` (excluded). The plan was identical after the SPA
+sync.
+
+**SPA.** `.env.production` copied from the main checkout, `npm ci`, vitest **1291/1291** (73 files), `npm run build`:
+`index-0zY1LmHE.js` md5 `b8c0878a…` (626,142 bytes), `index-BhXcQRw7.css` (unchanged), `index.html` md5 `0c7e6425…`.
+Against live, the only change is the JS reference; CSP `connect-src` is unchanged (`'self'`, the API, `cognito-idp`).
+Uploaded to `spec-server-dev-ui-6yj1xt`, assets first (immutable), then `index.html`
+(`public,max-age=0,must-revalidate`). No deletes. CloudFront `E6FJO53ANOBX0` invalidation
+`I4JKG7P1LR0UHNPRGJNRB8JNPW` (`/`, `/index.html`) **Completed**. `/`, `/login`, `/boards/x`,
+`/projects/x/milestones` and `/portal` all serve `index-0zY1LmHE.js` (200), and the served JS is byte-identical to the
+build.
+
+**Token-storage check (bundle).** `spec.auth.refresh` appears once. The bundle has exactly one
+`sessionStorage.setItem`, keyed by `spec.auth.refresh`, and its only caller passes `RefreshToken`. `AccessToken` and
+`IdToken` go to an in-memory module variable only. The other `localStorage` writes are non-token: auto-refresh
+preference, remembered email, delta cursor and schema version, and collapsed folders. The bundle has no
+`document.cookie` or `indexedDB` use.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`).** `/readyz` **200**. `/openapi.json` **200**, valid JSON,
+110 paths. `/api/v1/projects` with no token **401**, with an agent token **200**. No 5xx. The CORS preflight from
+`https://spec.elasticninja.com` returned **204** with the matching `Access-Control-Allow-Origin`. CloudWatch on the API
+showed 0 `ERROR`, `Traceback` and `Task timed out` lines in the window.
+
+**Rollback, if needed.** Put back an `index.html` that references `index-BOcIVC7v.js` + `index-BhXcQRw7.css` (both are
+still in the bucket), then invalidate `/` and `/index.html`.
+
+**Data.** No production data was written. The only mutations were the three S3 PUTs and the invalidation. The copied
+`backend.hcl`, `terraform.tfvars`, `.terraform/`, `ui/.env.production` and the plan logs were deleted after use.
+
+**Lease.** `deploy:prod` **fence 55**. `GET /locks` was empty before acquiring. Acquired at 15:08:06Z with TTL 1800,
+heartbeat under `setsid`. Released after this record.
+
+**Credential deviation (as in previous waves).** There is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open.** The manual hard-reload check from the f3c4fbe6 close-out (passkey and OTP sign-in, then reload a deep
+link) is now possible against the live SPA. The weak-ETag fix 6496d010 goes in a follow-up wave. The wave 29/30 items
+are unchanged.
