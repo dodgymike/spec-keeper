@@ -51,7 +51,7 @@ plugins/spec-keeper/
   - **H-5:** `fsutil.atomic_write` writes 0600 files by temp file and rename, and `fsutil.locked` takes a `flock`.
   - **H-6:** a hook sends nothing itself: it queues run summaries in the spool and the detached sender posts them
     (below). A summary carries counts, ids, model labels, timestamps and the prompt's SHA-256 and length only (H-P1 a),
-    never a path, a command, tool input or output, or prompt text. The local log (`$CLAUDE_PLUGIN_DATA/log`) records
+    never a path, a command, tool input or output, or prompt text. The local log (`log` in the data directory, see "Data directory" below) records
     only the time, the event name and a short code.
   - **Run summaries (CCPLUGIN-9, `metrics.py`).** Each hook below calls `metrics.report`, which builds one agent-run v1
     body per run that has new facts and queues it with `spool.put_and_kick`:
@@ -103,6 +103,11 @@ plugins/spec-keeper/
       sweep. It never ends a run: the server's reaper closes an
       open run of a killed session as `aborted`.
 - **SessionStart** writes `export SPECKEEPER_SESSION_ID='<id>'` to `$CLAUDE_ENV_FILE`.
+  - It also writes `export SPECKEEPER_DATA_DIR='<the hook's $CLAUDE_PLUGIN_DATA>'` (CCPLUGIN-72). Claude Code sets
+    `CLAUDE_PLUGIN_DATA` for hooks but not for the model's Bash commands, so without this line a `speckeeper` CLI
+    run from Bash wrote its intents to the fallback directory, where no hook looked, and nothing was bound or sent.
+    The line is written only for an absolute path of printable ASCII with no `'`, and only for a directory you
+    own that is not a symlink and not group/world-writable. It is checked per variable, like the session id.
   - On Claude Code 2.1.329 each SessionStart hook gets its OWN env file (`…/sessionstart-hook-<n>.sh`), and the
     file does not exist when the hook runs. The hook creates it (`O_EXCL|O_NOFOLLOW`, 0600), or appends only to a
     regular, single-link file it owns.
@@ -111,8 +116,10 @@ plugins/spec-keeper/
   - A fork appends its new id, and the last export wins.
   - It does nothing if the env file is a symlink, a hard link or not a regular file, or if the session id is
     not id-shaped.
-- **Data directory.** The plugin keeps its data in `$CLAUDE_PLUGIN_DATA` (Claude Code sets it for every hook),
-  falling back to `$XDG_STATE_HOME/speckeeper` or `~/.local/state/speckeeper` (0700).
+- **Data directory.** The plugin keeps its data in `$CLAUDE_PLUGIN_DATA` (Claude Code sets it for every hook).
+  Without it, it uses `$SPECKEEPER_DATA_DIR` (exported to Bash by SessionStart), but only if that is a directory
+  you own that is not a symlink and not group/world-writable. Otherwise it falls back to
+  `$XDG_STATE_HOME/speckeeper` or `~/.local/state/speckeeper` (0700).
 - **Releases.** `scripts/plugin_release.py patch|minor|major` bumps the plugin version in `plugin.json`, in the
   marketplace entry and in `speckeeper.__version__` together. `--check` verifies that the three agree.
   `claude plugin update` keys on that version, so bump it on every release.
@@ -547,10 +554,19 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
 - **The CLI is the actor and the hook is the binder.** A task verb writes an intent to
   `$CLAUDE_PLUGIN_DATA/pending/<nonce>.json` (the event, the task, the agent slug the API call named, and the session
   from `SPECKEEPER_SESSION_ID`) and prints `speckeeper-event: <nonce>` on stdout and stderr. The nonce is
-  `secrets.token_hex(16)`.
+  `secrets.token_hex(16)`. Run from the Bash tool, the CLI finds that directory through `SPECKEEPER_DATA_DIR`,
+  which SessionStart exports (see "Data directory" above; CCPLUGIN-72).
 - **Claiming.** The `PostToolUse`/`PostToolUseFailure` hook (matcher `Bash`) reads the nonce from the tool response's
   stdout, stderr or error, and claims the intent **exactly once** (an atomic rename: of racing hooks one wins). An
   intent from another session is never bound, and a malformed one is consumed and ignored.
+- **The fallback directory (CCPLUGIN-72, defence in depth).** A CLI that got neither variable (for example in a
+  session started before the export existed) writes to `$XDG_STATE_HOME/speckeeper` or
+  `~/.local/state/speckeeper`. If the nonce is not in the data directory, the binder also looks there. It claims
+  only an intent that names **this** session (never a session-less one). It reads only when that directory and
+  its `pending/`/`claimed/` are yours, are not symlinks, and are not group/world-writable. The claim is a rename
+  inside that directory. The binder deletes only the claimed file of a malformed intent. Another session's intents
+  are never touched; the only other deletion is the Stop/SessionEnd sweep's removal of a session-less intent older
+  than a day (see "Orphans").
 - **Bound to the agent the API call named, not to whoever ran it** (agent-bus review). In the orchestrator pattern a
   spec-keeper subagent claims a task for `feature-runner` before the worker exists, so:
   - a context binds its own run only if it is the named agent: a subagent whose `agent_type` is that agent, or the
@@ -571,13 +587,23 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   never open one. `blocked`, `unblocked` and `note` keep the binding. At `SessionEnd` a binding no worker adopted
   is closed as `source: "unadopted"`.
 - **Orphans.** An intent nobody claimed (output discarded, a background Bash, a script that captured the output) is
-  swept into a session-level binding with `source: "orphaned"`, counted in reports: after 10 minutes at `Stop`
-  (subagents may still be running a long script) and after 60 s at `SessionEnd`. Only this session's intents are
-  swept; one written outside a Claude Code session (no `SPECKEEPER_SESSION_ID`) never is. Another session that sees
-  a nonce (for example in a shared log) never consumes the intent.
+  swept into a session-level binding with `source: "orphaned"`: after 10 minutes at `Stop`
+  (subagents may still be running a long script) and after 60 s at `SessionEnd`. A session-level binding stays in
+  the store as evidence. It is never posted as an agent run, because `metrics.plan` skips it. Only this session's
+  intents are swept; one written outside a Claude Code session (no `SPECKEEPER_SESSION_ID`) never is. Another
+  session that sees a nonce (for example in a shared log) never consumes the intent. Intents are swept in the order
+  they were written (file time), so a `completed` never lands before its `started`. The trusted fallback directory is
+  swept in the SAME ordered pass, for this session's intents only, after its `claimed/` leftovers are re-claimed.
+  That is how intents stranded there before CCPLUGIN-72 are recovered, once, at the session's next `Stop` (intents
+  older than 10 minutes) or `SessionEnd` (older than 60 s). A session-less intent there older than a day is
+  deleted, since no session can ever claim it. Another session's intents are left for that session.
 - **Bindings are attribution hints, never authorization.** The model runs as you and can write the plugin's data
   directory, so nothing here is ever sent to the server as an ownership or lease claim. Timing and the adoption
-  order use the claim time, never a time written into the intent.
+  order use the claim time, never a time written into the intent. The one exception is a close applied late (swept
+  or recovered). It ends only bindings whose OPENING intent was written no later than it was. Both sides are
+  write times (the earliest of the file time, the intent's own time and now), never a claim time, so a `complete`
+  in the same Bash call as its `start` still closes when it is applied late. A days-old `released` therefore never ends today's run, and a forged time can
+  only make it close less.
 - **Storage and run ids.** Bindings live in `$CLAUDE_PLUGIN_DATA/bindings/<session>.json` (0600), read-modified-written
   under `flock`. `run_id = uuid5(NS, "<session>|<context>|<task>|<nth binding>")` is deterministic, so a re-fired hook
   reproduces it. The binder never touches the network and never writes to stdout.
@@ -587,8 +613,13 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
 A hook never talks to the network. It puts the run's current cumulative agent-run v1 summary into a local spool (the
 `metrics.report` calls of the hooks, CCPLUGIN-9, listed under "H-6" above), and a detached sender posts it to `POST /projects/{slug}/agent-runs/batch` (AGENTS_API.md → "Report agent-run telemetry").
 
-- **Where.** `${CLAUDE_PLUGIN_DATA}/spool/` (mode 0700); with no `CLAUDE_PLUGIN_DATA`, `~/.local/state/speckeeper/spool`
-  (or under `$XDG_STATE_HOME`). One `<run_id>.json` per run, written atomically (temp file, fsync, rename), plus
+- **Where.** `<data dir>/spool/` (mode 0700). The data dir is `$CLAUDE_PLUGIN_DATA`; with none, a trusted
+  `$SPECKEEPER_DATA_DIR`; with neither, `~/.local/state/speckeeper` (or under `$XDG_STATE_HOME`). See "Data
+  directory" above. Only hooks put runs, and they plan only from bindings, so the spool fills only when the CLI's
+  intents reach the hooks, through `SPECKEEPER_DATA_DIR` or the binder's fallback claim. Before CCPLUGIN-72 they
+  did not: bindings stayed empty and nothing was ever spooled or sent. If the spool stays empty in a bound
+  session, check that `echo $SPECKEEPER_DATA_DIR` in Bash is set and look for `pending/` intents in the fallback
+  directory. One `<run_id>.json` per run, written atomically (temp file, fsync, rename), plus
   `state.json` (each run's backoff, tied to the `seq` it was for; acknowledged seqs; the dropped counter; paused
   targets) and two lock files. The root must be a real directory owned by you (a symlink is refused); `state.json` is
   written before any entry file is removed, so a crash between the two never lets a lower `seq` back in.
@@ -646,3 +677,7 @@ The dummy `TEST_DATABASE_URL` is never connected to; `tests/conftest.py` builds 
 one. `test_cli.py` (CCPLUGIN-7) drives each CLI verb against the real app on BOTH backends, so it needs a real
 Postgres database of its own and DynamoDB Local, set up exactly as in `CLAUDE.md` → "Commands" (a per-run
 `TEST_DATABASE_URL`, `TEST_BACKENDS=postgres,dynamodb`, `DYNAMODB_ENDPOINT_URL`).
+
+`tests/plugin/conftest.py` gives every test a private `XDG_STATE_HOME` and unsets `CLAUDE_PLUGIN_DATA` and
+`SPECKEEPER_DATA_DIR` (CCPLUGIN-72). A pytest run from Claude Code's Bash tool, where SessionStart exports the
+latter, therefore never touches the real data directory. A test that needs a data directory sets one itself.

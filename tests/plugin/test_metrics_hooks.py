@@ -277,7 +277,8 @@ def test_every_session_start_source_is_handled(tmp_path, monkeypatch, source):
     monkeypatch.setenv("CLAUDE_ENV_FILE", str(env))
     s = Session(tmp_path)
     hooks.on_session_start_all(s.payload("SessionStart", source=source), CFG)
-    assert env.read_text() == "export SPECKEEPER_SESSION_ID='%s'\n" % SID
+    assert env.read_text() == "export SPECKEEPER_SESSION_ID='%s'\nexport SPECKEEPER_DATA_DIR='%s'\n" % (
+        SID, os.environ["CLAUDE_PLUGIN_DATA"])  # CCPLUGIN-72: the CLI in Bash writes where the hooks read
 
 
 def test_subagent_stop_reads_the_normalised_agent_transcript(tmp_path):

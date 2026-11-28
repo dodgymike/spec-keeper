@@ -4,8 +4,8 @@ A hook never talks to the network. It ``put``s the run's CURRENT cumulative summ
 delta) into the spool and ``kick``s the sender, which runs detached and posts batches to
 ``POST /projects/{slug}/agent-runs/batch``.
 
-**Layout.** ``<data dir>/spool/`` (``fsutil.data_dir()``: ``$CLAUDE_PLUGIN_DATA``, else
-``$XDG_STATE_HOME/speckeeper`` or ``~/.local/state/speckeeper``), mode 0700:
+**Layout.** ``<data dir>/spool/`` (``fsutil.data_dir()``: ``$CLAUDE_PLUGIN_DATA``, else a trusted
+``$SPECKEEPER_DATA_DIR``, else ``$XDG_STATE_HOME/speckeeper`` or ``~/.local/state/speckeeper``), mode 0700:
 
 * ``<run_id>.json``: ONE file per run, holding only the newest state of that run (``{"v", "api", "project",
   "seq", "terminal", "body"}``). Written with ``fsutil.atomic_write`` (temp file, fsync, rename), so a reader sees

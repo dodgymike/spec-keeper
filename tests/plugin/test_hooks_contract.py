@@ -312,7 +312,8 @@ def test_session_start_exports_the_session_id_once(env):
     _session_start(env)
     _session_start(env, "stdin-SessionStart-resume.json")
     _session_start(env, "stdin-SessionStart-compact.json")
-    assert env["envfile"].read_text() == f"export SPECKEEPER_SESSION_ID='{SID}'\n"
+    assert env["envfile"].read_text() == (f"export SPECKEEPER_SESSION_ID='{SID}'\n"
+                                          f"export SPECKEEPER_DATA_DIR='{env['data']}'\n")  # CCPLUGIN-72
 
 
 def test_fork_appends_its_new_id_and_the_last_export_wins(env):
@@ -321,7 +322,8 @@ def test_fork_appends_its_new_id_and_the_last_export_wins(env):
     _session_start(env)
     _session_start(env, "stdin-SessionStart-fork.json")
     lines = env["envfile"].read_text().splitlines()
-    assert lines == ["export OTHER=1", f"export SPECKEEPER_SESSION_ID='{SID}'", f"export SPECKEEPER_SESSION_ID='{FORK}'"]
+    assert lines == ["export OTHER=1", f"export SPECKEEPER_SESSION_ID='{SID}'",
+                     f"export SPECKEEPER_DATA_DIR='{env['data']}'", f"export SPECKEEPER_SESSION_ID='{FORK}'"]
     out = subprocess.run(["/bin/sh", "-c", f". '{env['envfile']}'; printf %s \"$SPECKEEPER_SESSION_ID\""],
                          capture_output=True, text=True, timeout=10).stdout
     assert out == FORK
@@ -336,7 +338,8 @@ def test_the_env_file_is_created_0600_when_missing(env):
     _opt_in(env["proj"])
     _session_start(env)
     assert (env["envfile"].stat().st_mode & 0o777) == 0o600
-    assert env["envfile"].read_text() == f"export SPECKEEPER_SESSION_ID='{SID}'\n"
+    assert env["envfile"].read_text() == (f"export SPECKEEPER_SESSION_ID='{SID}'\n"
+                                          f"export SPECKEEPER_DATA_DIR='{env['data']}'\n")
 
 
 def test_a_foreign_line_after_ours_does_not_cause_a_duplicate(env):
