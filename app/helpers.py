@@ -1710,8 +1710,12 @@ def etag_headers(task) -> dict:
 def expected_version_from_request() -> str | None:
     """Parse the ``If-Match`` request header into a bare version token.
 
-    Returns the value with surrounding quotes and a leading ``v`` stripped
-    (e.g. ``'"v3"'`` -> ``'3'``), or ``None`` when the header is absent. The
+    Returns the value with an optional leading weak marker ``W/``, surrounding
+    quotes and a leading ``v`` stripped (e.g. ``'"v3"'`` and ``'W/"v3"'`` both ->
+    ``'3'``), or ``None`` when the header is absent. A proxy that compresses the
+    body (Cloudflare) weakens the ETag it forwards and the client echoes it back;
+    the tag is a version number, so weak and strong mean the same. ``W/`` is
+    case-sensitive (RFC 7232), as in ``_IF_MATCH_VERSION_RE``. The
     storage layer compares this against the task's current version and raises
     ``VersionConflict`` (-> 412) on mismatch — preserving the old lenient
     behaviour where a missing header skips the check.
@@ -1719,7 +1723,10 @@ def expected_version_from_request() -> str | None:
     if_match = request.headers.get("If-Match")
     if if_match is None:
         return None
-    return if_match.strip().strip('"').lstrip("v")
+    value = if_match.strip()
+    if value.startswith("W/"):
+        value = value[2:]
+    return value.strip('"').lstrip("v")
 
 
 #: SPRINT-4: the shape of a version ``If-Match`` (``"v3"``, ``v3``, ``"3"`` or

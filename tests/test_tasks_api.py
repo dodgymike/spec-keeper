@@ -186,3 +186,16 @@ def test_note_rejects_oversize_body(client, project):
     assert over.status_code == 422, over.get_data(as_text=True)[:400]
     at_cap = client.post(f"{BASE}/LEN-5/notes", json={"body": "n" * MAX_TEXT_LEN})
     assert at_cap.status_code == 201, at_cap.get_data(as_text=True)[:400]
+
+
+def test_weak_etag_patch_and_complete(client, project):
+    """A proxy-weakened ETag W/"v<n>" is accepted like "v<n>"; a stale one 412s."""
+    _make_task(client, key="W-1")
+    r = client.patch(f"{BASE}/W-1", json={"title": "a"}, headers={"If-Match": 'W/"v1"'})
+    assert r.status_code == 200, r.get_json()
+    r = client.patch(f"{BASE}/W-1", json={"title": "b"}, headers={"If-Match": 'W/"v1"'})
+    assert r.status_code == 412
+    v = client.get(f"{BASE}/W-1").get_json()["version"]
+    r = client.post(f"{BASE}/W-1/complete", headers={"If-Match": f'W/"v{v}"'},
+                    json={"commit_sha": "abc123", "test_summary": "ok"})
+    assert r.status_code == 200, r.get_json()
