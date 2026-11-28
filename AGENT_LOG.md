@@ -16228,3 +16228,41 @@ rollout 9e76b046, the reaper decision, the wave 24 items), plus the CCPLUGIN-12/
 - **Consumer surface:** `plugins/spec-keeper/README.md` → existing section "The plugin skeleton (CCPLUGIN-5)", bullet
   "**Opt-in per project.**", added the sub-bullet "**This repository is opted in** (CCPLUGIN-54)".
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-28 — ISO 6496d010-160b-4811-9e5c-3e6ada1ea76f: If-Match accepts Cloudflare-weakened ETags W/"v<n>"
+
+- **Agent:** feature-runner (owner `feature-runner-folders`), branch `agent/weak-etag-6496d010`, worktree
+  `/mnt/sdb4/claude-tmp/wt-weak-etag-6496d010`, base `main` @ db59158.
+- **Root cause:** Cloudflare brotli-compresses responses and weakens our ETag to `W/"v1"`. `app/helpers.py`
+  `expected_version_from_request` stripped quotes but not `W/`. As a result, every `PUT /me/project-folders` after the
+  first returned 412, and the task PATCH/status/complete/release calls did the same when sent a weak tag.
+- **Change:** 2088059 strips an optional leading `W/`. The match is case-sensitive, the same as `_IF_MATCH_VERSION_RE`.
+  A missing header still returns None, so the task check is still skipped, and any other input parses exactly as
+  before. 7a15996 adds the documentation and test-engineer gate edits. Storage and adapters are untouched, and both
+  backends get the same token, so parity holds.
+- **Tier:** measured T3. The diff touches the If-Match/version parse, and an existing test was changed: `W/"v1"` was
+  removed from the folders must-412 list because it is now valid, and `w/"v1"` and `W/W/"v1"` were added. That is a
+  deliberate behaviour change. data-reviewer and reliability-reviewer argued the floor is T2. They ran anyway.
+- **Gates:**
+  - reviewer: CHANGES-REQUESTED on 2088059, because the documentation-gate edits were uncommitted. APPROVE on
+    7a15996 after re-verifying.
+  - security, data-reviewer and reliability-reviewer: APPROVE.
+  - test-engineer: APPROVE. With the fix reverted, all weak_etag tests fail on both backends. It added
+    `test_weak_etag_status_and_release`.
+  - documentation: APPROVE, with edits.
+- **Tests:** TEST_BACKENDS=postgres,dynamodb against my own Postgres 16 database and my own DynamoDB Local.
+  `pytest tests/test_project_folders.py tests/test_tasks_api.py` gives 182 passed. Adding `-k weak_etag` gives 6 passed,
+  3 of them `[dynamodb]`. The If-Match/etag/version slice across `tests/` gave 275 passed, 40 skipped, on 2088059.
+- **UI:** no change needed. FolderSync echoes the ETag verbatim, which is now accepted. Task, timer and sprint edits
+  build `"v<n>"` from the body `version`.
+- **Consumer surface:**
+  - `AGENTS_API.md` "Optimistic locking (avoid lost updates)", under "`If-Match` is optional": added "A weak ETag
+    `W/"v<n>"` ... is accepted".
+  - `AGENTS_API.md` "Per-user project folders (`/me/project-folders`)", PUT bullet: added "A weak `W/"v<n>"` ... is
+    accepted as `"v<n>"`".
+  - The `me.py` PUT docstring (OpenAPI).
+- **Follow-ups filed:**
+  - 01e16826 (P1): timers `_expected_version` still rejects `W/`.
+  - a26affcb (P3): delete the dead `check_if_match`.
+  - f62c125e (P3): an alarm on the 412 rate.
+- Code only: not merged to `main`, not deployed.
