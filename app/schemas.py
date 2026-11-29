@@ -1772,7 +1772,6 @@ class ClaimNextIn(Schema):
             "task).")})
 
 
-
 class TaskClaimIn(Schema):
     """Body of ``POST /tasks/{ident}/claim`` (9e44bf07): claim ONE named task."""
     agent = fields.Str(
@@ -1791,6 +1790,7 @@ class TaskClaimIn(Schema):
             "Lease seconds; defaults to LEASE_DEFAULT_TTL and is CLAMPED to "
             "LEASE_MAX_TTL, as on `/renew`.")},
     )
+
 
 class CompleteIn(Schema):
     commit_sha = fields.Str(allow_none=True)

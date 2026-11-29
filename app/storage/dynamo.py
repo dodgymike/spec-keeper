@@ -145,6 +145,8 @@ _DEFAULT_LEASE_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
 # Hard cap for the task-lease heartbeat (LOCK-10), read from the SAME env name
 # app/config.py exposes as LEASE_MAX_TTL so both backends clamp identically.
 _MAX_LEASE_TTL = int(os.environ.get("LEASE_MAX_TTL", "3600"))
+# 9e44bf07: outer read-classify-claim passes of ``claim_task`` (claim-by-id).
+_CLAIM_BY_ID_PASSES = 3
 # Advisory resource-lease TTLs (LOCK-3). Read from os.environ like every other
 # setting in this adapter, and using the SAME env names app/config.py exposes as
 # LOCK_DEFAULT_TTL / LOCK_MAX_TTL, so both backends clamp identically.
@@ -6001,55 +6003,74 @@ class DynamoBackend:
         meta = self._project_item(slug)
         base = self._get_task_base(slug, ident, consistent=True)     # 404
         pubid = base["public_id"]
-        _check_version(int(_pyify(base["version"])), expected_version)   # 412
-        self._raise_claim_refusal(base, agent)
         ttl = L.clamp_ttl(lease_ttl, default=_DEFAULT_LEASE_TTL,
                           maximum=_MAX_LEASE_TTL)
-        exp_iso = (_now() + timedelta(seconds=ttl)).isoformat()
-        if base.get("status") == "todo":
-            partition = {
-                "status": "todo",
-                "condition": "(attribute_not_exists(#owner) OR #owner = :agent) "
-                             "AND #status = :cur",
-                "values": {":cur": "todo"},
-            }
-        else:   # claim_refusal admitted it: in_progress with an expired lease
-            partition = {
-                "status": "in_progress",
-                "condition": "#status = :cur AND lease_expires_at < :now",
-                "values": {":cur": "in_progress", ":now": _now_iso()},
-            }
-        transient = []
-        won = self._try_claim_partition(
-            slug, agent=agent, exp_iso=exp_iso, extra_filter=None,
-            forward=True, transient=transient,
-            project_pubid=meta.get("public_id"),
-            candidates=[{"public_id": pubid}],
-            pin_version=(None if expected_version is None
-                         else int(_pyify(base["version"]))),
-            **partition)
-        if won is not None:
-            return won[1]
-        if transient:
-            _log.warning("claim-by-id: unresolved after transient "
-                         "cancellations %r", transient[-1])
-            raise BackendUnavailable(
-                f"claim cancelled for a transient reason ({transient[-1]!r})")
-        # Lost: classify what is there now, exactly as Postgres does after its
-        # row lock wakes on the winner's commit.
-        fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
-        if fresh is None:
-            raise NotFound(f"Task '{ident}' not found.")
-        _check_version(int(_pyify(fresh["version"])), expected_version)
-        self._raise_claim_refusal(fresh, agent)
-        # Still looks claimable, yet every attempt failed its condition (e.g.
-        # an owner stored as an explicit NULL, which attribute_not_exists
-        # rejects — claim-next skips such a task the same way). Never a
-        # second winner; tell the caller to re-read.
-        display = fresh.get("key") or pubid
+        # Bounded outer passes (data-reviewer P1 on 8b06cb2): the partition
+        # (todo vs reclaim) is chosen from a read, and the task can move
+        # between them mid-attempt (todo -> claimed -> lease lapses, or
+        # in_progress -> released to todo). Postgres re-reads under its row
+        # lock and claims the task if it is claimable THEN, so a loser whose
+        # re-read is claimable again must try again here too, not 409.
+        for _pass in range(_CLAIM_BY_ID_PASSES):
+            if _pass:
+                base = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+                if base is None:
+                    raise NotFound(f"Task '{ident}' not found.")
+            cur_v = int(_pyify(base["version"]))
+            _check_version(cur_v, expected_version)                  # 412
+            self._raise_claim_refusal(base, agent)                   # 409
+            exp_iso = (_now() + timedelta(seconds=ttl)).isoformat()
+            if base.get("status") == "todo":
+                # ``NOT attribute_type(#owner, :str)`` rather than claim-next's
+                # ``attribute_not_exists(#owner)``: it also admits an owner
+                # stored as an explicit NULL, which ``claim_refusal`` and
+                # Postgres (``owner IS NULL``) treat as unowned (data-reviewer
+                # P2-1; the twin ``complete_task`` already uses).
+                partition = {
+                    "status": "todo",
+                    "condition": "(NOT attribute_type(#owner, :str) OR "
+                                 "#owner = :agent) AND #status = :cur",
+                    "values": {":cur": "todo", ":str": "S"},
+                }
+            else:   # claim_refusal admitted it: in_progress, lease expired
+                partition = {
+                    "status": "in_progress",
+                    "condition": "#status = :cur AND lease_expires_at < :now",
+                    "values": {":cur": "in_progress", ":now": _now_iso()},
+                }
+            transient = []
+            won = self._try_claim_partition(
+                slug, agent=agent, exp_iso=exp_iso, extra_filter=None,
+                forward=True, transient=transient,
+                project_pubid=meta.get("public_id"),
+                candidates=[{"public_id": pubid}],
+                pin_version=None if expected_version is None else cur_v,
+                **partition)
+            if won is not None:
+                return won[1]
+            if transient:
+                # reliability-reviewer P2-1 on 8b06cb2: a TransactionConflict
+                # on the last attempt can be the WINNER's transaction. Classify
+                # what is there first, so a lost race answers 409/412 as on
+                # Postgres; 503 only if the task still looks claimable.
+                fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+                if fresh is None:
+                    raise NotFound(f"Task '{ident}' not found.")
+                _check_version(int(_pyify(fresh["version"])), expected_version)
+                self._raise_claim_refusal(fresh, agent)
+                _log.warning("claim-by-id: unresolved after transient "
+                             "cancellations %r", transient[-1])
+                raise BackendUnavailable(
+                    f"claim cancelled for a transient reason "
+                    f"({transient[-1]!r})")
+        # Every pass re-read a claimable task and still lost its condition:
+        # the task kept moving. Never a second winner; tell the caller to
+        # re-read.
+        display = base.get("key") or pubid
         raise TaskHeld(f"task:{display}", (
             f"The claim on task '{display}' changed while claiming it — "
-            f"re-read the task and claim it again if it is still todo."))
+            f"re-read the task and claim it again if it is still todo."),
+            owner=base.get("owner"))
 
     @staticmethod
     def _raise_claim_refusal(base: dict, agent: str) -> None:

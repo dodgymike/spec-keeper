@@ -31,7 +31,6 @@ from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
     ClaimNextIn,
-    TaskClaimIn,
     ClientNoteOut,
     ClientRelationOut,
     ClientTaskListOut,
@@ -50,6 +49,7 @@ from ..schemas import (
     StatusIn,
     StatusIntervalClientOut,
     StatusIntervalOut,
+    TaskClaimIn,
     TaskIn,
     TaskListOut,
     TaskOut,
@@ -220,7 +220,7 @@ class TaskClaim(MethodView):
     @blp.alt_response(409, description=(
         "code=task_held — another owner holds it (a live lease, a todo task "
         "owned by someone else, or a task claimed with no lease), or you "
-        "already do. code=not_claimable — its status is not todo (blocked, "
+        "already do; the body's `owner` names the holder. code=not_claimable — its status is not todo (blocked, "
         "deferred, done, superseded, cancelled, or in_progress with no "
         "owner). Nothing was written on either."))
     @blp.alt_response(503, description=(

@@ -98,7 +98,7 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
 
 ## What's included
 
-- **Tasks** — CRUD, atomic `claim-next`, `complete`, `release`, `status`, relations, commit refs;
+- **Tasks** — CRUD, atomic `claim-next` and claim-by-id (`POST /tasks/{id}/claim`, 409 `task_held`/`not_claimable`), `complete`, `release`, `status`, relations, commit refs;
   per-task `owner`/lease; optimistic locking (`version`/`If-Match` → 412).
 - **Atomic number reservation** — collision-proof per-namespace counters.
 - **Advisory resource leases** (`POST /projects/{slug}/locks`) — a TTL'd, fenced mutex over an

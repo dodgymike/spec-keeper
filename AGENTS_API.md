@@ -972,14 +972,16 @@ curl -s -H 'Content-Type: application/json' -H 'If-Match: "v1"' \
 - **409 `{"code":"task_held"}`**: someone else holds it. That means a live lease, a `todo` task owned by
   someone else, or a task claimed by `PATCH owner` with no lease (never reclaimed automatically). You
   also get it if you already hold the task yourself: a retry of a claim that landed answers this, naming
-  you. Do not work the task. No `Retry-After`.
+  you: the body's `owner` is the holder's slug, so `owner` equal to your own `agent` means your earlier
+  claim landed and the task is yours. Otherwise do not work the task. No `Retry-After`.
 - **409 `{"code":"not_claimable"}`**: the status is not `todo` (`blocked`, `deferred`, `done`,
   `superseded`, `cancelled`, or `in_progress` with no owner). It stays unclaimable until someone
   changes its status.
 - **412**: the `If-Match` you sent is stale. Checked before anything else. Re-read the task.
 - **404**: unknown task, or a task in another project. **422**: missing or invalid `agent`, or
   `lease_ttl` < 1. **503** (DynamoDB only): transient backend cancellations, nothing written, retry.
-- Not honoured: `Idempotency-Key`. Nothing is written on any non-200.
+- `Idempotency-Key` is accepted and silently ignored (no error, no replay). Nothing is written on any
+  non-200.
 - **Older server** (404 on this route, which is also the answer for a missing task, so check that
   `GET .../tasks/{id}` returns 200 first): fall back to `PATCH /tasks/{id}` with `owner`,
   `status: "in_progress"` and `If-Match`. That leaves **no lease**: it cannot be renewed or reclaimed,

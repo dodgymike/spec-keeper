@@ -250,6 +250,14 @@ class TaskHeld(LockNotHeld):
 
     code = "task_held"
 
+    def __init__(self, resource: str, message: str | None = None, *,
+                 owner: str | None = None):
+        super().__init__(resource, message)
+        # Rides the 409 body (``_lock_conflict``) so a client can tell "held
+        # by me" — a retried claim that already landed — from "held by
+        # someone else" without parsing the message (reliability P2-2).
+        self.owner = owner
+
 
 class NotClaimable(LockNotHeld):
     """9e44bf07: ``POST /tasks/{id}/claim`` refused because the task is in a
@@ -302,7 +310,8 @@ def claim_refusal(display: str, *, status: str, owner: str | None,
         return TaskHeld(resource, (
             f"Task '{display}' is already held by you ({agent!r}). Keep it "
             f"alive with POST /renew; a second claim does not extend it (a task "
-            f"with no lease cannot be renewed: release it and claim it again)."))
+            f"with no lease cannot be renewed: release it and claim it again)."),
+            owner=owner)
     if status == "todo" or lease_expires_at is None:
         # Neither shape is ever reclaimed by claim-next: its reclaim branch
         # covers only an in_progress task with an expired lease.
@@ -310,10 +319,10 @@ def claim_refusal(display: str, *, status: str, owner: str | None,
             f"Task '{display}' is held by {owner!r} and will not be reclaimed "
             f"automatically (only an in_progress task's expired lease is). "
             f"Ask its owner to release it, or "
-            f"take it over with a release that sends If-Match."))
+            f"take it over with a release that sends If-Match."), owner=owner)
     return TaskHeld(resource, (
         f"Task '{display}' is held by {owner!r}. Pick other work, or claim it "
-        f"again after its lease has expired."))
+        f"again after its lease has expired."), owner=owner)
 
 
 class TimerRunning(Conflict):
