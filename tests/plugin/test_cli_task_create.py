@@ -321,3 +321,29 @@ def test_a_503_on_create_is_maybe_applied_but_on_the_sprint_lookup_is_exit_6(fak
     assert e["retry_after"] == "5"
     rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path), "--sprint", "active")
     assert rc == 6 and json.loads(out)["error"]["status"] == 503  # the GET: nothing was sent to create
+
+
+@pytest.mark.parametrize("status,body", [(404, b'{"code": 404, "message": "Task \'abc123\' not found."}'),
+                                         (409, b'{"code": 409, "message": "transaction condition failed"}')])
+def test_a_post_commit_404_or_codeless_409_is_maybe_applied(fake_cli, tmp_path, status, body):
+    sent = []
+
+    def op(req, timeout=None):
+        sent.append(req)
+        raise urllib.error.HTTPError(req.full_url, status, "x", {"Content-Type": "application/json"}, io.BytesIO(body))
+    fake_cli.use(op)
+    rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path))
+    d = json.loads(out)
+    assert rc == 7 and d["error"]["code"] == "maybe_applied" and "task list" in d["error"]["message"]
+    assert len(sent) == 1 and len(d["idempotency_key"]) == 32
+
+
+@pytest.mark.parametrize("status,body,rc", [
+    (404, b'{"code": 404, "message": "Epic \'EP\' not found."}', 1),
+    (404, b'{"code": 404, "message": "Project \'p\' not found."}', 1),
+    (409, b'{"code": "sprint_not_open", "message": "closed"}', 4)])
+def test_pre_write_404_and_coded_409_keep_their_exit_codes(fake_cli, tmp_path, status, body, rc):
+    fake_cli.use(lambda req, timeout=None: (_ for _ in ()).throw(urllib.error.HTTPError(
+        req.full_url, status, "x", {"Content-Type": "application/json"}, io.BytesIO(body))))
+    got, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path))
+    assert got == rc and json.loads(out)["error"]["code"] != "maybe_applied"

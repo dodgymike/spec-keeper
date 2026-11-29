@@ -556,8 +556,8 @@ enforces sprints; nothing was written) is re-sent ONCE in the active iteration a
 `sprint_added`; with `--sprint`, or with no single active iteration, it is the error line, exit 1. Response
 `advisories` are passed on as `code` and `field` only (`sprint_missing`: you set no sprint). It sends a fresh
 `Idempotency-Key` and prints it, but **the server does not honour that header on create yet** (task 6183a460):
-after a timeout, any 5xx (a 503 included: on DynamoDB it can follow the committed write), or a 2xx with no task
-in it (exit 7, `maybe_applied`), run `speckeeper task list` (arrives with CCPLUGIN-81; until then `GET /projects/{slug}/tasks`)
+after a timeout, any 5xx (a 503 included), a 404 `Task '...' not found`, a 409 with no string `code`, or a 2xx
+with no task in it (exit 7, `maybe_applied`; on DynamoDB each of these can follow the committed write), run `speckeeper task list` (arrives with CCPLUGIN-81; until then `GET /projects/{slug}/tasks`)
 and look for the title before re-sending, because a re-send, even with `--idempotency-key`, can create a
 duplicate. It never retries on its own except for that one 422.
 

@@ -15,8 +15,9 @@
   so a create whose answer was lost (exit 7, ``maybe_applied``) must be checked with ``speckeeper task list`` (or
   ``GET .../tasks``) before it is re-sent; re-sending, even with ``--idempotency-key``, can create a duplicate until
   6183a460 is deployed.
-* A 2xx without a task in it, and a 503 from the create itself, are also exit 7 (``maybe_applied``): on DynamoDB a
-  503 can follow the committed write. A 503 from the ``GET /sprints`` lookup stays exit 6 (nothing was sent to create).
+* A 2xx without a task in it, a 503 from the create itself, a 404 ``Task '...' not found`` and a 409 with no string
+  code are also exit 7 (``maybe_applied``): on DynamoDB each can follow the committed write (server follow-ups
+  1eb7386d and 26b8439e). A 503 from the ``GET /sprints`` lookup stays exit 6 (nothing was sent to create).
 * Output: one JSON object, ``{"created": {...}, "idempotency_key": ...}``. No binder nonce: a create claims nothing.
 """
 from __future__ import annotations
@@ -95,6 +96,13 @@ def _post(c, body: dict, key: str):
             # re-read, or an SDK resend that was then throttled; reliability gate). Status 0, so cli.run exits 7.
             e = api.ApiError(0, "maybe_applied", "the server answered 503 to the create; it may have been applied"
                              + NOT_IDEMPOTENT, e.retry_after)
+        elif not e.waf and ((e.status == 404 and (e.message or "").startswith("Task '"))
+                            or (e.status == 409 and not isinstance(e.code, str))):
+            # Also after the committed write, on DynamoDB (reliability gate): a 404 "Task '<id>' not found" from the
+            # eventually consistent re-read, or a code-less 409 from an SDK resend of the committed transaction. A
+            # pre-write refusal names a Project/Epic (404) or carries a string code (409 sprint_not_open).
+            e = api.ApiError(0, "maybe_applied", "the server answered %d to the create after it may have been "
+                             "written; it may have been applied" % e.status + NOT_IDEMPOTENT)
         elif e.code == "maybe_applied":
             e.message = (e.message + NOT_IDEMPOTENT)[:600]
         e.idempotency_key = key  # printed with the error line

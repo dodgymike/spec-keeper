@@ -6800,6 +6800,7 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **Milestone progress.** Whether maintenance tasks count toward the sprint milestone's progress: OPEN (follow-up 3ed0f734), not decided.
 - **S3.** S3 already meets the third by content; on 2026-11-29 spec-keeper moved 4 maintenance tasks into S3 with the user's explicit confirmation.
 - **Surfaces.** CLAUDE.md "Planning cadence", `.claude/agents/spec-keeper.md`, the plugin SKILL.md Rules and plugin README cadence bullet.
+
 ## 2026-11-29 — CCPLUGIN-80 (6246e554): `speckeeper task create` resolves `active` itself and retries a 422 once
 
 - **`--sprint active` is resolved in the CLI.** The create route takes a sprint key or `backlog` (`_sprint_ref`,

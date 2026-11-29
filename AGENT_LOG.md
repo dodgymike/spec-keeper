@@ -17080,3 +17080,39 @@ branch's cli.py hunk is in `main()`.
    nothing written" is stale for the other verbs too.
 8. P3: refresh the cli.py module-docstring usage list after the parallel branches merge.
 9. P3: add a test for a 422 followed by a 503 on the second POST.
+
+## 2026-11-29 — feature-runner: CCPLUGIN-80 (6246e554) addendum: post-commit 404/409 on create are maybe_applied
+
+**Why.** At 50b2f50ce7b222959c398c7866ee3cc46de3bfac, reviewer, security, test-engineer, documentation and
+data-reviewer APPROVED, and reliability-reviewer returned CHANGES-REQUESTED with a P1. On DynamoDB a committed
+create can still answer:
+- a 404 `Task '...' not found`, from the eventually consistent re-read in `TasksCollection.post`;
+- a 409 with no string code, from an SDK resend of the committed transaction, which has no ClientRequestToken.
+
+Those exited 1 and 4 with no check-first hint, so a re-send could duplicate the task.
+
+**Fix, in this commit.** `cmd_task_create._post` maps both to exit 7 `maybe_applied`, with the check `task list` hint.
+Pre-write refusals keep their exits: a Project or Epic 404 is exit 1, and a 409 with a string code such as
+`sprint_not_open` is exit 4. Two new tests cover both sides. The README list of maybe-applied cases is extended. The
+blank line the rebase dropped before the CCPLUGIN-80 heading in DECISIONS.md is restored (data-reviewer P3).
+
+**Tier.** Still T3, by escalation. The fix is plugin code only, with no `app/**` change.
+
+**Corrections to the follow-ups in the entry above (reliability P3s).**
+- Follow-up 5: 6183a460 was raised to **P1**. spec-keeper did the PATCH, If-Match v1 to v2, and added a note.
+- Follow-up 3, now filed as 1eb7386d-479f-4b1b-ad3f-f01dd65846a7 (P1, S2). Once it lands, a committed create can
+  no longer answer 404 or 503. The CLI's 404 `Task '...'` mapping, and the create-503 mapping, can then be narrowed
+  back.
+- Follow-up 4, now filed as 26b8439e-136b-48db-892d-4f0d682ea7fa (P2, S2). Once it lands, an SDK resend can no
+  longer answer a code-less 409. The CLI's 409 mapping can then be removed.
+- Once 6183a460 lands, the exit-7 hint changes from "check `task list` before re-sending" to "re-send with the
+  printed `--idempotency-key`".
+- The other follow-ups were filed by spec-keeper, with tags set at create time:
+  - f5aa3fc3-9b49-497f-ad68-e37fece00872 and 43552548-d5d8-4e50-855f-32665f6c56ae, both P2 in S2.
+  - 0efae640-20de-42be-be2f-71ac2c60b0df, d70aefb9-f673-416b-b4b0-c77ae3749c46,
+    0c1d1de0-120d-47da-a903-2f2ac1670f5b and 870d344f-27a2-4ba6-a491-8c591af95d5a, all P3 in backlog.
+- Correction to the Tier line above: the T3 escalation came from both the documentation and the reliability-reviewer
+  CHANGES-REQUESTED, not documentation alone.
+
+**Gates.** All six re-run on this commit. Their verdicts, with the sha, are in a server note on CCPLUGIN-80, not in
+this log.
