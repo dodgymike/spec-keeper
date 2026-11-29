@@ -15,6 +15,7 @@
   so a create whose answer was lost (exit 7, ``maybe_applied``) must be checked with ``speckeeper task list`` (or
   ``GET .../tasks``) before it is re-sent; re-sending, even with ``--idempotency-key``, can create a duplicate until
   6183a460 is deployed.
+* A 2xx without a task in it is also exit 7 (``maybe_applied``): the task was probably created.
 * Output: one JSON object, ``{"created": {...}, "idempotency_key": ...}``. No binder nonce: a create claims nothing.
 """
 from __future__ import annotations
@@ -123,8 +124,15 @@ def run(args, cfg, c) -> int:
         key = secrets.token_hex(16)
         t = _post(c, body, key)
     if not isinstance(t, dict) or not isinstance(t.get("public_id"), str):
-        raise TypeError("no task in the create response")
+        # A 2xx DID create the task (the server does not deduplicate creates yet): never invite a blind re-send.
+        e = api.ApiError(0, "maybe_applied", "the create answered 2xx without a task; it was probably applied"
+                         + NOT_IDEMPOTENT)
+        e.idempotency_key = key
+        raise e
     adv = _advisories(t)
-    cli._emit({"created": {k: t.get(k) for k in VIEW if k in t}, "idempotency_key": key, **more,
+    view = {k: t.get(k) for k in VIEW if k in t}
+    if "sprint" in view and not (isinstance(view["sprint"], str) and _SPRINT_KEY.fullmatch(view["sprint"])):
+        view["sprint"] = None  # server text reaches the model only key-shaped, like the GET /sprints answer
+    cli._emit({"created": view, "idempotency_key": key, **more,
                **({"advisories": adv} if adv else {})})
     return 0

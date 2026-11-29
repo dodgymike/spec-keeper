@@ -130,7 +130,8 @@ def test_enforced_with_an_explicit_closed_sprint_is_not_re_sent_elsewhere(run_cl
     _enforce(client, project)
     assert client.post(f"{_api(project)}/sprints/S1/close", json={}).status_code == 200
     rc, out, _ = run_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path), "--sprint", "S1")
-    assert rc in (1, 4) and json.loads(out)["error"]["status"] in (409, 422)
+    e = json.loads(out)["error"]
+    assert rc == 4 and e["status"] == 409 and e["code"] == "sprint_not_open"
     assert len(_posts(run_cli.calls)) == 1
 
 
@@ -251,10 +252,51 @@ def test_server_text_in_advisories_is_passed_on_code_shaped_only():
                                         {"code": "ok_code", "field": None}]
 
 
-def test_a_non_task_2xx_is_a_bad_response_not_success(fake_cli, tmp_path):
+def test_a_non_task_2xx_is_maybe_applied_never_an_invitation_to_re_send(fake_cli, tmp_path):
     fake_cli.use(lambda req, timeout=None: _R(201, b'{"nope": 1}'))
     rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path))
-    assert rc == 1 and json.loads(out)["error"]["code"] == "bad_response"
+    d = json.loads(out)
+    assert rc == 7 and d["error"]["code"] == "maybe_applied" and "task list" in d["error"]["message"]
+    assert len(d["idempotency_key"]) == 32
+
+
+def test_a_server_sprint_echo_that_is_not_key_shaped_is_not_printed(fake_cli, tmp_path):
+    fake_cli.use(lambda req, timeout=None: _R(201, json.dumps(
+        {"public_id": "p", "title": "t", "sprint": "S1\x1b[31m"}).encode()))
+    rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path))
+    assert rc == 0 and json.loads(out)["created"]["sprint"] is None
+
+
+def test_a_retry_whose_second_post_is_lost_exits_7_with_the_second_key(fake_cli, tmp_path):
+    sent = []
+
+    def op(req, timeout=None):
+        sent.append(req)
+        if req.get_method() == "GET":
+            return _R(200, json.dumps([{"key": "S1"}]).encode())
+        if len([r for r in sent if r.get_method() == "POST"]) == 1:
+            raise urllib.error.HTTPError(req.full_url, 422, "x", {"Content-Type": "application/json"},
+                                         io.BytesIO(b'{"code": "sprint_required"}'))
+        raise TimeoutError("read timed out")
+    fake_cli.use(op)
+    rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path))
+    keys = [{k.lower(): v for k, v in r.header_items()}["idempotency-key"] for r in sent if r.get_method() == "POST"]
+    d = json.loads(out)
+    assert rc == 7 and d["error"]["code"] == "maybe_applied" and len(keys) == 2 and keys[0] != keys[1]
+    assert d["idempotency_key"] == keys[1] and "6183a460" in d["error"]["message"]
+
+
+def test_a_422_sprint_required_with_an_explicit_sprint_is_sent_once(fake_cli, tmp_path):
+    sent = []
+
+    def op(req, timeout=None):
+        sent.append(req)
+        raise urllib.error.HTTPError(req.full_url, 422, "x", {"Content-Type": "application/json"},
+                                     io.BytesIO(b'{"code": "sprint_required"}'))
+    fake_cli.use(op)
+    rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path), "--sprint", "S9")
+    assert rc == 1 and json.loads(out)["error"]["code"] == "sprint_required"
+    assert [r.get_method() for r in sent] == ["POST"]
 
 
 def test_a_server_sprint_key_that_is_not_key_shaped_is_never_used(fake_cli, tmp_path):

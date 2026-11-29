@@ -21,10 +21,13 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
   `code: "sprint_required"` means the project enforces it, so add the sprint and retry once. Only a server
   deployed in wave 28 or later accepts `sprint`; an older one rejects the field with a 422.
   From the plugin CLI, file a task (a follow-up, say) with `speckeeper task create --title T --body-file F
-  --sprint active` (or a sprint key, or `backlog`; `--priority`, `--epic`, `--tag`, `--component` as needed). It does
-  the 422 retry for you when you give no `--sprint`, prints `advisories`, and prints the new task's `public_id` and
-  `key`. If it exits 7 (`maybe_applied`), run `speckeeper task list` and look for your title before re-sending: the
-  server does not yet honour its `Idempotency-Key` on create (task 6183a460), so a blind re-send can duplicate it.
+  --sprint KEY` (KEY from the rule above; `active` only when the active iteration is the milestone's own sprint,
+  `backlog` for unplanned work; `--priority`, `--epic`, `--tag`, `--component` as needed). With no `--sprint`, a 422
+  `sprint_required` is retried once in the active iteration (reported as `sprint_added`), which may not be your
+  milestone's sprint, so pass `--sprint` yourself. It prints `advisories` and the new task's `public_id` and `key`.
+  If it exits 7 (`maybe_applied`), run `speckeeper task list` (or `GET /projects/{slug}/tasks` until CCPLUGIN-81
+  lands) and look for your title before re-sending: the server does not yet honour its `Idempotency-Key` on create
+  (task 6183a460), so a blind re-send can duplicate it.
 - **The Spec Server is the single record of work.** Make the work a task before you start it; a repo file or a
   chat is never its only record. If the project keeps a `SPEC.md` mirror, regenerate it from
   `GET /projects/{slug}/export` after backlog changes.

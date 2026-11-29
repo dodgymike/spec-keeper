@@ -546,18 +546,23 @@ sprint (AGENTS_API.md → "Claim exactly one task"). Which of the two depends on
 `effective_sprint_policy`: with `off` the open tasks of a SPEC.md import land in no sprint, otherwise in `backlog`
 (a re-send also moves existing open tasks it lists that have no sprint or a closed or cancelled one there, and
 bumps their `version`), so move each one to its milestone's sprint afterwards; the JSON import carries each task's
-sprint (AGENTS_API.md, "Import a repo's SPEC.md" and "Full-fidelity JSON export"). `task create` files a task (a follow-up, say) and prints
-`{"created": {"public_id", "key", ...}, "idempotency_key"}`; its body comes from `--body-file` like every other free
-text, so the secret-file refusals below apply to it, stdin included. Give it `--sprint`: a sprint key, `backlog`, or
-`active`, which the CLI resolves to the project's one active iteration (none, or more than one, is exit 2). Without
-`--sprint`, a 422 `sprint_required` (the project enforces sprints; nothing was written) is re-sent ONCE in the active
-iteration and the output names it as `sprint_added`; with `--sprint`, or with no single active iteration, it is the
-error line, exit 1. Response `advisories` are passed on as `code` and `field` only (`sprint_missing`: you set no
-sprint). It sends a fresh `Idempotency-Key` and prints it, but **the server does not honour that header on create
-yet** (task 6183a460): after a timeout or a 5xx (exit 7, `maybe_applied`) run `speckeeper task list` and look for the
-title before re-sending, because a re-send, even with `--idempotency-key`, can create a duplicate. It never retries
-on its own except for that one 422. The CLI has no milestone or sprint verbs either (so no
-rollover verb), so the Friday rollover is made with an authenticated client.
+sprint (AGENTS_API.md, "Import a repo's SPEC.md" and "Full-fidelity JSON export").
+
+`task create` files a task (a follow-up, say) and prints `{"created": {"public_id", "key", ...}, "idempotency_key"}`;
+its body comes from `--body-file` like every other free text, so the secret-file refusals below apply to it, stdin
+included. Give it `--sprint`: a sprint key, `backlog`, or `active`, which the CLI resolves to the project's one
+active iteration (none, or more than one, is exit 2). Without `--sprint`, a 422 `sprint_required` (the project
+enforces sprints; nothing was written) is re-sent ONCE in the active iteration and the output names it as
+`sprint_added`; with `--sprint`, or with no single active iteration, it is the error line, exit 1. Response
+`advisories` are passed on as `code` and `field` only (`sprint_missing`: you set no sprint). It sends a fresh
+`Idempotency-Key` and prints it, but **the server does not honour that header on create yet** (task 6183a460):
+after a timeout, a 5xx other than 503, or a 2xx with no task in it (exit 7, `maybe_applied`; a 503 is exit 6 and
+nothing was written), run `speckeeper task list` (arrives with CCPLUGIN-81; until then `GET /projects/{slug}/tasks`)
+and look for the title before re-sending, because a re-send, even with `--idempotency-key`, can create a
+duplicate. It never retries on its own except for that one 422.
+
+The CLI has no milestone or sprint verbs (so no rollover verb), so the Friday rollover is made with an
+authenticated client.
 The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 
