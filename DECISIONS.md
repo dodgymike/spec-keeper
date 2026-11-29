@@ -6800,3 +6800,17 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **Milestone progress.** Whether maintenance tasks count toward the sprint milestone's progress: OPEN (follow-up 3ed0f734), not decided.
 - **S3.** S3 already meets the third by content; on 2026-11-29 spec-keeper moved 4 maintenance tasks into S3 with the user's explicit confirmation.
 - **Surfaces.** CLAUDE.md "Planning cadence", `.claude/agents/spec-keeper.md`, the plugin SKILL.md Rules and plugin README cadence bullet.
+## d0aacd6f — `PATCH .../tasks/{id} {"tags": [...]}` REPLACES the tag set (2026-11-29)
+
+- **Replace, not add/remove.** The list sent becomes the task's whole tag set; `[]` clears, omitted keeps. This is what
+  create (the list is the set) and import (`desired_tags`, `dict.fromkeys` de-dup) already do, so all three writers
+  agree and a PATCH round-trips a GET. Add/remove verbs would be a second tag grammar only PATCH spoke; a read-append-
+  write under `If-Match` gives the same result with a 412 instead of a lost concurrent edit.
+- **Validation is create's** (`fields.List(fields.Str())`, not nullable). Duplicates are dropped order-preserving on both
+  backends, as import does (create does not de-dup today; on Postgres a duplicate at create is a separate pre-existing
+  issue, not changed here).
+- **Postgres tag rows are created race-safely**: `_get_or_create_tag` now does `INSERT ... ON CONFLICT DO NOTHING` on
+  `uq_tag_project_key` and reads the row back, and a PATCH creates its tags in sorted order, so concurrent PATCHes
+  introducing the same new tags neither 500 on the unique key nor deadlock. Create shares the helper and gains the same.
+- **DynamoDB** stores tags only as a list on the task item; `?tag=` filters it in memory and every task GSI projects
+  `ALL`, so the existing version-guarded Put is the whole write. No index or marker item carries tags.

@@ -1715,6 +1715,13 @@ class TaskPatch(Schema):
         "effective client needs billing on the project, else 403 (decision cb325a28).")})
     client_id = _client_override_field()
     sprint = _sprint_ref_field()
+    # d0aacd6f: validated like ``TaskIn.tags``. REPLACE semantics, as import
+    # has: the list sent becomes the task's whole tag set.
+    tags = fields.List(fields.Str(), metadata={"description": (
+        "REPLACES the task's tags with this list (`[]` clears them; omit to keep "
+        "them). Duplicates are dropped, first occurrence kept. To add one tag, "
+        "GET the task, append, and PATCH the whole list with If-Match. Bumps "
+        "version like every PATCH.")})
     agent = _acting_agent_field()   # not a task field: popped by the route
 
 

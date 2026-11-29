@@ -631,9 +631,16 @@ class PostgresBackend:
             sa.select(Tag).where(Tag.project_id == project_id, Tag.key == key)
         ).scalar_one_or_none()
         if tag is None:
-            tag = Tag(project_id=project_id, key=key)
-            db.session.add(tag)
-            db.session.flush()
+            # d0aacd6f: ON CONFLICT DO NOTHING, then read back, so two writers
+            # introducing the same new tag both get the one row instead of the
+            # loser 500ing on uq_tag_project_key (the INSERT waits for the
+            # winner; READ COMMITTED lets the next SELECT see its row).
+            db.session.execute(
+                pg_insert(Tag).values(project_id=project_id, key=key)
+                .on_conflict_do_nothing(constraint="uq_tag_project_key"))
+            tag = db.session.execute(
+                sa.select(Tag).where(Tag.project_id == project_id, Tag.key == key)
+            ).scalar_one()
         return tag
 
     # ----- projects ----------------------------------------------------
@@ -2303,6 +2310,15 @@ class PostgresBackend:
             # SPRINT-13: the backfill passes ``sprint_reason`` (``backfill``).
             self._move_task_sprint(project, task, sprint_row, sprint_reason or SM.left_reason_for(
                 sprint_row.key if sprint_row is not None else None))
+        if "tags" in data:
+            # d0aacd6f: REPLACE the tag set (import's semantics), de-duplicated
+            # order-preserving; under the row lock and the version bump below.
+            # Tags are created in SORTED order so two PATCHes introducing the
+            # same new tags take their unique-key locks in one order (no
+            # deadlock); the list keeps the order the caller sent.
+            want = list(dict.fromkeys(data.pop("tags") or []))
+            rows = {k: self._get_or_create_tag(project.id, k) for k in sorted(want)}
+            task.tags = [rows[k] for k in want]
         for k, v in data.items():
             setattr(task, k, v)
         task.version += 1

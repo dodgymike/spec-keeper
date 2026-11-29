@@ -5600,6 +5600,12 @@ class DynamoBackend:
                         checks = checks[1:]
                 else:
                     base.pop(CL.CLIENT_ATTR, None)
+            if "tags" in data:
+                # d0aacd6f: REPLACE the tag set, de-duplicated order-preserving
+                # as on Postgres. Tags live only on this item (``tag`` filters
+                # it in memory; no GSI or index item carries them), so the
+                # version-guarded Put below is the whole write.
+                data["tags"] = list(dict.fromkeys(data["tags"] or []))
             for k, v in data.items():
                 base[k] = v
             # SPRINT-5: from the item AS READ (its version is cur_v), before
