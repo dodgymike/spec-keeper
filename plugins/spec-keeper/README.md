@@ -44,10 +44,11 @@ plugins/spec-keeper/
     has an active or planned `kind: iteration` sprint) or whose instructions adopt it. The Spec Server is the single
     record of work (a task before the work starts). Milestones are verifiable outcomes with a `due_date`; sprints are
     one-week iterations, one open milestone each, with the next one or two kept `planned`. The first session or agent
-    on or after a Friday closes the old sprint with `carry_over_to`, starts the next, and closes finished milestones; a
-    session start also catches up any missed Friday, finishing first a `closing` iteration (a close that answered 202
-    is re-sent, with the recorded `carry_over_to` (null: no body) and the first close's `If-Match`, until 200
-    before the next sprint starts; a 503 or timeout is retried about 3 times, then reported as stuck `closing`).
+    on or after a Friday closes the old sprint with `carry_over_to`, starts the next, and closes finished milestones;
+    a session start also catches up any missed Friday, finishing first a `closing` iteration (a close that answered
+    202 is re-sent, with the recorded `carry_over_to` (null: no body; a 422 then needs a same-milestone planned
+    sprint, else report blocked) and the first close's `If-Match`, until 200 before the next sprint starts; a 503 or
+    timeout is retried about 3 times, then reported as stuck `closing`).
     If the project names a backlog-owner agent (here spec-keeper) that agent rolls over under its own definition
     (here it re-plans explicitly and reports; CLAUDE.md "Planning cadence"), and a read-only agent never does.
     The generic roller names every sprint or milestone closed or started and every retarget or slip in its reply.
@@ -539,13 +540,13 @@ land is returned instead of a second task. `claim-next --sprint` sends the SPRIN
 `backlog`, `active` or `none`; AGENTS_API.md → "Claim exactly one task"); it is omitted when not given, and only a
 server deployed in wave 28 or later accepts it (an older one answers 422). Tasks a SPEC.md import creates
 are in no sprint (or `backlog`), so `--sprint active` answers 204 for them until they are moved into the active
-sprint (AGENTS_API.md → "Claim exactly one task"). The CLI has no task-create verb yet, so
-set `sprint` on a create with an authenticated client. It has no milestone or sprint verbs either (so no rollover
-verb), so the Friday rollover is made with an authenticated client. A SPEC.md import carries no sprint: with the
-project's `effective_sprint_policy` `off` its open tasks land in no sprint, otherwise in `backlog` (a re-send also
-moves existing open tasks it lists that have no sprint or a closed or cancelled one there, and bumps their
-`version`), so move each one to its milestone's sprint afterwards; the JSON import
-carries each task's sprint (AGENTS_API.md, "Import a repo's SPEC.md" and "Full-fidelity JSON export").
+sprint (AGENTS_API.md → "Claim exactly one task"). Which of the two depends on the project's
+`effective_sprint_policy`: with `off` the open tasks of a SPEC.md import land in no sprint, otherwise in `backlog`
+(a re-send also moves existing open tasks it lists that have no sprint or a closed or cancelled one there, and
+bumps their `version`), so move each one to its milestone's sprint afterwards; the JSON import carries each task's
+sprint (AGENTS_API.md, "Import a repo's SPEC.md" and "Full-fidelity JSON export"). The CLI has no task-create verb
+yet, so set `sprint` on a create with an authenticated client. It has no milestone or sprint verbs either (so no
+rollover verb), so the Friday rollover is made with an authenticated client.
 The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 

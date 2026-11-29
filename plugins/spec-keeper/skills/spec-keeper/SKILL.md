@@ -44,17 +44,22 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
     open sprint. Send `If-Match` on the close, the start and the milestone `PATCH`; on a 412 or 409 re-read, and stop
     if the rollover is no longer due.
   - A close answering 202 (`complete: false`) made progress: re-send it until 200. Keep sending the `If-Match` from
-    the first close: the server ignores it once the sprint is `closing`, but if the first attempt never reached
-    `closing` (say a 503 before the transition committed) the retry is a fresh close and it still guards it; on a 412
-    re-read and stop if the rollover is no longer due. Do not swap in the ETag from a new GET: while the sprint is
-    still `active` that would hide a concurrent change. Resume with the sprint's recorded `carry_over_to` (GET the
-    sprint; a fresh session cannot know it otherwise). If that is null, re-send with no body (omit the field; JSON
-    `null` is a 422): 200 means done; a 422 `carry_over_target_required` with `state: closing` means unfinished work
-    needs a target, so re-send naming a `planned` sprint of the SAME milestone if one exists, else treat it as
-    cross-milestone and report it blocked (never `backlog`). On a 503 or a timeout back off (honour `Retry-After` if
-    sent) and stop after about 3 attempts: report the sprint as stuck `closing`; the next session-start check resumes
-    it. A 409 `sprint_not_active` whose GET shows `closed` means the close already finished. Never start the next
-    sprint before the close is 200 or `closed`.
+    the first close: the server ignores it once the sprint is `closing` (so a session that did not send the first
+    close, finding the sprint already `closing`, may send the current ETag or none), but if the first attempt never
+    reached `closing` (say a 503 before the transition committed) the retry is a fresh close and it still guards it;
+    on a 412 re-read and stop if the rollover is no longer due. Do not swap in the ETag from a new GET: while the
+    sprint is still `active` that would hide a concurrent change. Resume with the sprint's recorded `carry_over_to`
+    (GET the sprint; a fresh session cannot know it otherwise). If that is null, re-send with no body (omit the field;
+    JSON `null` is a 422): 200 means done; a 422 `carry_over_target_required` with `state: closing` means unfinished
+    work needs a target. With exactly one same-milestone `planned` sprint the server defaults to it, so this 422 means
+    zero or two or more: with two or more, re-send naming the one that starts next (earliest `start_date`); with none
+    it is cross-milestone: with an interactive user's confirmation apply the re-plan and re-send the close naming the
+    agreed target, else report it blocked as stuck `closing` (it cannot be left active, and nothing can join it). If a
+    re-sent recorded target is 409 `sprint_not_open` (no longer open), re-send with no body: the server takes its
+    default, or answers the 422 above, which goes into the same report-blocked branch. On a 503 or a timeout back off
+    (honour `Retry-After` if sent) and stop after about 3 attempts: report the sprint as stuck `closing`; the next
+    session-start check resumes it. A 409 `sprint_not_active` whose GET shows `closed` means the close already
+    finished. Never start the next sprint before the close is 200 or `closed`.
   - A close with open work and no target is 422 `carry_over_target_required`: never carry to `backlog` just to get
     past it; report instead.
   - Cross-milestone (unfinished tasks would move, and the target is another milestone's sprint or `backlog`): never
@@ -71,9 +76,9 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
   `closing`) has an `end_date` before today, or when there is no such iteration and a `planned` sprint's `start_date`
   is today or earlier. A `closing` iteration is an unfinished rollover: finish its close first. Under the same scope,
   owner and visibility rules as the Friday rollover, roll over once per missed Friday, oldest first, before other
-  backlog work. A blocked rollover ends the catch-up: report it once (noting new work is landing in the overdue active
-  sprint), then continue with other work. A session cron dies with its session and is only a reminder; this check is
-  the durable rule.
+  backlog work. A blocked rollover ends the catch-up: report it once (an overdue `active` sprint keeps taking new
+  work; a `closing` one cannot take any, so place new work in an active or planned sprint), then continue with other
+  work. A session cron dies with its session and is only a reminder; this check is the durable rule.
 - **The plugin's CLI has no milestone or sprint verbs yet**, so these calls go through an authenticated client
   (see "The plugin" below). The exact request shapes are in `<api>/docs` and in AGENTS_API.md: "Milestones —
   versioned, unlike epics", "Sprints — versioned, one active per project" and its "Close a sprint" recipe.

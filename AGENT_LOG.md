@@ -16720,8 +16720,11 @@ onboarding surface, consistent with the repo-side wording CCPLUGIN-73 put in `CL
     `_decide` checks the version only while the sprint is still `active`, so after a 503 that came before the
     transition the retry is a fresh close the header still guards; re-reading the ETag would hide a concurrent
     change.
-  Every T3 gate re-ran on this commit (test-engineer skipped as before). The runner's final report and a task note
-  record each verdict against the commit sha.
+  The T3 gates on `7486d843`: reviewer, security, data-reviewer and reliability-reviewer APPROVE; documentation
+  CHANGES-REQUESTED with P2s only (the README import sentences were split and overlapped, and this log carried the
+  superseded null-target rule). A further fix commit addresses those P2s and the other gates' P2s. Every T3 gate
+  (test-engineer skipped as before) is re-run on that commit, and the runner's final report and a task note record
+  each verdict against its sha, reporting none before it arrives.
 
 **Tier.** The floor is **T3**: `_change-tiers.md:40` triggers on the diff containing `If-Match`/`version`, and the new
 rollover text tells agents how to use the sprint and milestone `If-Match` protocol. The path alone gives T0, and the
@@ -16759,13 +16762,13 @@ files plus this log).
   began. It now keeps the same `If-Match`. Also: a 409 `sprint_not_active` that GETs as `closed` means finished, and
   sprint discovery queries by state so the current sprint cannot fall off page 1.
 - security P2 and reliability P2: a resumer uses the sprint's recorded `carry_over_to`; a null one stays `closing`
-  and is reported as blocked.
+  and is reported as blocked (superseded on re-apply, see above: re-send it with no body).
 - reliability P2s: cross-milestone applies only when work would move, includes a `backlog` target, and covers a
   declined re-plan. A blocked rollover ends the catch-up.
 
 **Non-blocking P2s on `15fb4ba3`, filed as follow-ups:** cap repeated 202s that carry nothing; a recorded target that
 is no longer open (409 `sprint_not_open`) is reported as blocked; the list order is backlog first and 200 is the
-default page size, not a cap; omit `carry_over_to` rather than send `null`.
+default page size, not a cap; omit `carry_over_to` rather than send `null` (this last one is applied on re-apply).
 
 **Consumer surface (definition of done):**
 - `plugins/spec-keeper/README.md`, existing section "The plugin skeleton (CCPLUGIN-5)", under the existing
