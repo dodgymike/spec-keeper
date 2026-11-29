@@ -16623,3 +16623,33 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Still open:** the wave 29/30/31 items are unchanged (the two reconcile runs, `scripts/backfill_client_markers.py`, the
 `spec-agents` rollout 9e76b046, the reaper decision, the wave 24 items, CCPLUGIN-44..53). The manual dashboard check is
 now possible on the live stack: move a project into a folder, reload, and confirm it stays filed.
+
+## 2026-11-29 — feature-runner: f62c125e 412-share alarms on PUT /me/project-folders and the If-Match task routes (code only, not applied)
+
+**Change.** New `infra/terraform/etag_alarms.tf`: four JSON metric filters on the API Gateway access-log group
+(`aws_cloudwatch_log_metric_filter.etag`: `ProjectFolders412/2xx`, `TaskMutation412/2xx`) and two metric-math alarms
+(`aws_cloudwatch_metric_alarm.etag_412_share`: `<name_prefix>-etag-412-project-folders`, `-task-mutations`) on the 412
+share of (412 + 2xx), with at least 3 412s per hour, threshold 0.75, to the cost-alerts topic. About $1/month. Task
+routes are limited to the four that honour If-Match (PATCH `/tasks/<id>`, POST `complete`/`release`/`status`).
+
+**Tier.** Floor T1 (`infra/**` + docs). Measured **T3** by escalator: reviewer and aws-infra returned CHANGES-REQUESTED in
+round 1 on executable config, and there was 1 surprise (my brief's task route set counted notes/relations/renew/claim-next/
+DELETE, which never 412; notes were 63% of task 2xx in a 14-day backtest). Gates, all final: reviewer APPROVE
+(re-verified), security APPROVE (re-verified), aws-infra APPROVE (re-verified; targeted plan 6/0/0), data-reviewer
+APPROVE, reliability-reviewer APPROVE, test-engineer PASS (271 synthetic events through `aws logs test-metric-filter`),
+documentation APPROVE (no edit). No pytest slice exists for an infra-only change; the proof is the read-only
+test-metric-filter runs and the 14-day backtest (folders alarm would have fired 21 Nov and 23 Nov, inside the weak-ETag
+window, and never after the wave-32 fix).
+
+**Consumer surface.** `infra/README.md`, under the pre-existing alarms area after "Client group rollout and the client
+alarms": added the subsection "412 alarms on the ETag-guarded routes (f62c125e)" with one runbook line per alarm, the
+re-verify instruction and the targeted-apply note. AGENTS_API.md not changed: documentation judged operator-only text does
+not belong in the agent recipe for 412 handling.
+
+**Deploy (deploy-coordinator, later wave): targeted only**, `-target=aws_cloudwatch_log_metric_filter.etag
+-target=aws_cloudwatch_metric_alarm.etag_412_share`, expect `6 to add, 0 to change, 0 to destroy`. An untargeted plan
+currently also carries unrelated drift (the app Lambda zip, the reaper schedule enable, `spec-agents`).
+
+**Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
+above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
+format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
