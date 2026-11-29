@@ -937,7 +937,8 @@ curl -s -H 'Content-Type: application/json' \
   backends, and an `Idempotency-Key` replays whichever attempt won. **With the preference on, the sprint outranks
   priority**: a P3 in the active sprint is handed out before a P0 outside it, and there is no per-call opt-out (send
   an explicit `sprint`, e.g. `"none"`, to narrow instead, or ask a project admin to turn the preference off). A 204
-  for `sprint: "active"` does not say whether a sprint is active: `GET .../sprints?state=active` does. On DynamoDB a
+  for `sprint: "active"` does not say whether a sprint is current: `GET .../sprints?state=active&kind=iteration`, then
+  `?state=closing&kind=iteration`, does (`active` here means the iteration in `active` or `closing`). On DynamoDB a
   claim within about a second of a PATCH of the setting can still apply the old value.
 - Ordering: priority `P0→P3` (then unprioritized), then `position`, then age (with the preference on, within each
   attempt).
@@ -1828,7 +1829,8 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"key":"S12","name":"Sprint 12","milestone":"v1","start_date":"2027-01-04","end_date":"2027-01-15"}'
                                                                             # 201 planned, ETag: "v1"
 curl -s -X POST "$API/sprints/S12/start" -H "$AUTH" -H 'If-Match: "v1"'    # 200 active, ETag: "v2"
-curl -s "$API/sprints?state=active&kind=iteration" -H "$AUTH"               # the current sprint ([] if none)
+curl -s "$API/sprints?state=active&kind=iteration" -H "$AUTH"               # the current sprint ([] if none)...
+curl -s "$API/sprints?state=closing&kind=iteration" -H "$AUTH"              # ...or this one while it is closing; at most one of the two is non-empty
 curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"kind":"backlog"}'                                                   # 200, the backlog sprint
 ```
@@ -1846,8 +1848,9 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   `sprint_not_active` and `close_in_progress`; their 422s carry `carry_over_target_required` or
   `carry_over_target_invalid`. A duplicate key is the plain numeric-`code` 409.
 - `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
-  `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
-  the backlog sprint, which is always active.
+  `start_date`, then key. **The current sprint is the iteration in state `active` or `closing`**: `state` takes one value, so
+  query `?state=active&kind=iteration`, then `?state=closing&kind=iteration` (at most one is non-empty); `?state=active`
+  alone also returns the backlog sprint, which is always active.
 - **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. **Always send `If-Match`
   on start and cancel**: without it a retried start answers **409** `sprint_not_planned` whether your first call landed
   or not. With it, a retry answers **412**. Then `GET /sprints/{key}` and decide by the OUTCOME, not by who did it
@@ -1982,7 +1985,7 @@ curl -s "$API/sprints/S12/history?kind=task&start=2027-01-01T00:00:00Z" -H "$AUT
 
 ```bash
 curl -s "$API/tasks?sprint=S12&status=todo" -H "$AUTH"      # task-list rows in S12, ANDed with other filters
-curl -s "$API/tasks?sprint=active" -H "$AUTH"               # the active iteration's tasks ([] if none active)
+curl -s "$API/tasks?sprint=active" -H "$AUTH"               # the active (or closing) iteration's tasks ([] if none)
 curl -s "$API/tasks?sprint=none" -H "$AUTH"                 # tasks in no sprint at all
 curl -s "$API/epics?sprint=S12" -H "$AUTH"                  # epics in S12 now
 curl -s "$API/sprints/S12/items?kind=task&status=todo" -H "$AUTH"   # same task rows as ?sprint=S12

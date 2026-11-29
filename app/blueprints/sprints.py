@@ -65,8 +65,9 @@ class Sprints(MethodView):
     @blp.response(200, SprintOut(many=True), headers=LIST_HEADERS)
     def get(self, args, slug):
         """List the project's sprints, paged: the backlog sprint first, then by
-        `start_date` and key. For the current sprint use
-        `?state=active&kind=iteration`."""
+        `start_date` and key. The current sprint is the iteration in state
+        `active` or `closing`; `state` takes one value, so for the current sprint
+        query `?state=active&kind=iteration`, then `?state=closing&kind=iteration`."""
         require_project_perm(slug, "read")
         rows = current_app.storage.list_sprints(
             slug, state=args.get("state"), milestone=args.get("milestone"))

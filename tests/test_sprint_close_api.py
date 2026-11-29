@@ -244,6 +244,28 @@ def test_resume_after_a_partial_close(app, client, project):
         assert [(x["sprint"], x["left_reason"]) for x in rows] == [("S1", "carried_over")]
 
 
+def test_current_sprint_is_found_by_active_then_closing_query(app, client, project):
+    """AGENTS_API.md: the current sprint is the iteration in `active` OR `closing`;
+    query `?state=active&kind=iteration`, then `?state=closing&kind=iteration`, and
+    at most one of the two is non-empty."""
+    _milestone(client)
+    _sprint(client, "S1")
+    _sprint(client, "S2")
+    client.post(f"{API}/sprints/S1/start")
+    for i in range(25):
+        _task(client, f"t{i:02}", "S1")
+
+    def keys(state):
+        return [s["key"] for s in _get(client, f"/sprints?state={state}&kind=iteration")]
+
+    assert (keys("active"), keys("closing")) == (["S1"], [])
+    first = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=1)
+    assert (first.complete, first.sprint.state) == (False, "closing")
+    assert (keys("active"), keys("closing")) == ([], ["S1"])
+    assert _close(client, "S1").status_code == 200
+    assert (keys("active"), keys("closing")) == ([], [])
+
+
 def test_out_of_time_answers_202(client, plan, monkeypatch):
     monkeypatch.setattr(SC_, "TIME_BUDGET_S", 0.0)
     r = _close(client, "S1", "S2")

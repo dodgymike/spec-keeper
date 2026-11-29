@@ -16895,3 +16895,33 @@ CCPLUGIN-67 v2 plugin text (bb1dda29), verified against `app/storage/sprint_clos
 only while `active`; a `closing` resume ignores it; `carry_over_to` null is a 422, so omit the field). A `closing`
 sprint with no same-milestone target is reported stuck, never left active. Line ranges now: spec-keeper.md Friday
 rollover bullet :54-124, cross-milestone sub-bullet :94-121, missed-Friday bullet :125-132; CLAUDE.md unchanged.
+
+## 2026-11-29 — feature-runner: CCPLUGIN-77 (b436a615) current-sprint guidance names `active` OR `closing`
+
+**Change (docs + one test).** The "current sprint" guidance said `?state=active&kind=iteration`, which returns `[]`
+while the current iteration is `closing` (H-S4 allows at most one `active`/`closing` iteration per project:
+`app/models.py:1017,1040`). Reworded to "the iteration in state `active` or `closing`; `state` takes one value, so
+query `active`, then `closing`" in: the `GET /sprints` docstring (`app/blueprints/sprints.py`), the `SprintQuery.state`
+description (`app/schemas.py`), and four spots in `AGENTS_API.md` (sprint recipe block, `GET /sprints` bullet, the
+`claim-next` `sprint: "active"` 204 note, and the `?sprint=active` tasks recipe comment, which already resolves to
+active-or-closing per `app/schemas.py:163,1768`). New test
+`tests/test_sprint_close_api.py::test_current_sprint_is_found_by_active_then_closing_query` (both backends) pins the
+documented behaviour before, during and after a partial close (test-engineer finding: nothing queried `?state=closing`).
+
+**Deliberately unchanged.** `AGENTS_API.md` "Always send `sprint`" (~line 1568) and `.claude/agents/spec-keeper.md:44`
+tell you which sprint a NEW task joins; a `closing` sprint rejects joins with 409 `sprint_not_open`
+(`test_resume_after_a_partial_close`), so the active-only query is correct there. `.claude/agents/spec-keeper.md:63`
+(missed-Friday check ignores a `closing` iteration) is a real gap in the rollover procedure, outside this brief: filed
+as a follow-up.
+
+**Tier.** Floor T1 by path; measured **T2** for the OpenAPI text, raised to **T3** because the diff touches a file the
+brief did not name (the test file) after a gate finding. Gates: reviewer, security, test-engineer, documentation,
+data-reviewer, reliability-reviewer; verdicts are reported against the final sha in the task's completion note.
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing "Sprints" section: the `GET /sprints` bullet now reads "**The current
+sprint is the iteration in state `active` or `closing`**…", and the recipe block gains
+`?state=closing&kind=iteration` under the existing `?state=active&kind=iteration` line. Also the OpenAPI `GET /sprints`
+description and the `state` query-param description.
+
+**Follow-ups.** A multi-state server filter (e.g. `?state=active,closing`) so one query suffices; spec-keeper.md
+missed-Friday check vs a `closing` iteration.
