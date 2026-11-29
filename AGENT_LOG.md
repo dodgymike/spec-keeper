@@ -16690,3 +16690,34 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+
+## 2026-11-29 — feature-runner: 8e1e59c4 pin that a JSON null carry_over_to is 422 on sprint close and cancel, both backends
+
+**Change (commit 1d6c6b47).** New `tests/test_sprint_close_null_target.py`: close (active S1) and cancel (planned S1),
+each with an H-S10 default target (S2), send `{"carry_over_to": null}` with a valid If-Match and assert 422 naming
+`carry_over_to`, sprint state/version/carry_over_to and task sprint/version unchanged, then an omitted-field control
+answers 200 carrying 1 task to S2 with the same If-Match. Parametrised over both backends via the conftest fixtures.
+No app code changed. Brief deviations from the task text (orchestrator's instruction): a NEW test file instead of
+`tests/test_sprint_close_api.py` (CCPLUGIN-77 in the merge queue edits it), and the doc mention went to AGENTS_API.md
+instead of `_SWEEP_422` in `app/blueprints/sprints.py` (no app code on this task); the OpenAPI text is follow-up
+8fa42e08.
+
+**Tier.** Paths alone are T1; measured **T3** by the literal `If-Match`/`version` floor trigger in the test diff and the
+"file the brief did not name" escalator (AGENTS_API.md). 1 surprise (the task text named different files than the
+brief). Gates, all on 1d6c6b47: reviewer APPROVE, security APPROVE, test-engineer PASS (re-ran on its own stack: 4
+passed, 2 dynamodb), documentation APPROVE, data-reviewer APPROVE, reliability-reviewer APPROVE. No implementer was
+spawned: the feature-runner authored the 63-line test directly, to stay under the session's concurrent-subagent limit;
+the six gates are the independent readers.
+
+**Test.** Own Postgres :55987 + own DynamoDB Local :8987 (`-inMemory -sharedDb`), `memcap -m 4G -t 30m --` docker
+`spec-keeper-test-git`, `TEST_BACKENDS=postgres,dynamodb`: `pytest -q tests/test_sprint_close_null_target.py` ->
+4 passed in 19.52s; dynamodb collected 2. Mutation `allow_none=True` on `SprintCloseIn.carry_over_to` -> 4 failed
+(`assert 200 == 422`), reverted. No parity bug: both backends return 422.
+
+**Consumer surface.** `AGENTS_API.md` → "Close a sprint, with carry-over (SPRINT-9)", the existing **The target.**
+bullet: added "Omit the field to get that default: a JSON `"carry_over_to": null` is **422** (a validation error on
+`carry_over_to`, nothing written), never read as omitted, on close and cancel alike."
+
+**Follow-up filed:** 8fa42e08 (P3, backlog): the OpenAPI text (`SprintCloseIn.carry_over_to` description, `_SWEEP_422`)
+plus rewording the adjacent "(`carry_over_to: null`)" response phrase, which all five reading gates flagged as
+confusable with the new sentence.
