@@ -469,6 +469,7 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
   `~` and `$HOME` forms. In a repo whose own files mention these names next to the plugin's name (this one does), a
   tool call on such a file can be denied too; that fails safe.
   - A deny exits 2 with the reason on stderr. This is the one exception to hook rule H-1.
+  - The deny reason says the block is a literal filename match in the tool input, not a judgement about intent, and that rewording a call that merely mentions the name is fine; reaching the files by any other route or spelling is still forbidden (CCPLUGIN-65).
   - Everything else, including parse trouble and the hook deadline, allows the call silently.
   - **Cost.** The budget (~25 ms per tool call) is the guard's OWN work: importing `guard` and `paths` (`os`, `pwd`)
     and evaluating the call. It never loads `config`, `auth` or the network stack, and `speckeeper hook` no longer

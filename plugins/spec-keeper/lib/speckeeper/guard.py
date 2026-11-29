@@ -21,9 +21,13 @@ import os
 _GENERIC = ("token.json", "credentials.json", "origins.json")  # basenames that count only next to the plugin's name
 GUARDED_TOOLS = frozenset({"Bash", "Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "Glob"})
 _INPUT_KEYS = ("command", "file_path", "notebook_path", "path", "pattern", "glob")
-REASON = ("spec-keeper: this tool call names the plugin's token cache, credentials file or approved-origins file. "
-          "Do not read, print, copy or edit them (only the user edits the approved origins); use the speckeeper CLI, which authenticates for you. (Best-effort plugin guard, "
-          "CCPLUGIN-6; not a security boundary.)")
+REASON = ("spec-keeper: blocked by a literal text match, not a judgement about intent: this tool call's input "
+          "(command text, path or pattern) contains the name or path of the plugin's token cache, credentials file or "
+          "approved-origins file. If the call only MENTIONS such a file (writing docs, a commit message, searching "
+          "prose), reword it so the literal filename does not appear and retry; that is fine. Never read, print, copy "
+          "or edit these files by any route or spelling (only the user edits the approved origins); reaching them "
+          "without naming them is still forbidden. Use the speckeeper CLI, which authenticates for you. "
+          "(Best-effort plugin guard, CCPLUGIN-6; not a security boundary.)")
 
 
 def _file_shaped(p: str) -> bool:

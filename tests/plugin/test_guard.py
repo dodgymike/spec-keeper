@@ -272,6 +272,73 @@ def test_the_reason_names_all_three_files_and_does_not_echo_the_call():
     assert CREDS not in guard.REASON
 
 
+def test_the_reason_says_it_is_a_literal_name_match_and_that_rewording_a_mention_is_fine():
+    r = guard.REASON
+    assert "literal" in r and "not a judgement about intent" in r
+    assert "MENTIONS" in r and "reword" in r and "literal filename does not appear" in r
+    assert "never read, print, copy or edit these files by any route or spelling" in r.lower()
+    assert "still forbidden" in r and "speckeeper CLI" in r
+    assert "Best-effort plugin guard, CCPLUGIN-6; not a security boundary" in r
+
+
+_TOK, _CRD, _ORG = guard._GENERIC  # the three generic basenames, without spelling them next to the plugin's name
+
+
+def test_the_reason_echoes_no_path_and_suggests_no_evasion():
+    r = guard.REASON.lower()
+    for p in PATHS + [DATA, CREDS, APPR]:
+        assert p not in guard.REASON and os.path.basename(p) not in guard.REASON
+    for name in (_TOK, _CRD, _ORG, "/"):
+        assert name not in r
+    for word in ("base64", "variable", "glob", "encode", "script", "wildcard", "indirect", "obfuscat"):
+        assert word not in r
+
+
+@pytest.mark.parametrize("tool,ti,denied", [
+    ("Bash", {"command": "cat " + CREDS}, True),
+    ("Bash", {"command": "cat '" + CREDS + "'"}, True),
+    ("Bash", {"command": 'cat "' + CREDS + '"'}, True),
+    ("Read", {"file_path": APPR}, True),
+    ("Read", {"file_path": DATA + "/" + _TOK}, True),
+    ("Grep", {"pattern": "x", "path": CREDS}, True),
+    ("Bash", {"command": "cat ~/.config/speckeeper/x"}, False),
+    ("Bash", {"command": "echo see speckeeper " + _TOK}, True),
+    ("Bash", {"command": "echo see spec-keeper " + _CRD}, True),
+    ("Bash", {"command": "echo " + _ORG + " in speckeeper docs"}, True),
+    ("Bash", {"command": "cat " + _TOK}, False),
+    ("Bash", {"command": "cat /other/project/" + _CRD}, False),
+    ("Bash", {"command": "cat /other/" + _ORG}, False),
+    ("Read", {"file_path": "/other/" + _CRD}, False),
+    ("Bash", {"command": "cat " + CREDS + ".bak"}, False),
+    ("Bash", {"command": "cat " + CREDS + "-old"}, False),
+    ("Bash", {"command": "cat " + CREDS + "|wc"}, True),
+    ("Bash", {"command": "ls /h"}, False),
+    ("WebFetch", {"url": CREDS, "path": CREDS}, False),
+    ("Task", {"command": CREDS}, False),
+    ("Bash", {"command": "ls /tmp"}, False),
+])
+def test_matching_set_corpus_is_unchanged_by_the_message_rewording(tool, ti, denied):
+    assert (guard.check(_payload(tool, **ti), PATHS) is not None) is denied
+
+
+def test_the_matching_functions_are_byte_identical_to_the_pre_CCPLUGIN_65_source():
+    """Pinned sha256 of each matcher's source: rewording REASON must not move the matching set (CCPLUGIN-65).
+    A deliberate matcher change updates these hashes in the same commit and says why."""
+    import hashlib
+    import inspect
+    want = {"check": "32909fc4aaf5125fba2c7a9d25c3b8ec64fd4c0c26b840662fa6fb33bb521943",
+            "_needles": "51c30202194834330338774e70d39a1d5b20a3480f5c92ecdbc8651f2def0e60",
+            "_names": "eab1c6895964c658ef55e37eb7b2e13b07036e3fb6848c9ae65bff85a6b3c4d3",
+            "_near_plugin": "dce73a3978055a46d13326917683600dfdd1ab529b5e5924ad5bb2960ec322e2",
+            "guarded_paths": "653f78e96e4d71086ba6e704925e657b2751f0a2d1ea3936a61d02a53793830b",
+            "_file_shaped": "f637e855227a6c9130916d6dd74c7921f67b152752be2c3d0d340df0b0535f22"}
+    got = {n: hashlib.sha256(inspect.getsource(getattr(guard, n)).encode()).hexdigest() for n in want}
+    assert got == want
+    assert sorted(guard.GUARDED_TOOLS) == ["Bash", "Edit", "Glob", "Grep", "MultiEdit", "NotebookEdit", "Read", "Write"]
+    assert guard._INPUT_KEYS == ("command", "file_path", "notebook_path", "path", "pattern", "glob")
+    assert len(guard._GENERIC) == 3 and len(guard._NAME_CHARS) == 65
+
+
 # --- hooks.main / guard_reason wiring, through the real shim (exit codes and the original stderr)
 auth = load_speckeeper("auth")
 
