@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 BASE = "/api/v1/projects/demo/tasks"
 
 
@@ -261,3 +263,41 @@ def test_create_and_patch_racing_on_new_tags_never_5xx(app, client, project):
                 for i in range(4)]
         codes = _race(app, fns)
         assert sorted(codes) == [200] * 4 + [201] * 4, codes
+
+
+def test_import_tags_are_deduped_and_sorted_both_backends(client, project):
+    """test-engineer M5 (d0aacd6f): the JSON import (an export document) stores
+    tags de-duplicated and sorted, on update and on create, as create and PATCH
+    do. (The Markdown parser yields no free-form tags, so it carries none.)"""
+    _mk(client, "IM-1", tags=["a"])
+    doc = client.get("/api/v1/projects/demo/export?format=json").get_json()
+    [t] = [x for x in doc["tasks"] if x.get("key") == "IM-1"]
+    t["tags"] = ["yy", "b", "a", "b"]
+    fresh = {k: v for k, v in t.items() if k != "public_id"}
+    fresh.update(key="IM-2", title="imported new", tags=["q", "p", "q"])
+    doc["tasks"].append(fresh)
+    r = client.post("/api/v1/projects/demo/import", json=doc)
+    assert r.status_code == 200, r.get_json()
+    assert client.get(f"{BASE}/IM-1").get_json()["tags"] == ["a", "b", "yy"]
+    assert client.get(f"{BASE}/IM-2").get_json()["tags"] == ["p", "q"]
+
+
+def test_dynamodb_legacy_unsorted_item_reads_sorted(app, client, project):
+    """data-reviewer round-2 P1 (d0aacd6f): an item written before this change
+    holds its tags in caller order; every DynamoDB read (GET, list, export,
+    SPEC.md) returns them sorted, as Postgres does via ``order_by``."""
+    if app._backend != "dynamodb":
+        pytest.skip("seeds a raw DynamoDB item; Postgres cannot hold an unsorted read")
+    from app.storage import keys as K
+    t = _mk(client, "LG-1", tags=["a", "b"])
+    app._dynamo_table.update_item(
+        Key={"PK": K.pk("demo"), "SK": K.task_sk(t["public_id"])},
+        UpdateExpression="SET tags = :t",
+        ExpressionAttributeValues={":t": ["zz", "b", "a"]})
+    assert client.get(f"{BASE}/LG-1").get_json()["tags"] == ["a", "b", "zz"]
+    assert [x["tags"] for x in client.get(f"{BASE}?tag=zz").get_json()] == [["a", "b", "zz"]]
+    doc = client.get("/api/v1/projects/demo/export?format=json").get_json()
+    [exp] = [x for x in doc["tasks"] if x.get("key") == "LG-1"]
+    assert exp["tags"] == ["a", "b", "zz"]
+    md = client.get("/api/v1/projects/demo/export").get_data(as_text=True)
+    assert "a, b, zz" in md

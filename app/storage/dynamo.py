@@ -3221,7 +3221,7 @@ class DynamoBackend:
             version=int(_pyify(base.get("version", 1))),
             jira_issue_key=base.get("jira_issue_key"),
             jira_sync_error=base.get("jira_sync_error"),
-            tags=list(base.get("tags", [])),
+            tags=sorted(base.get("tags") or []),  # d0aacd6f: sorted on read, legacy items too
             commits=[CommitRefDTO(sha=c["sha"], repo=c.get("repo"),
                                   test_summary=c.get("test_summary"),
                                   created_at=_dt(c["created_at"])) for c in commits],
@@ -10381,7 +10381,7 @@ class DynamoBackend:
             component=t.get("component"), proof_cmd=t.get("proof_cmd"),
             section=t.get("section", "backlog"),
             position=_pyify(t.get("position", 1000.0)),
-            epic_key=t.get("epic_key"), tag_keys=list(t.get("tags", [])),
+            epic_key=t.get("epic_key"), tag_keys=sorted(t.get("tags") or []),
         ) for t in tasks]
         return render_spec(project.get("name") or slug, epic_views, task_views)
 
@@ -11149,7 +11149,7 @@ class DynamoBackend:
                 "proof_cmd": t.get("proof_cmd"), "status_note": t.get("status_note"),
                 "section": t.get("section", "backlog"),
                 "position": _pyify(t.get("position", 1000.0)),
-                "tags": list(t.get("tags", [])),
+                "tags": sorted(t.get("tags") or []),  # d0aacd6f: sorted on read
                 "created_at": _dt(t.get("created_at")),
                 "updated_at": _dt(t.get("updated_at")),
                 "completed_at": _dt(t.get("completed_at")),

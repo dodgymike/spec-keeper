@@ -6812,6 +6812,9 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   Postgres had no read order, so a GET differed from the PATCH response, the change-feed snapshot and DynamoDB. Sorted
   needs no migration; keeping caller order would need a `task_tags.position` column. Side effect: a duplicate tag at
   create no longer 500s on Postgres (the `task_tags` PK), and DynamoDB no longer stores it twice.
+- **DynamoDB also sorts on READ** (the task DTO, JSON export and SPEC.md render), so items written before this change,
+  which hold caller order and which a same-set re-import never rewrites, read back sorted at once, as Postgres rows do
+  through `order_by` (data-reviewer round-2 P1). No backfill needed.
 - **Postgres tag rows are created race-safely**: `_get_or_create_tag` now does `INSERT ... ON CONFLICT DO NOTHING` on
   `uq_tag_project_key` and reads the row back. Create and PATCH both create in sorted key order (one lock order), so
   concurrent creates/PATCHes introducing the same new tags neither 500 on the unique key nor deadlock
