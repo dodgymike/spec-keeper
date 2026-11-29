@@ -632,3 +632,13 @@ def test_an_epic_page_the_bound_cuts_short_is_still_served(app, client, project,
     _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E2", "title": "E"}), 201)
     r = client.get(RUNS + "?epic=E2&limit=1")
     assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
+
+
+def test_filter_params_never_open_the_reader_gate_to_an_agent(world):
+    """An agent is 403 on the summary however it is filtered (gate precedes args)."""
+    _a, c, slug, h, rid = world
+    base = f"/api/v1/projects/{slug}/agent-runs/summary?group_by=task"
+    for who in ("a", "b"):
+        for q in (f"&agent=a", "&model=claude-opus-5-5", "&epic=E1",
+                  f"&task={uuid.uuid4()}", "&task=bad"):  # even an invalid one: 403, not 422
+            assert c.get(base + q, headers=h[who]).status_code == 403, (who, q)

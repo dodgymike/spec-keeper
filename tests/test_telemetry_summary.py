@@ -357,3 +357,52 @@ def test_summary_filters_are_in_the_openapi(client):
               if p["in"] == "query"}
     assert {"task", "epic", "agent", "model", "from", "to", "group_by"} <= params
     assert not {"limit", "offset"} & params
+
+
+# --------------------------------------------------------------------------- #
+# ff17a4e8 gate round 1: epic now, task pushdown, the bound edges.
+# --------------------------------------------------------------------------- #
+def test_summary_epic_filter_follows_a_task_moved_to_another_epic(client, fixture):
+    """The epic is the task's epic NOW: a freshly moved task is not read stale."""
+    t1 = fixture["tasks"][0]
+    _ok(client.post("/api/v1/projects/demo/epics", json={"key": "E2", "title": "Two"}), 201)
+    task = _ok(client.get(f"/api/v1/projects/demo/tasks/{t1}"))
+    _ok(client.patch(f"/api/v1/projects/demo/tasks/{t1}", json={"epic_key": "E2"},
+                     headers={"If-Match": f'"v{task["version"]}"'}))
+    e1 = _ok(client.get(SUMMARY + "?group_by=task&epic=E1"))
+    e2 = _ok(client.get(SUMMARY + "?group_by=task&epic=E2"))
+    assert {r["key"] for r in e1["rows"]} == set(fixture["tasks"][1:3])
+    assert [r["key"] for r in e2["rows"]] == [t1]
+
+
+def test_summary_pushes_the_task_filter_to_the_index(app, client, fixture, monkeypatch):
+    seen = []
+    real = app.storage.iter_agent_runs
+
+    def spy(*a, **kw):
+        seen.append(kw.get("task_id"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(app.storage, "iter_agent_runs", spy)
+    t4 = fixture["tasks"][3]
+    _ok(client.get(SUMMARY + f"?group_by=task&task={t4}&agent=reviewer&model=claude-haiku-5-5"))
+    assert seen == [t4]
+
+
+def test_summary_task_filter_past_the_bound_is_422(client, fixture, monkeypatch):
+    t1 = fixture["tasks"][0]
+    for i in range(2):   # t1 now has 3 runs
+        _post(client, _run(fixture["t0"] + timedelta(minutes=10 + i), task_id=t1))
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 2)
+    r = client.get(SUMMARY + f"?group_by=agent&task={t1}")
+    assert r.status_code == 422 and r.get_json()["code"] == "too_many_runs"
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 3)
+    assert _ok(client.get(SUMMARY + f"?group_by=agent&task={t1}"))["runs_read"] == 3
+
+
+def test_summary_unknown_epic_is_empty_even_past_the_bound(client, fixture, monkeypatch):
+    monkeypatch.setattr(TM, "MAX_RUNS_READ", 4)   # 5 runs in range
+    out = _ok(client.get(SUMMARY + "?group_by=task&epic=NOPE"))
+    assert out["rows"] == [] and out["runs_read"] == 0
+    assert client.get("/api/v1/projects/nope/agent-runs/summary?group_by=task&epic=E1"
+                      ).status_code == 404

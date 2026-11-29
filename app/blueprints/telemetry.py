@@ -329,8 +329,9 @@ class AgentRunSummary(MethodView):
     @blp.alt_response(403, description="An agent, or shared API_KEYS mode.")
     @blp.alt_response(404, description="Project not found (or not a member).")
     @blp.alt_response(422, description="code=too_many_runs: the range (and task) holds over "
-                                       "5,000 runs, whatever the agent/model/epic filters, or the "
-                                       "body would pass the response cap. Narrow from/to.")
+                                       "5,000 runs, whatever the agent/model filters or a known "
+                                       "epic (an unknown epic is an empty 200), or the body would "
+                                       "pass the response cap. Narrow from/to.")
     def get(self, args, slug):
         """Aggregate the runs that started in ``[from, to)`` by ``group_by``.
 

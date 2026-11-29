@@ -332,7 +332,8 @@ def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=N
     ``agent``/``model``/``epic`` after the read, so the bound still counts
     every run in the range (never partial: over it is the 422, filtered or
     not). A chosen run counts whole: a ``model`` filter selects runs, it does
-    not drop a run's other models. An unknown ``epic`` is an empty summary.
+    not drop a run's other models. An unknown ``epic`` is an empty summary
+    before any run is read, so never the 422 (as on the list).
     ``runs_read`` is the runs read, before those three filters."""
     f = f or RunFilter()
     from .storage.errors import NotFound
