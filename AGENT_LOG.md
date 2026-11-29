@@ -16690,3 +16690,45 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+## 2026-11-29 — feature-runner: 356fd89c dashboard page for a project's agent-run metrics (UI only)
+
+**Change.** New page `/projects/:slug/agent-runs` (`ui/src/pages/AgentRunsPage.tsx`/`.css`, client
+`ui/src/api/agentRuns.ts`, filters `ui/src/lib/agentRuns.ts`; route in `ui/src/App.tsx`, "Agent runs" link in the
+`ProjectDetailPage` header). Totals from `GET .../agent-runs/summary?group_by=agent` and a 50-per-page run list from
+`GET .../agent-runs`, each run linked to its task (`?task=`). Older runs follows the server's `Link` offset. Tokens,
+cost and human-wait time render only when the server sends them (billing). States: loading, empty range, no match,
+403, 404, 401, 422 `too_many_runs` (with "Back to the newest runs" past page 1), other 422, 503, network, server;
+filters in the URL that cannot be sent show only the form's message. No server change.
+
+**Placement.** A sibling route, not part of `ProjectReportsPage`: Reports needs a `spec-humans` person and has its own
+422 and CSV; run reads are for any human member, agents 403, and the 422 is `too_many_runs`. ui-reviewer agreed.
+
+**Tier.** Floor T1 by path (ui/** + docs); measured T2 for the new SPA route and URL params; escalated to **T3** after
+reviewer and ui-reviewer returned CHANGES-REQUESTED on code at 1d512fe and three of my own copy assertions were updated
+to the new copy in the fix round. Surprises 0. I implemented directly rather than spawning an implementer (session near
+its subagent limit); every gate was a separate agent.
+
+**Gates.** Round 1 on 1d512fe: security APPROVE, test-engineer APPROVE (+45 tests), documentation APPROVE (2 README
+wording fixes), reviewer CHANGES-REQUESTED (P1 totals stuck on "Loading" after an invalid agent/model URL; P2 stale data
+on an invalid URL, no back action on too_many_runs, 403 copy asserted a cause), ui-reviewer CHANGES-REQUESTED (same P1,
+cap copy, Enter-submit not announced, copy rewrites). Fix round 11653cf (committed by the coordinator in the orchestrating
+session after the permission classifier refused my commit): reviewer APPROVE, ui-reviewer APPROVE, security APPROVE,
+data-reviewer APPROVE, reliability-reviewer APPROVE, test-engineer APPROVE (the 9 new/updated tests fail on 1d512fe),
+documentation CHANGES-REQUESTED (one straight apostrophe). 1e4ec76 fixes that character; documentation APPROVE.
+
+**Tests.** From `ui/`, under `memcap -m 4G -t 30m`: `npm ci` exit 0; `npx tsc --noEmit` exit 0; `npx vitest run` →
+76 files, 1396 tests passed, exit 0 (on the 11653cf tree; 1e4ec76 changes only `ui/README.md`).
+
+**Consumer surface.**
+- `ui/README.md` → "Project detail view", after the existing **Reports** (BILLING-6) bullet: added the **Agent runs**
+  bullet ("the header's "Agent runs" link (shown to everyone; the page explains a 403 or 404) opens
+  `/projects/:slug/agent-runs` ...") with Totals, Runs and States sub-bullets.
+- `README.md` → the existing **Web dashboard** bullet: added "**Agent runs** (`/projects/<slug>/agent-runs`, linked from
+  the project page): totals and a paged, filterable list of the spec-keeper plugin's agent runs ...".
+- `AGENTS_API.md` → "Read runs and the summary (CCPLUGIN-12/13)", after the opening paragraph: "People can also read
+  them in the dashboard at `/projects/<slug>/agent-runs` ...".
+
+**Filed.** 3a87b30f (task B, agent runs on the task detail view, depends on this); ff17a4e8 (server: the summary should
+take the list's task/epic/agent/model filters); b543f706 (gate polish: separate retry counters, re-announcements,
+JSON-scalar 403, paging-stops note); c0e0123c (a DOM test environment so page effects are tested); e8d393d8 (verify the
+deployed gateway exposes X-Has-More and Link).
