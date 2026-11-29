@@ -210,8 +210,12 @@ four metrics and raises two alarms to the cost-alerts topic (about $1/month in a
   each one, so a two-writer race hour reads at most 0.5 and the `>= 3` guard keeps it out; 0.75 had missed the 28 Nov
   13:00 regression hour at 0.6, task 9b8b8f02); nearly all failing means If-Match handling regressed. 3+ simultaneous
   writers (e.g. three stale tabs), a rebase-conflict give-up, or a retry crossing the hour boundary can also read above
-  0.5 and page, so check the access log for one caller versus many callers before blaming If-Match. 6496d010 was
-  Cloudflare weakening the response ETag to `W/"v<n>"`, the client echoing it back, and the server not stripping `W/`.
+  0.5 and page. To tell a race from a regression, make one uncontended round trip through the public hostname
+  (Cloudflare is in the path, where 6496d010 broke): GET `/api/v1/me/project-folders`, then PUT the same body with
+  `If-Match` set to the returned ETag. A 412 means If-Match handling regressed. A 200 means the hour was contention, which
+  shows in the access log as 412s followed within seconds by a 200 on the same path. The no-op PUT bumps your own folder
+  version, so it may cost one of your own open tabs one extra 412.
+  6496d010 was Cloudflare weakening the response ETag to `W/"v<n>"`, the client echoing it back, and the server not stripping `W/`.
   Look first at `app/helpers.py` `expected_version_from_request` (shared by both routes), then `app/blueprints/me.py`.
   Filter the access-log group on `status` 412 for the path.
 - **`<name_prefix>-etag-412-task-mutations`**: the same, but it keeps the 0.75 threshold (`>=`), for the routes that honour If-Match: `PATCH /projects/<slug>/tasks/<ident>`
