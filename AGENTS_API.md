@@ -1883,7 +1883,8 @@ curl -s -X POST "$API/sprints/S14/cancel" -H "$AUTH" -H 'If-Match: "v1"' \
   it was finished in. An epic with a carried task joins the target; its membership of the old sprint stays.
 - **The target.** `carry_over_to` is a sprint key, public_id or `backlog`, and must be open (`planned`/`active`, or
   the backlog; else **409** `sprint_not_open`). Omitted: the ONE other `planned` sprint of the same milestone, if
-  there is exactly one. With no target and unfinished work: **422** `{"code": "carry_over_target_required"}`, nothing
+  there is exactly one. Omit the field to get that default: a JSON `"carry_over_to": null` is **422** (a validation
+  error on `carry_over_to`, nothing written), never read as omitted, on close and cancel alike. With no target and unfinished work: **422** `{"code": "carry_over_target_required"}`, nothing
   written (never a guess between several). With nothing unfinished no target is needed (`carry_over_to: null`). One
   exception to "nothing written": if unfinished work appears just after such a target-less start (a task reopened, or
   joined, at the same moment), the same 422 carries `"state": "closing"` (or `"cancelled"`): the sprint did change, and a
