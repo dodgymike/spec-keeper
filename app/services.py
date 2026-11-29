@@ -519,6 +519,20 @@ def claim_next_task(project_id: int, agent: str, epic_id=None,
         return None
 
     ttl = current_app.config["LEASE_DEFAULT_TTL"] if lease_ttl is None else lease_ttl
+    return stamp_claim(task, project_id, agent, ttl=ttl, now=now,
+                       project_slug=project_slug)
+
+
+def stamp_claim(task: Task, project_id: int, agent: str, *, ttl: int, now,
+                project_slug: str | None = None) -> Task:
+    """Write a claim onto a task the caller has ROW-LOCKED and already decided
+    is claimable: status ``in_progress``, ``owner``, a fresh lease, the
+    ``version`` bump, the ``leases`` row and the ``claimed`` event.
+
+    Shared by ``claim_next_task`` (SKIP LOCKED) and the claim-by-id route
+    (9e44bf07, a blocking ``FOR UPDATE`` on one row), so the two can never
+    stamp a claim differently. It decides nothing: the caller's lock plus
+    its predicate are the exclusivity guarantee."""
     expires = utcnow() + timedelta(seconds=ttl)
 
     # If we are reclaiming an abandoned (expired) task, retire its stale lease

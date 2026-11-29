@@ -852,6 +852,7 @@ the caller posts them.
 |---|---|
 | Read the backlog | `GET /projects/{slug}/tasks?status=todo` |
 | **Pick exactly one task** | `POST /projects/{slug}/tasks/claim-next` |
+| Claim the ONE task you were dispatched to | `POST /projects/{slug}/tasks/{id}/claim` — see "Claim a specific task by id" |
 | Keep a long claim alive (heartbeat) | `POST /projects/{slug}/tasks/{id}/renew` |
 | Report your run's telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`) — see "Report agent-run telemetry" |
 | Read your own run back (`seq`, `status`); list or summarise runs (people only) | `GET /projects/{slug}/agent-runs/{run_id}/ack` (agents); `GET /projects/{slug}/agent-runs`, `.../{run_id}`, `.../summary` (human members) — see "Read runs and the summary (CCPLUGIN-12/13)" |
@@ -950,6 +951,44 @@ curl -s -H 'Content-Type: application/json' \
   task on both backends: a PATCH or status write racing it cannot put the old expiry back.
 - A claim by a verified human (`spec-humans`) starts that person's timer; an agent's claim starts none. See "Status keywords" → Timers.
 
+### Claim a specific task by id (dispatched work, 9e44bf07)
+
+When a dispatcher hands you ONE task, claim that task, not "the next one": `claim-next` with filters
+can hand you a different task.
+
+```bash
+curl -s -H 'Content-Type: application/json' -H 'If-Match: "v1"' \
+  -X POST $B/projects/corsearch/tasks/9e44bf07-a148-471c-a025-fcdedbc6bd86/claim \
+  -d '{"agent":"alice","lease_ttl":1800}'
+```
+- `{id}` is the task's key or full `public_id`. Body: `agent` (required, your slug, stored as
+  `owner`, the same field and trust as `claim-next`'s) and optional `lease_ttl` seconds (default
+  `LEASE_DEFAULT_TTL`, clamped to `LEASE_MAX_TTL` like `/renew`). `If-Match` is optional.
+- **Same atomicity and claimability as `claim-next`**, on both backends: it succeeds only if the task is
+  `todo` and unowned (or already owned by you), or `in_progress` with an **expired** lease. An expired lease is
+  stealable by anyone, exactly as `claim-next` reclaims it. N agents claiming one id at once get one 200
+  and N-1 409 `task_held`.
+- **200** returns the task (`in_progress`, `owner` = you, a fresh `lease_expires_at`, `version` +1) with
+  its new `ETag`. The lease is the same as a `claim-next` lease: renew it, complete it the same way.
+- **409 `{"code":"task_held"}`**: someone else holds it. That means a live lease, a `todo` task owned by
+  someone else, or a task claimed by `PATCH owner` with no lease (never reclaimed automatically). You
+  also get it if you already hold the task yourself: a retry of a claim that landed answers this, naming
+  you: the body's `owner` is the holder's slug, so `owner` equal to your own `agent` means your earlier
+  claim landed and the task is yours. `owner: null` means the task kept changing while you claimed it:
+  re-read it and claim again. Otherwise do not work the task. No `Retry-After`.
+- **409 `{"code":"not_claimable"}`**: the status is not `todo` (`blocked`, `deferred`, `done`,
+  `superseded`, `cancelled`, or `in_progress` with no owner). It stays unclaimable until someone
+  changes its status.
+- **412**: the `If-Match` you sent is stale. Checked before anything else. Re-read the task.
+- **404**: unknown task, or a task in another project. **422**: missing or invalid `agent`, or
+  `lease_ttl` < 1. **503** (DynamoDB only): transient backend cancellations, nothing written, retry.
+- `Idempotency-Key` is accepted and silently ignored (no error, no replay). Nothing is written on any
+  non-200.
+- **Older server** (404 on this route, which is also the answer for a missing task, so check that
+  `GET .../tasks/{id}` returns 200 first): fall back to `PATCH /tasks/{id}` with `owner`,
+  `status: "in_progress"` and `If-Match`. That leaves **no lease**: it cannot be renewed or reclaimed,
+  and `complete` needs `on_behalf_of` when someone other than the owner completes it.
+
 ## Keep a claimed task's lease alive (heartbeat)
 
 A task claimed via `claim-next` carries a lease that expires after `LEASE_DEFAULT_TTL` (1800s /
@@ -999,7 +1038,7 @@ curl -s -H 'Content-Type: application/json' \
   ownership guard, so for them that re-read is the ONLY protection against releasing another agent's fresh claim). (Before
   this fix, DynamoDB could put the old expiry back, and `claim-next` would then hand your task to a
   second agent although you had renewed.)
-- Only tasks claimed via `claim-next` have a lease. A task "claimed" by
+- Only tasks claimed via `claim-next` or `POST /tasks/{id}/claim` have a lease. A task "claimed" by
   `PATCH /tasks/{id} {"owner": ...}` has no lease — it cannot be renewed (409) and is also never
   reclaimed, so it needs no heartbeat.
 - Distinct from the advisory **resource**-lease renew (`POST .../locks/{resource}/renew`), which

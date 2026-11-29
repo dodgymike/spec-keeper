@@ -16956,3 +16956,52 @@ the exit-2 deny contract: added "The exit 2 does not depend on that write: a den
 (EPIPE, ENOSPC, closed fd) still exits 2." The README line "A deny exits 2 with the reason on stderr" was left alone:
 CCPLUGIN-65 (in the merge queue) inserts a line directly below it, so an edit there would conflict, and the documented
 contract (deny = exit 2) is unchanged; this change makes the code meet it.
+
+## 2026-11-29 — feature-runner: 9e44bf07 claim a specific task by id with a lease (S2, P1)
+
+**What.** `POST /projects/{slug}/tasks/{id}/claim` (`TaskClaimIn`: `agent` required, `lease_ttl` clamped; 200 +
+ETag; 409 `task_held` with `owner` / `not_claimable`; 412 stale If-Match; 404 unknown or other project; 503 DynamoDB
+transient). Both backends: `PostgresBackend.claim_task` / `DynamoBackend.claim_task`; `services.stamp_claim` is
+extracted from `claim_next_task` and shared by both routes. Claimed the interim way: a PATCH of owner + status with
+If-Match, approved by the user on 2026-11-29.
+
+**Tier.** Estimated T3, measured T3. The floor comes from `app/services.py`, `app/storage/**`, FOR UPDATE,
+ConditionExpression and If-Match. There were 2 surprises, which also force T3:
+- Owner from the verified identity is unsound, because the username is an alias, not the slug.
+- The task text's "caller's own expired lease" differs from claim-next's any-expired-lease reclaim.
+Both are recorded in DECISIONS.md.
+
+**Gates.**
+- Round 1, on 8b06cb2: reviewer, security, test-engineer, documentation and reliability-reviewer returned APPROVE.
+  data-reviewer returned CHANGES-REQUESTED: on DynamoDB, a loser whose re-read was claimable again answered 409
+  where Postgres answers 200.
+- Fixes in a01662a:
+  - Bounded outer passes.
+  - NULL owner treated as unowned.
+  - Classify before answering 503.
+  - `owner` in the 409 body.
+  - Tests that fail without the fix.
+- Round 2, on a01662a: data-reviewer, documentation, reliability-reviewer, security and test-engineer returned
+  APPROVE. data-reviewer also asked for change-feed, lease-row and NULL-owner tests (P2). Reviewer returned CHANGES-REQUESTED (P1): the exhausted-passes
+  fallback could report `owner == you`. Security and reliability raised the same point as a P2/P3. The reviewer
+  also asked for a 409 response schema.
+- The fix commit after a01662a classifies a fresh read after the last pass, uses `owner=null`, and adds
+  `TaskClaimConflictOut`, plus data-reviewer's change-feed, lease-row and NULL-owner tests. The final re-verify verdicts, with their sha, are in the task's completion report.
+
+**Consumer surface.**
+- `AGENTS_API.md`:
+  - Under the existing "## Claim exactly one task (collision-proof)": the new subsection "### Claim a specific task
+    by id (dispatched work, 9e44bf07)".
+  - In the existing "## The workflow → API mapping" table: the row "Claim the ONE task you were dispatched to".
+  - Under the existing heartbeat section, the "Only tasks claimed via `claim-next` or `POST /tasks/{id}/claim` have
+    a lease" line.
+- `README.md`: the "Tasks" bullet now names claim-by-id.
+- `.claude/agents/spec-keeper.md`: a new bullet under the existing claim rule. It says to prefer the route for
+  dispatched tasks and to fall back to PATCH only on an older server.
+- The OpenAPI document gets the route docstring, `TaskClaimIn` and `TaskClaimConflictOut`.
+
+**Follow-ups filed.**
+- S2: `80284edd` claim-next lease_ttl clamp; `5a4b88be` plugin claim-by-id verb.
+- Backlog: `e20818e0` Postgres lock_timeout; `279428ff` claim-next NULL-owner condition; `7f5ab0d4` alarms, including
+  adding `/claim` to the etag_alarms.tf route list.
+- A note on `6fef38a9` (slug-principal binding) adds this route to its scope.

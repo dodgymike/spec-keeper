@@ -134,8 +134,10 @@ from .errors import (
     MemberChanged,
     NotFound,
     NotPermitted,
+    TaskHeld,
     TimerRunning,
     VersionConflict,
+    claim_refusal,
 )
 from .locks import LOCK_FENCE_NAMESPACE
 
@@ -143,6 +145,8 @@ _DEFAULT_LEASE_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
 # Hard cap for the task-lease heartbeat (LOCK-10), read from the SAME env name
 # app/config.py exposes as LEASE_MAX_TTL so both backends clamp identically.
 _MAX_LEASE_TTL = int(os.environ.get("LEASE_MAX_TTL", "3600"))
+# 9e44bf07: outer read-classify-claim passes of ``claim_task`` (claim-by-id).
+_CLAIM_BY_ID_PASSES = 3
 # Advisory resource-lease TTLs (LOCK-3). Read from os.environ like every other
 # setting in this adapter, and using the SAME env names app/config.py exposes as
 # LOCK_DEFAULT_TTL / LOCK_MAX_TTL, so both backends clamp identically.
@@ -5982,6 +5986,112 @@ class DynamoBackend:
         _base, dto = won
         return IdempotentOutcome(result=dto)
 
+    def claim_task(self, slug: str, ident: str, agent: str, *,
+                   lease_ttl: int | None = None,
+                   expected_version: str | None = None) -> TaskDTO:
+        """9e44bf07: claim ONE named task, with claim-next's atomicity.
+
+        The decision is a strong read classified by ``claim_refusal`` (the
+        predicate claim-next uses); the GUARD is claim-next's own conditional
+        write — ``_try_claim_partition`` with this one task as its only
+        candidate, so the ``ConditionExpression`` is the one claim-next
+        writes (``todo``: ``(attribute_not_exists(owner) OR owner = :agent)
+        AND status = todo``; reclaim: ``status = in_progress AND
+        lease_expires_at < :now``) plus the version pin. A racer that loses is
+        re-read and classified again: ``task_held`` for the winner's claim,
+        412 if it sent an If-Match the winner made stale."""
+        meta = self._project_item(slug)
+        base = self._get_task_base(slug, ident, consistent=True)     # 404
+        pubid = base["public_id"]
+        ttl = L.clamp_ttl(lease_ttl, default=_DEFAULT_LEASE_TTL,
+                          maximum=_MAX_LEASE_TTL)
+        # Bounded outer passes (data-reviewer P1 on 8b06cb2): the partition
+        # (todo vs reclaim) is chosen from a read, and the task can move
+        # between them mid-attempt (todo -> claimed -> lease lapses, or
+        # in_progress -> released to todo). Postgres re-reads under its row
+        # lock and claims the task if it is claimable THEN, so a loser whose
+        # re-read is claimable again must try again here too, not 409.
+        for _pass in range(_CLAIM_BY_ID_PASSES):
+            if _pass:
+                base = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+                if base is None:
+                    raise NotFound(f"Task '{ident}' not found.")
+            cur_v = int(_pyify(base["version"]))
+            _check_version(cur_v, expected_version)                  # 412
+            self._raise_claim_refusal(base, agent)                   # 409
+            exp_iso = (_now() + timedelta(seconds=ttl)).isoformat()
+            if base.get("status") == "todo":
+                # ``NOT attribute_type(#owner, :str)`` rather than claim-next's
+                # ``attribute_not_exists(#owner)``: it also admits an owner
+                # stored as an explicit NULL, which ``claim_refusal`` and
+                # Postgres (``owner IS NULL``) treat as unowned (data-reviewer
+                # P2-1; the twin ``complete_task`` already uses).
+                partition = {
+                    "status": "todo",
+                    "condition": "(NOT attribute_type(#owner, :str) OR "
+                                 "#owner = :agent) AND #status = :cur",
+                    "values": {":cur": "todo", ":str": "S"},
+                }
+            else:   # claim_refusal admitted it: in_progress, lease expired
+                partition = {
+                    "status": "in_progress",
+                    "condition": "#status = :cur AND lease_expires_at < :now",
+                    "values": {":cur": "in_progress", ":now": _now_iso()},
+                }
+            transient = []
+            won = self._try_claim_partition(
+                slug, agent=agent, exp_iso=exp_iso, extra_filter=None,
+                forward=True, transient=transient,
+                project_pubid=meta.get("public_id"),
+                candidates=[{"public_id": pubid}],
+                pin_version=None if expected_version is None else cur_v,
+                **partition)
+            if won is not None:
+                return won[1]
+            if transient:
+                # reliability-reviewer P2-1 on 8b06cb2: a TransactionConflict
+                # on the last attempt can be the WINNER's transaction. Classify
+                # what is there first, so a lost race answers 409/412 as on
+                # Postgres; 503 only if the task still looks claimable.
+                fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+                if fresh is None:
+                    raise NotFound(f"Task '{ident}' not found.")
+                _check_version(int(_pyify(fresh["version"])), expected_version)
+                self._raise_claim_refusal(fresh, agent)
+                _log.warning("claim-by-id: unresolved after transient "
+                             "cancellations %r", transient[-1])
+                raise BackendUnavailable(
+                    f"claim cancelled for a transient reason "
+                    f"({transient[-1]!r})")
+        # Every pass lost its write. Classify what is there now, as Postgres
+        # would after its row lock (reviewer P1 / reliability P3-A on
+        # a01662a): 412 for a stale If-Match, 409 with the REAL holder.
+        fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        if fresh is None:
+            raise NotFound(f"Task '{ident}' not found.")
+        _check_version(int(_pyify(fresh["version"])), expected_version)
+        self._raise_claim_refusal(fresh, agent)
+        # Still claimable: the task kept moving. ``owner`` is deliberately
+        # None — the stored owner here is unowned, the caller, or an expired
+        # holder, never a winner, and "owner == you" would tell the caller a
+        # claim landed that did not.
+        _log.warning("claim-by-id: lost every pass on %r", pubid)
+        display = fresh.get("key") or pubid
+        raise TaskHeld(f"task:{display}", (
+            f"The claim on task '{display}' changed while claiming it — "
+            f"re-read the task and claim it again if it is still todo."),
+            owner=None)
+
+    @staticmethod
+    def _raise_claim_refusal(base: dict, agent: str) -> None:
+        refusal = claim_refusal(
+            base.get("key") or base["public_id"], status=base.get("status"),
+            owner=base.get("owner"),
+            lease_expires_at=L.as_utc(_dt(base.get("lease_expires_at"))),
+            now=_now(), agent=agent)
+        if refusal is not None:
+            raise refusal
+
     #: SPRINT-11: a ``sprint_want`` meaning "no sprint filter".
     _ANY_SPRINT = ("any", None)
 
@@ -6111,8 +6221,16 @@ class DynamoBackend:
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
                              condition, values, forward, idem=None,
                              transient=None, project_pubid=None,
-                             extra_names=None, sprint_want=_ANY_SPRINT):
+                             extra_names=None, sprint_want=_ANY_SPRINT,
+                             candidates=None, pin_version=None):
         """Claim the first winnable candidate of one GSI1 status partition.
+
+        9e44bf07 (claim-by-id): ``candidates`` replaces the GSI1 query with a
+        caller-supplied list (``[{"public_id": ...}]``) — every candidate still
+        gets the same strong re-read, ``ConditionExpression`` and transaction.
+        ``pin_version`` (the caller's If-Match) stops the attempts as soon as a
+        strong read shows any other version, instead of re-pinning to it: the
+        caller then re-reads and answers 412.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
         ``idem`` (``(key, serialize)``) is given and a concurrent request with the
@@ -6141,7 +6259,8 @@ class DynamoBackend:
         }
         if extra_filter is not None:
             kwargs["FilterExpression"] = extra_filter
-        candidates = self._query(**kwargs)
+        if candidates is None:
+            candidates = self._query(**kwargs)
         names = {"#owner": "owner", "#status": "status", "#v": "version",
                  **(extra_names or {})}
         base_values = {":agent": agent, ":inprog": "in_progress",
@@ -6182,6 +6301,8 @@ class DynamoBackend:
                         break  # deleted since the GSI read
                     commits = notes = None
                 cur_v = int(_pyify(fresh["version"]))
+                if pin_version is not None and cur_v != pin_version:
+                    break  # If-Match is stale now: the caller 412s
                 if not self._sprint_matches(fresh, sprint_want):
                     # SPRINT-11: left the wanted sprint since the index read. The
                     # ConditionExpression conjunct stays the authority; this

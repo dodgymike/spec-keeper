@@ -6767,3 +6767,25 @@ project. Existing settings migrate so nothing visible changes.
   the task note) makes such a slip traceable after the fact, not impossible. A stronger fix would be a
   server-recorded confirmation by a human (non-agent) identity; not adopted.
 - **History.** An earlier revision of this branch made re-planning human-only; superseded by the operator's decision.
+## 2026-11-29 — 9e44bf07: claim-by-id (`POST /tasks/{id}/claim`) mirrors claim-next, including whom it trusts
+
+- **Claimability is claim-next's predicate, exactly** (`errors.claim_refusal`): a todo task that is unowned or owned
+  by the caller, or an in_progress task whose lease has EXPIRED, whoever held it. The task text said "the caller's own
+  expired lease"; the brief said mirror claim-next, which steals any expired lease. We followed the brief. A
+  different rule on this route would let the same task be claimable via claim-next and refused here.
+- **`owner` comes from the body's `agent`, not the verified identity.** The brief asked for the verified identity.
+  We did not do that: a Cognito agent's verified `username` is a namespaced email alias, not the slug, while renew,
+  complete and `?owner=` all key on the slug. Owner = identity would make the agent's own renew/complete 409.
+  claim-next already trusts the body slug in the same way. reviewer and security both agreed. Binding slugs to
+  principals is `6fef38a9`, which now names this route.
+- **Status codes.** 409 `task_held` (another owner, a live lease, a lease-less PATCH claim, or you already hold it;
+  the body's `owner` names the holder, `null` when the task kept moving) and 409 `not_claimable` (not todo). Both are
+  `LockNotHeld` subclasses served by `_lock_conflict`, like `already_complete`. 412 stays for If-Match only, and 422
+  for malformed bodies. No Idempotency-Key: a retried claim that landed answers `task_held` with `owner` = you.
+- **Lease TTL is clamped to LEASE_MAX_TTL**, like `/renew`. claim-next does not clamp; `80284edd` fixes it.
+- **Atomicity.** Postgres uses a blocking `FOR UPDATE` on the named row, then `services.stamp_claim` (the write
+  extracted from claim-next). DynamoDB uses claim-next's own conditional `TransactWriteItems` with one candidate,
+  pinned to If-Match, in up to 3 read-classify-claim passes. The passes let a racer that lost to a moving task land
+  where Postgres lands (data-reviewer P1).
+- **Who decided.** The orchestrator's brief set the constraints. The feature-runner made the two deviations above,
+  and the gates confirmed them.

@@ -10,6 +10,8 @@ per type so status codes stay identical across backends:
       LockNotHeld       -> 409   (not the lease's holder;  code="lock_not_held")
         LeaseNotHeld    -> 409   (not the TASK lease's owner/no lease/expired; code="lease_not_held")
         AlreadyComplete -> 409   (task already done;       code="already_complete")
+        TaskHeld        -> 409   (claim-by-id: another owner holds the task; code="task_held")
+        NotClaimable    -> 409   (claim-by-id: the task is not todo;          code="not_claimable")
       TimerRunning      -> 409   (TIME-3: the principal's timer runs on another task; code="timer_running")
       MemberChanged     -> 409   (2484f2cf: the membership changed between the route's read and its write)
     VersionConflict     -> 412   (optimistic-lock / If-Match mismatch)
@@ -231,6 +233,96 @@ class AlreadyComplete(LockNotHeld):
                    f"work out again). Re-open it with POST /status sending "
                    f"reopen: true first if that is really what you mean.")
         return cls(f"task:{display}", message)
+
+
+class TaskHeld(LockNotHeld):
+    """9e44bf07: ``POST /tasks/{id}/claim`` lost because the task is held
+    (-> 409, code="task_held").
+
+    Held means it has an owner and ``claim-next`` would not hand it out either:
+    a ``todo`` task owned by someone else, or an ``in_progress`` task whose
+    lease is live (or which has no lease at all — a task claimed by
+    ``PATCH owner`` is never reclaimable). A ``LockNotHeld`` subclass so the
+    registered ``_lock_conflict`` handler serves it unchanged, with no
+    ``Retry-After``: the caller should pick other work, or re-try after the
+    owner's lease could have expired. The message names no timestamp, so it
+    is byte-identical on both backends."""
+
+    code = "task_held"
+
+    def __init__(self, resource: str, message: str | None = None, *,
+                 owner: str | None = None):
+        super().__init__(resource, message)
+        # Rides the 409 body (``_lock_conflict``) so a client can tell "held
+        # by me" — a retried claim that already landed — from "held by
+        # someone else" without parsing the message (reliability P2-2).
+        self.owner = owner
+
+
+class NotClaimable(LockNotHeld):
+    """9e44bf07: ``POST /tasks/{id}/claim`` refused because the task is in a
+    status ``claim-next`` never hands out (-> 409, code="not_claimable").
+
+    ``blocked``/``deferred``/``done``/``superseded``/``cancelled``, or an
+    ``in_progress`` task with no owner. Distinct from ``task_held`` because
+    the two need opposite actions: ``task_held`` may become claimable when the
+    owner's lease lapses, ``not_claimable`` never will until someone changes
+    its status. 409 (not 422) to match ``already_complete``: the request is
+    well-formed, the task's state conflicts with it."""
+
+    code = "not_claimable"
+
+
+def claim_refusal(display: str, *, status: str, owner: str | None,
+                  lease_expires_at, now, agent: str) -> LockNotHeld | None:
+    """The claim-by-id decision, shared by both adapters (9e44bf07).
+
+    Returns ``None`` when ``claim-next`` would consider this task claimable
+    by ``agent`` — EXACTLY its predicate (``services.claim_next_task``,
+    ``DynamoStorage._claim_candidate``):
+
+        (status = todo AND (owner IS NULL OR owner = agent))
+        OR (status = in_progress AND lease_expires_at IS NOT NULL
+            AND lease_expires_at < now)
+
+    so an expired lease held by ANYONE is stealable, as claim-next steals it.
+    Otherwise returns the 409 to raise, with a message that is identical on
+    both backends (no timestamp interpolated). ``lease_expires_at`` and ``now``
+    MUST be aware UTC (``locks.as_utc``), for the reason ``LeaseNotHeld.for_task``
+    gives.
+
+    This is a classification of a read, NOT the guard: each adapter's
+    atomic write (a row lock on Postgres, a ``ConditionExpression`` on
+    DynamoDB) is what makes a claim exclusive."""
+    if status == "todo" and (owner is None or owner == agent):
+        return None
+    if (status == "in_progress" and lease_expires_at is not None
+            and lease_expires_at < now):
+        return None
+    resource = f"task:{display}"
+    if status not in ("todo", "in_progress") or owner is None:
+        return NotClaimable(resource, (
+            f"Task '{display}' is '{status}', not todo, so it cannot be "
+            f"claimed. Only a todo task (or an in_progress task whose lease "
+            f"has expired) is claimable; change its status first if you mean "
+            f"to work it."))
+    if owner == agent:
+        return TaskHeld(resource, (
+            f"Task '{display}' is already held by you ({agent!r}). Keep it "
+            f"alive with POST /renew; a second claim does not extend it (a task "
+            f"with no lease cannot be renewed: release it and claim it again)."),
+            owner=owner)
+    if status == "todo" or lease_expires_at is None:
+        # Neither shape is ever reclaimed by claim-next: its reclaim branch
+        # covers only an in_progress task with an expired lease.
+        return TaskHeld(resource, (
+            f"Task '{display}' is held by {owner!r} and will not be reclaimed "
+            f"automatically (only an in_progress task's expired lease is). "
+            f"Ask its owner to release it, or "
+            f"take it over with a release that sends If-Match."), owner=owner)
+    return TaskHeld(resource, (
+        f"Task '{display}' is held by {owner!r}. Pick other work, or claim it "
+        f"again after its lease has expired."), owner=owner)
 
 
 class TimerRunning(Conflict):

@@ -1773,6 +1773,26 @@ class ClaimNextIn(Schema):
             "task).")})
 
 
+class TaskClaimIn(Schema):
+    """Body of ``POST /tasks/{ident}/claim`` (9e44bf07): claim ONE named task."""
+    agent = fields.Str(
+        required=True,
+        validate=TASK_OWNER_VALIDATORS,
+        metadata={"description": (
+            "Claiming agent's slug, stored as the task's `owner` — the same "
+            "field, rules and trust as `claim-next`'s `agent` (the slug is "
+            "taken from the body on both routes; renew and complete check "
+            "it against `owner`).")},
+    )
+    lease_ttl = fields.Int(
+        allow_none=True,
+        validate=validate.Range(min=1),
+        metadata={"description": (
+            "Lease seconds; defaults to LEASE_DEFAULT_TTL and is CLAMPED to "
+            "LEASE_MAX_TTL, as on `/renew`.")},
+    )
+
+
 class CompleteIn(Schema):
     commit_sha = fields.Str(allow_none=True)
     repo = fields.Str(allow_none=True)
@@ -2222,6 +2242,18 @@ class LockOut(Schema):
     ttl_seconds = fields.Int(metadata={"description": "The GRANTED TTL, after clamping."})
     released_at = fields.DateTime(dump_only=True, allow_none=True)
     note = fields.Str(allow_none=True)
+
+
+class TaskClaimConflictOut(Schema):
+    """The 409 body of ``POST /tasks/{ident}/claim`` (9e44bf07)."""
+    code = fields.Str(metadata={"description": "'task_held' or 'not_claimable'."})
+    status = fields.Str()
+    message = fields.Str()
+    resource = fields.Str()
+    owner = fields.Str(allow_none=True, metadata={"description": (
+        "task_held only: the holder's slug. Equal to your own `agent`: your "
+        "earlier claim landed and the task is yours. null: the task kept "
+        "changing while you claimed it; re-read it and claim again.")})
 
 
 class LockConflictOut(Schema):

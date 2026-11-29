@@ -21,6 +21,7 @@ from .storage.errors import (
     NotPermitted,
     ReportTooLarge,
     RunFrozen,
+    TaskHeld,
     TimerRunning,
     VersionConflict,
 )
@@ -516,6 +517,11 @@ def _register_error_handlers(app: Flask) -> None:
             "message": str(err),
             "resource": err.resource,
         }
+        if isinstance(err, TaskHeld):
+            # 9e44bf07: who holds the task, so a retried claim that already
+            # landed is recognisable (``owner`` == your slug) without parsing
+            # the message. The same caller can already read it via GET.
+            body["owner"] = err.owner
         if not isinstance(err, LockHeld):
             return jsonify(body), 409
         body["holder"] = err.holder
