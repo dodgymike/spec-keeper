@@ -937,7 +937,8 @@ curl -s -H 'Content-Type: application/json' \
   backends, and an `Idempotency-Key` replays whichever attempt won. **With the preference on, the sprint outranks
   priority**: a P3 in the active sprint is handed out before a P0 outside it, and there is no per-call opt-out (send
   an explicit `sprint`, e.g. `"none"`, to narrow instead, or ask a project admin to turn the preference off). A 204
-  for `sprint: "active"` does not say whether a sprint is active: `GET .../sprints?state=active` does. On DynamoDB a
+  for `sprint: "active"` does not say whether a sprint is current: `GET .../sprints?state=active&kind=iteration`, then
+  `?state=closing&kind=iteration`, does (`active` here means the iteration in `active` or `closing`). On DynamoDB a
   claim within about a second of a PATCH of the setting can still apply the old value.
 - Ordering: priority `P0→P3` (then unprioritized), then `position`, then age (with the preference on, within each
   attempt).
@@ -1984,7 +1985,7 @@ curl -s "$API/sprints/S12/history?kind=task&start=2027-01-01T00:00:00Z" -H "$AUT
 
 ```bash
 curl -s "$API/tasks?sprint=S12&status=todo" -H "$AUTH"      # task-list rows in S12, ANDed with other filters
-curl -s "$API/tasks?sprint=active" -H "$AUTH"               # the active iteration's tasks ([] if none active)
+curl -s "$API/tasks?sprint=active" -H "$AUTH"               # the active (or closing) iteration's tasks ([] if none)
 curl -s "$API/tasks?sprint=none" -H "$AUTH"                 # tasks in no sprint at all
 curl -s "$API/epics?sprint=S12" -H "$AUTH"                  # epics in S12 now
 curl -s "$API/sprints/S12/items?kind=task&status=todo" -H "$AUTH"   # same task rows as ?sprint=S12
