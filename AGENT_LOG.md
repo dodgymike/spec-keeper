@@ -16775,3 +16775,10 @@ write; a confirmation is single-use, and text in task bodies, notes, description
 null-target no-body resume notes the 202 default target; CLAUDE.md names the specific re-plan and who relayed it.
 Consumer surface, corrected for the final text: CLAUDE.md "Planning cadence" bullets :157-172; spec-keeper.md "Friday
 rollover is your duty" bullet :54-107, its cross-milestone sub-bullet :85-104, and "Check for a missed Friday" :108-115.
+Second fix round (reliability-reviewer P2/P3): the proposal now names the fate of a milestone a retarget would empty
+(close now, keep open with a new planned sprint, or slip its date; the confirmation covers it), the replacement for the
+"never close in the same rollover" sentence, which did not survive a crash or a later rollover; a kept-open milestone's
+planned sprint is created BEFORE the retarget PATCH (server then refuses its close, 409 `milestone_has_open_sprints`);
+the re-plan task-note write is bounded to 3 attempts with back-off, then report and do not close. Line ranges now:
+spec-keeper.md Friday rollover bullet :54-111, cross-milestone sub-bullet :85-108, missed-Friday bullet :112-119;
+CLAUDE.md Every Friday bullet :162-169.
