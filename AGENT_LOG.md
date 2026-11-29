@@ -16623,3 +16623,20 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Still open:** the wave 29/30/31 items are unchanged (the two reconcile runs, `scripts/backfill_client_markers.py`, the
 `spec-agents` rollout 9e76b046, the reaper decision, the wave 24 items, CCPLUGIN-44..53). The manual dashboard check is
 now possible on the live stack: move a project into a folder, reload, and confirm it stays filed.
+
+## 2026-11-29 — feature-runner — a26affcb (P3, S1): delete dead `helpers.check_if_match`
+
+- **Task:** remove the uncalled `check_if_match` from `app/helpers.py`; it parsed `If-Match` with
+  `strip('"').lstrip('v')` and no `W/` handling, so re-wiring it would bring back the Cloudflare
+  weak-ETag 412 fixed in 6496d010.
+- **Dead-proof:** grep of app/, tests/, scripts/, plugins/, ui/, infra/ for `check_if_match`, plus
+  getattr/string/`import *` lookups against helpers — the only code hit was the definition. The
+  remaining hits are historical prose ("the old `check_if_match`") in `app/storage/postgres.py`,
+  `app/storage/dynamo.py`, `STORAGE_ABSTRACTION_DEEPDIVE.md`; left unchanged.
+- **Change:** `app/helpers.py` −18 lines. `request`/`abort`/`Task` imports remain used. The live
+  parse path (`expected_version_from_request`, adapters' `_check_version`) is untouched.
+- **Tier:** T3 by floor (deleted lines contain `If-Match`/`version`); 0 surprises.
+- **Consumer-facing docs:** none — the function was never wired to a route, header, param or CLI
+  flag, so no consumer surface mentions or changes with it.
+- Timers blueprint deliberately not touched (01e16826, parallel runner).
+- Code only: not merged to `main`, not deployed.
