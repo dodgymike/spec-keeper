@@ -17075,3 +17075,12 @@ tests it proposed were added verbatim (sprint dates as it ran them). reviewer ch
   - reliability-reviewer. The fix adds at most one GET before the existing list fallback and touches no failure path
     it reviewed.
   - test-engineer. Its round-1 tests are kept and still pass.
+
+**Gate round 3 (at 9cf535c, after rebasing onto main d6748e9).**
+- APPROVED: documentation, security and data-reviewer (its P1 is closed).
+- CHANGES-REQUESTED: reviewer, P2. `notes list --json` echoed the typed short ref in `task` instead of the id it
+  resolved to. Security noted the same point as a non-security P2.
+- Fix: `fetch()` returns the ref that answered, and `notes list` prints it. Tests and a README clause were added.
+- Process slip: the round-2 commit was created after the pre-flight had returned 1 (stale base), because the commands
+  were chained with `;`. It was never merged. I rebased onto main and re-ran the pre-flight, which passed, before the
+  next commit. Every commit since is gated with `&&`.

@@ -122,14 +122,15 @@ def list_tasks(c, filters: dict, max_rows: int | None = None, max_pages: int | N
 def fetch(c, ref: str, get):
     """``get(ref)``, the server's own key-then-public_id rule deciding. Only an 8-hex ref that the server 404s is then
     taken as a short id (the server does not resolve those) and matched against the list (data-reviewer P1: a task
-    KEY may itself be 8 hex characters, and must win)."""
+    KEY may itself be 8 hex characters, and must win). Returns ``(the ref that answered, body)``."""
     from speckeeper import api
     try:
-        return get(ref)
+        return ref, get(ref)
     except api.ApiError as e:
         if e.status != 404 or _UUID.fullmatch(ref) or not _SHORT.fullmatch(ref):
             raise
-    return get(resolve_short(c, ref))
+    pid = resolve_short(c, ref)
+    return pid, get(pid)
 
 
 def resolve_short(c, ref: str) -> str:
@@ -242,7 +243,7 @@ def run(args) -> int:
                         + ([f"(truncated at {len(rows)} tasks; narrow the filters)"] if truncated else []))
         return 0
     if args.verb == "task":
-        t = fetch(c, args.task, c.get_task)
+        _, t = fetch(c, args.task, c.get_task)
         if not isinstance(t, dict):
             raise TypeError("the task is not an object")
         if args.json:
@@ -250,8 +251,7 @@ def run(args) -> int:
         else:
             return _out(_show_lines(t))
         return 0
-    pid = args.task
-    notes = fetch(c, args.task, lambda r: c.request("GET", f"/tasks/{c._ref(r)}/notes")[1])
+    pid, notes = fetch(c, args.task, lambda r: c.request("GET", f"/tasks/{c._ref(r)}/notes")[1])
     if not isinstance(notes, list):
         raise TypeError("the notes are not a list")
     if args.json:

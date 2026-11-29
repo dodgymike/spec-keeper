@@ -218,7 +218,14 @@ def test_an_8_hex_key_wins_over_a_short_id(env):
     assert len(env.opener.reqs) == 1
     env.use(Pager([other, mine], task=mine, notes=[{"body": "n"}]))
     rc, out, _ = env.go("notes", "list", "deadbeef", "--json")
-    assert rc == 0 and json.loads(out)["notes"] == [{"body": "n"}] and len(env.opener.reqs) == 1
+    d = json.loads(out)
+    assert rc == 0 and d["notes"] == [{"body": "n"}] and d["task"] == "deadbeef" and len(env.opener.reqs) == 1
+
+
+def test_notes_list_reports_the_resolved_id_for_a_short_ref(env):
+    env.use(Pager([{"public_id": UID}], notes=[{"body": "n"}], known={UID}))
+    rc, out, _ = env.go("notes", "list", "0123abcd", "--json")
+    assert rc == 0 and json.loads(out) == {"task": UID, "notes": [{"body": "n"}], "count": 1}
 
 
 def test_a_404_on_a_non_short_ref_is_not_retried(env):
@@ -358,6 +365,7 @@ def test_round_trip_show_and_notes_by_short_id(real, client, project):
     rc, out = real("notes", "list", t["public_id"][:8], "--json")
     d = json.loads(out)
     assert rc == 0 and [n["body"] for n in d["notes"]] == ["first synthetic note", "second synthetic note"]
+    assert d["task"] == t["public_id"]  # the id the short ref resolved to, not the ref as typed
     rc, out = real("task", "show", "00000000-0000-4000-8000-00000000dead")
     assert rc == 1 and json.loads(out)["error"]["status"] == 404
 

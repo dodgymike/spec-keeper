@@ -576,7 +576,8 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   short id 404s on the server, so a ref is always sent as given first (the server tries it as a key, then as an id,
   so an 8-hex key wins); only an 8-hex ref the server 404s is matched against the task list: one match is used, none
   or several is exit 2 with a message, and so is a single match in a truncated list (not provably unique). `--json` prints one object: `{"tasks", "count", "truncated", "next_offset"}`, `{"task"}` (the full
-  task, notes and commits included) or `{"task", "notes", "count"}`. Without it the output is a compact table (`task
+  task, notes and commits included) or `{"task", "notes", "count"}` (`task` is the ref that answered: the
+  key or id as given, or the full id a short id resolved to). Without it the output is a compact table (`task
   show` and `notes list` print descriptions and note bodies as quoted `    | ` lines), and control and format
   characters in server text are replaced, so a title cannot move the cursor or fake a line (`--json` output escapes
   them instead, with every non-ASCII character). A character stdout cannot encode prints as `?`, and a failed write
