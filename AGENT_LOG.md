@@ -16956,3 +16956,11 @@ the exit-2 deny contract: added "The exit 2 does not depend on that write: a den
 (EPIPE, ENOSPC, closed fd) still exits 2." The README line "A deny exits 2 with the reason on stderr" was left alone:
 CCPLUGIN-65 (in the merge queue) inserts a line directly below it, so an edit there would conflict, and the documented
 contract (deny = exit 2) is unchanged; this change makes the code meet it.
+
+## 2026-11-29 — CCPLUGIN-79 (9db5528e): every-3rd-sprint maintenance rule (feature-runner)
+Docs/workflow-rule change, no code. **Consumer surfaces** (file, pre-existing section, line added):
+- `CLAUDE.md`, "Planning cadence" (before "A missed Friday"): "**Maintenance sprints.** In this rule, every 3rd sprint (`S3`, `S6`, `S9`...; ...) places at least 1/3 of its tasks on refactoring, tech debt, bugs and docs ...".
+- `.claude/agents/spec-keeper.md`, beside "Friday rollover is your duty": "**Maintenance sprints (every 3rd sprint).**" with the full check procedure.
+- `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, "Rules" (before "Friday rollover."): "**Every 3rd sprint is a maintenance sprint.**"
+- `plugins/spec-keeper/README.md`, "The planning cadence the plugin supports": "Every 3rd sprint reserves at least 1/3 of its tasks for refactoring, tech debt, bugs and docs ...".
+Open: non-numeric sprint keys and milestone-progress counting (3ed0f734); tag reliability waits on d0aacd6f.

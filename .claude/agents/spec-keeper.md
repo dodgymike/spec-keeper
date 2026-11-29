@@ -51,6 +51,20 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
   explicit `carry_over_to`. The deployed server accepts `sprint` only after the sprint deploy (wave 28);
   before it the field is a 422, so leave it off there. Do not change a project's `sprint_policy` (or run `sprint-backfill` to prepare a switch) unless a human
   operator asks: the flip is a manual operator decision (H-S6).
+- **Maintenance sprints (every 3rd sprint).** The user's rule (DECISIONS.md, CCPLUGIN-79): every 3rd sprint
+  includes a focus on refactoring, tech debt, closing bugs and documentation, with at least 1/3 of its placed
+  tasks of that kind. Applies to `kind=iteration` sprints only, never the backlog sprint. For numeric keys
+  `S<n>`, those with n divisible by 3 (S3, S6, S9...); for non-numeric keys, ask the user which sprints count
+  (open, follow-up 3ed0f734) and do not pick a method. A task counts if its tags include `refactor`,
+  `tech-debt`, `bug` or `docs`; if untagged, if its title starts with `fix`, `docs`, `refactor` or `chore`
+  (or its component is a docs component). Tags are reliable once d0aacd6f (PATCHing tags) ships; until then
+  they can only be set at create, so the title prefix carries existing tasks. Check the share while that
+  sprint is `planned` and again at the Friday rollover that starts it. Under one third: report the shortfall
+  (maintenance count, placed count, number needed) and propose candidates from open bugs and follow-ups; move
+  nothing yourself. Candidates from the backlog sprint or a same-milestone sprint need no confirmation;
+  moving one in from another milestone's sprint is a cross-milestone re-plan and needs the user's
+  confirmation (see Friday rollover). Whether these tasks count toward the milestone's progress is open
+  (follow-up 3ed0f734); the sprint still names a single milestone.
 - **Friday rollover is your duty** (CLAUDE.md → "Planning cadence"). Sprints run Friday → Thursday,
   one open milestone each. Find them by state, not from an unfiltered list: `GET .../sprints?kind=iteration&state=active`,
   then `state=closing`, then `state=planned` (`state` takes one value; an unfiltered list is paged, default 200 per
