@@ -16623,3 +16623,34 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Still open:** the wave 29/30/31 items are unchanged (the two reconcile runs, `scripts/backfill_client_markers.py`, the
 `spec-agents` rollout 9e76b046, the reaper decision, the wave 24 items, CCPLUGIN-44..53). The manual dashboard check is
 now possible on the live stack: move a project into a folder, reload, and confirm it stays filed.
+
+## 2026-11-29 — CCPLUGIN-66 (231f31f3-1bbe-4835-bead-f99bb1e2510a) — docs: endpoint roles, export title source, imported tasks vs `claim-next --sprint active`
+
+feature-runner, branch `agent/ccplugin-66-docs`. Plugin 0.2.0 feedback item 7. Docs only (T0, measured from the diff:
+`AGENTS_API.md`, `plugins/spec-keeper/README.md`, this log). Each claim was checked against the code first:
+
+- **Roles.** `POST .../import` and `POST .../export/diff` call `require_project_perm(slug, "write")`
+  (`app/blueprints/ports.py`), the diff although it writes nothing; `GET .../export` needs read; `claim-next` needs
+  write (`app/blueprints/tasks.py`). An import can also need billing (project or an epic names a client), and a JSON
+  import project admin or manager for `sprint_policy`/`sprint_enforce_after`, project admin for
+  `claim_prefers_active_sprint` and for the project header (a header change without it is a `failed` row, 207).
+- **Export title.** The SPEC.md `# <title>` line is `project.name or slug` on both adapters (`render_spec_text`); the
+  parsed title of an imported file is never stored.
+- **Imported tasks vs `--sprint active`.** SPEC.md has no sprint syntax; the claim's `sprint` is a plain filter on the
+  task's sprint (`app/services.py` `claim_next_task`). New SPEC.md-imported tasks are in no sprint, or in `backlog`
+  while the effective sprint policy is not `off`, so `sprint: "active"` answers 204 for them until they are PATCHed
+  into the active sprint. All-zero `tasks_placed_in_backlog` is what policy `off` produces. Behaviour as designed, so
+  no follow-up was filed.
+
+**Consumer surface (definition of done):**
+- `AGENTS_API.md` → "Authenticating to the deployed server", the existing **Group → route mapping** paragraph: added
+  "`POST .../import` and the dry-run `POST .../export/diff` (it writes nothing) need write, `GET .../export` needs
+  read, ...".
+- `AGENTS_API.md` → "Claim exactly one task", the existing `sprint` (SPRINT-11) bullet: added "Tasks a SPEC.md import
+  creates are in no sprint ... so `sprint: "active"` answers 204 for them until each is moved into the active sprint".
+- `AGENTS_API.md` → "Migrate a SPEC.md in and out (round-trip)", the existing export comment in the recipe block: "the
+  `# <title>` line is the project's `name`, else its slug".
+- `plugins/spec-keeper/README.md` → "The `speckeeper` CLI", the existing `claim-next --sprint` paragraph: one sentence
+  on imported tasks and `--sprint active`.
+
+Gates: reviewer (T0 requires reviewer only; no code, `CLAUDE.md` or `.claude/agents/**` in the diff).
