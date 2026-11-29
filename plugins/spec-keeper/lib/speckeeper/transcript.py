@@ -1380,7 +1380,7 @@ class SessionState:
                 if stop_at is not None and wrote and _monotonic() >= stop_at:
                     unwritten = list(dirty[i:])
                     break
-                atomic_write(os.path.join(d, _shard_name(p)), self.shards[p].to_json().encode("utf-8"))
+                atomic_write(os.path.join(d, _shard_name(p)), self.shards[p].to_json().encode("utf-8"), sync_dir=False)
                 wrote = True
             if wrote:
                 _fsync_dir(d)  # the shard renames are durable before the index that points past them

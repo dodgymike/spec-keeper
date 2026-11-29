@@ -48,7 +48,10 @@ plugins/spec-keeper/
   - **H-3:** a TTY stdin is never read; stdin is capped at 1 MiB and waited on for at most 1 s.
   - **H-4:** one process-wide 3.5 s budget, armed first in `main`, covers the stdin read, dispatch and logging
     inside the 5 s hook timeout.
-  - **H-5:** `fsutil.atomic_write` writes 0600 files by temp file and rename, and `fsutil.locked` takes a `flock`.
+  - **H-5:** `fsutil.atomic_write` writes 0600 files by temp file and rename, then fsyncs the parent directory so
+    the rename survives a power cut. An `OSError` from that directory fsync never fails the write; a watchdog
+    interrupt can still propagate after the rename has taken effect. Hot paths that batch their own directory fsync
+    pass `sync_dir=False`. `fsutil.locked` takes a `flock`.
   - **H-6:** a hook sends nothing itself: it queues run summaries in the spool and the detached sender posts them
     (below). A summary carries counts, ids, model labels, timestamps and the prompt's SHA-256 and length only (H-P1 a),
     never a path, a command, tool input or output, or prompt text. The local log (`log` in the data directory, see "Data directory" below) records

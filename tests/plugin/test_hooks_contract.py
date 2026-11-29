@@ -10,6 +10,7 @@ import json
 import os
 import pty
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -235,6 +236,124 @@ def test_atomic_write_is_0600_and_never_torn(tmp_path):
     stop.set()
     t.join()
     assert seen == {1}  # every read saw one complete file, never a mix or a gap
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".tmp-")]
+
+
+def _spy_dir_fsync(monkeypatch, fail_open=False, fail_fsync=False):
+    events, dir_fds = [], set()
+    real_open, real_fsync, real_replace, real_unlink = os.open, os.fsync, os.replace, os.unlink
+
+    def fake_open(p, flags, *a, **k):
+        if fail_open and os.path.isdir(p):
+            raise OSError("no dir open")
+        fd = real_open(p, flags, *a, **k)
+        if os.path.isdir(p):
+            dir_fds.add(fd)
+        return fd
+
+    def fake_fsync(fd):
+        if fd in dir_fds:
+            events.append("fsync-dir")
+            if fail_fsync:
+                raise OSError("no dir fsync")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(fsutil.os, "open", fake_open)
+    monkeypatch.setattr(fsutil.os, "fsync", fake_fsync)
+    monkeypatch.setattr(fsutil.os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b))[1])
+    monkeypatch.setattr(fsutil.os, "unlink", lambda p: (events.append("unlink"), real_unlink(p))[1])
+    return events
+
+
+def test_atomic_write_fsyncs_parent_dir_after_replace(tmp_path, monkeypatch):
+    events = _spy_dir_fsync(monkeypatch)
+    fsutil.atomic_write(str(tmp_path / "s"), b"x")
+    assert events == ["replace", "fsync-dir"]
+
+
+@pytest.mark.parametrize("kw", [{"fail_open": True}, {"fail_fsync": True}])
+def test_atomic_write_survives_a_refused_dir_fsync(tmp_path, monkeypatch, kw):
+    target = tmp_path / "s"
+    target.write_bytes(b"old")
+    events = _spy_dir_fsync(monkeypatch, **kw)
+    fsutil.atomic_write(str(target), b"new")
+    assert target.read_bytes() == b"new" and (target.stat().st_mode & 0o777) == 0o600
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".tmp-")]
+    assert "unlink" not in events  # the post-rename step never runs the cleanup
+
+
+def test_atomic_write_sync_dir_false_does_no_dir_fsync(tmp_path, monkeypatch):
+    events = _spy_dir_fsync(monkeypatch)
+    fsutil.atomic_write(str(tmp_path / "s"), b"x", sync_dir=False)
+    assert events == ["replace"]
+    assert (tmp_path / "s").read_bytes() == b"x" and ((tmp_path / "s").stat().st_mode & 0o777) == 0o600
+
+
+def test_atomic_write_fsyncs_the_parent_directory(tmp_path, monkeypatch):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    synced, real_fsync = [], os.fsync
+
+    def fake_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            synced.append(os.fstat(fd).st_ino)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(fsutil.os, "fsync", fake_fsync)
+    fsutil.atomic_write(str(sub / "s"), b"x")
+    assert synced == [os.stat(sub).st_ino] and os.stat(sub).st_ino != os.stat(other).st_ino
+
+
+def test_atomic_write_a_watchdog_interrupt_in_the_dir_fsync_propagates_after_the_rename(tmp_path, monkeypatch):
+    class _Interrupt(BaseException):
+        """Stands in for hooks._Deadline."""
+
+    target = tmp_path / "s"
+    target.write_bytes(b"old")
+    events, dir_fds, closed = [], set(), []
+    real_open, real_fsync, real_close, real_unlink = os.open, os.fsync, os.close, os.unlink
+
+    def fake_open(p, flags, *a, **k):
+        fd = real_open(p, flags, *a, **k)
+        if os.path.isdir(p):
+            dir_fds.add(fd)
+        return fd
+
+    def fake_fsync(fd):
+        if fd in dir_fds:
+            raise _Interrupt()
+        return real_fsync(fd)
+
+    def fake_close(fd):
+        if fd in dir_fds:
+            closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(fsutil.os, "open", fake_open)
+    monkeypatch.setattr(fsutil.os, "fsync", fake_fsync)
+    monkeypatch.setattr(fsutil.os, "close", fake_close)
+    monkeypatch.setattr(fsutil.os, "unlink", lambda p: (events.append("unlink"), real_unlink(p))[1])
+    with pytest.raises(_Interrupt):
+        fsutil.atomic_write(str(target), b"new")
+    assert target.read_bytes() == b"new" and (target.stat().st_mode & 0o777) == 0o600
+    assert "unlink" not in events and not [p for p in tmp_path.iterdir() if p.name.startswith(".tmp-")]
+    assert len(dir_fds) == 1 and closed == list(dir_fds)
+
+
+def test_atomic_write_failure_before_rename_still_cleans_up(tmp_path, monkeypatch):
+    target = tmp_path / "s"
+    target.write_bytes(b"old")
+    events = _spy_dir_fsync(monkeypatch)
+
+    def boom(a, b):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(fsutil.os, "replace", boom)
+    with pytest.raises(OSError):
+        fsutil.atomic_write(str(target), b"new")
+    assert target.read_bytes() == b"old" and events == ["unlink"]
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(".tmp-")]
 
 

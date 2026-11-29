@@ -1335,10 +1335,10 @@ def test_a_hook_at_its_deadline_with_a_60k_closed_and_12k_open_record_still_writ
         time.sleep(0.12)
         return real_put(*a, **k)
 
-    def slow_write(path, data, mode=0o600):
+    def slow_write(path, data, mode=0o600, **kw):
         if path == m.path:
             time.sleep(0.6 * len(data) / 5e6)
-        real_write(path, data, mode)
+        real_write(path, data, mode, **kw)
         if path == m.path:
             finished.append(time.monotonic())
 

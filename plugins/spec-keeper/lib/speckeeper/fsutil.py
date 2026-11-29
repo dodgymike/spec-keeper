@@ -1,7 +1,8 @@
 """Small filesystem helpers shared by the hooks, the binder and the spool (CCPLUGIN-5).
 
 * ``atomic_write`` (H-5): temp file in the same directory, fsync, then ``os.replace``, so a reader sees the old
-  or the new content and never a torn file. Mode 0600.
+  or the new content and never a torn file. Mode 0600. The parent directory is then fsynced so the rename survives
+  a crash; a filesystem that refuses that is tolerated (the write has already taken effect).
 * ``locked``: an exclusive ``flock`` on a sidecar lock file. Hooks run concurrently and unordered (DECISIONS.md,
   CCPLUGIN-2 row 10), so every shared store is read-modified-written under it.
 * ``data_dir``: ``$CLAUDE_PLUGIN_DATA`` (set for every hook on 2.1.329; CCPLUGIN-2 row 9); else
@@ -78,7 +79,8 @@ def data_dir() -> str:
     return base
 
 
-def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
+def atomic_write(path: str, data: bytes, mode: int = 0o600, *, sync_dir: bool = True) -> None:
+    """``sync_dir=False`` skips the directory fsync, for a hot path that batches its own."""
     d = os.path.dirname(path) or "."
     tmp = None
     try:
@@ -94,6 +96,20 @@ def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
         raise
+    # Durability of the rename itself. Outside the cleanup block above: after the replace `tmp` no longer exists, and
+    # a refused directory fsync must neither unlink anything nor fail a write that already took effect.
+    if not sync_dir:
+        return
+    dfd = None
+    try:
+        dfd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(dfd)
 
 
 @contextlib.contextmanager

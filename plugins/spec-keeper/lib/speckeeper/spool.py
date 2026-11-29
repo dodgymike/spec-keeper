@@ -303,7 +303,7 @@ class Spool:
                 self._save_state(st)
             from speckeeper.fsutil import atomic_write
             atomic_write(self._path(rid), _compact({"v": 1, "api": api, "project": project, "seq": seq,
-                                                    "terminal": terminal, "body": body}))
+                                                    "terminal": terminal, "body": body}), sync_dir=False)
             _fsync_dir(self.root)  # a newly created entry survives a power cut, not only a kill (reliability P2)
         return True
 

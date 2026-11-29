@@ -98,6 +98,24 @@ def test_put_keeps_only_the_newest_state_per_run(sp):
     assert (e.seq, e.body["usage"][CLASS]["input"]) == (9, 2)
 
 
+def test_put_skips_the_entry_dir_fsync_in_atomic_write_and_syncs_the_root_itself(sp, monkeypatch):
+    fs = load_speckeeper("fsutil")
+    order, real_w, real_d = [], fs.atomic_write, spool._fsync_dir
+
+    def spy_w(p, d, mode=0o600, **kw):
+        order.append(("write", p, kw))
+        return real_w(p, d, mode, **kw)
+
+    monkeypatch.setattr(fs, "atomic_write", spy_w)
+    monkeypatch.setattr(spool, "_fsync_dir", lambda p: order.append(("fsync", p, None)) or real_d(p))
+    rid = str(uuid.uuid4())
+    assert sp.put(API, "proj", run(4, rid=rid))
+    entry = sp._path(rid)
+    w = [i for i, e in enumerate(order) if e[0] == "write" and e[1] == entry]
+    assert len(w) == 1 and order[w[0]][2].get("sync_dir") is False
+    assert any(e[:2] == ("fsync", sp.root) for e in order[w[0] + 1:])
+
+
 def test_seq_only_goes_up_across_a_drain(sp):
     rid = str(uuid.uuid4())
     sp.put(API, "proj", run(8, rid=rid))
