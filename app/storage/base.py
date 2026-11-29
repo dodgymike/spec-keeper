@@ -1323,6 +1323,8 @@ class StorageBackend(Protocol):
     def list_sprints(self, slug: str, *, state: str | None = None,
                      milestone: str | None = None) -> list[SprintDTO]: ...
     """``sprints.sort_rows`` order (backlog first, then start_date, key).
+    ``state`` is one state or a comma-separated list (``"active,closing"``),
+    validated by ``sprints.require_state_filter`` (``InvalidInput``).
     ``milestone`` filters to sprints targeting that milestone key."""
     def update_sprint(self, slug: str, ident: str, patch: dict,
                       expected_version: str | None = None) -> SprintDTO: ...

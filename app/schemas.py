@@ -864,6 +864,7 @@ class EpicPatch(Schema):
 # --------------------------------------------------------------------------- #
 from .storage import milestones as _MS  # noqa: E402
 from .storage import sprints as _SP  # noqa: E402
+from .storage.errors import InvalidInput  # noqa: E402
 
 _PLAN_KEY_DOC = ("1-64 characters: letters, digits, '.', '_' or '-', starting with a "
                  "letter or digit. Unique per project, immutable.")
@@ -1206,11 +1207,21 @@ class SprintProgressOut(_ProgressCountsMixin):
                        "item is missing after a bad import)."})
 
 
+def _sprint_state_filter(value):
+    """One sprint state or a comma-separated list of them; the same rule
+    ``list_sprints`` applies on both backends (``sprints.require_state_filter``)."""
+    try:
+        _SP.require_state_filter(value)
+    except InvalidInput as exc:
+        raise ValidationError(str(exc)) from None
+
+
 class SprintQuery(Schema):
-    state = fields.Str(validate=validate.OneOf(_SP.STATES), metadata={
-        "description": "`active` also matches the backlog sprint, so pair it with `kind=iteration`. "
-                       "The current sprint is the iteration in `active` or `closing`; `state` takes "
-                       "one value, so for the current sprint query `active`, then `closing`."})
+    state = fields.Str(validate=_sprint_state_filter, metadata={
+        "description": "One state, or a comma-separated list such as `active,closing` (each one of "
+                       "`" + "`, `".join(_SP.STATES) + "`). `active` also matches the backlog sprint, "
+                       "so pair it with `kind=iteration`. The current sprint is the iteration in "
+                       "`active` or `closing`: `?state=active,closing&kind=iteration` returns it in one query."})
     kind = fields.Str(validate=validate.OneOf(_SP.KINDS))
     milestone = fields.Str(validate=_plan_key, metadata={
         "description": "Only sprints targeting this milestone key."})

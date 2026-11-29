@@ -4577,13 +4577,13 @@ class PostgresBackend:
 
     def list_sprints(self, slug: str, *, state: str | None = None,
                      milestone: str | None = None) -> list[SprintDTO]:
-        SP.require_state_filter(state)
+        states = SP.require_state_filter(state)
         project = self._project(T.require_slug(slug))
         stmt = (sa.select(Sprint, Milestone.key)
                 .outerjoin(Milestone, Milestone.id == Sprint.milestone_id)
                 .where(Sprint.project_id == project.id))
-        if state is not None:
-            stmt = stmt.where(Sprint.state == state)
+        if states is not None:
+            stmt = stmt.where(Sprint.state.in_(states))
         if milestone is not None:
             stmt = stmt.where(Milestone.key == milestone)
         return SP.sort_rows([self._sprint_dto(r, mk)

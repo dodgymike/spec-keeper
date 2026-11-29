@@ -66,8 +66,8 @@ class Sprints(MethodView):
     def get(self, args, slug):
         """List the project's sprints, paged: the backlog sprint first, then by
         `start_date` and key. The current sprint is the iteration in state
-        `active` or `closing`; `state` takes one value, so for the current sprint
-        query `?state=active&kind=iteration`, then `?state=closing&kind=iteration`."""
+        `active` or `closing`; `state` takes a comma-separated list, so
+        `?state=active,closing&kind=iteration` returns it in one query."""
         require_project_perm(slug, "read")
         rows = current_app.storage.list_sprints(
             slug, state=args.get("state"), milestone=args.get("milestone"))
