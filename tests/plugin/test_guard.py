@@ -473,3 +473,71 @@ def test_the_guard_deny_descriptor_is_above_the_standard_three_and_not_inherited
     rc, seen = json.loads((tmp_path / "out.txt").read_text().replace("(", "[").replace(")", "]")
                           .replace("False", "false").replace("True", "true"))
     assert rc == 2 and len(seen) == 1 and seen[0][0] >= 3 and seen[0][1] is False
+
+
+# 95c1c84e: the exit code is the deny; a failing stderr write must not turn it into an allow.
+def _shim_env(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    proj = _opted_in(tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SPECKEEPER_"))}
+    env.update(CLAUDE_PLUGIN_DATA=str(data), CLAUDE_PROJECT_DIR=str(proj), HOME=str(tmp_path))
+    deny = json.dumps(_payload("Read", file_path=str(data / ("tok" "en.json")))).encode()
+    allow = json.dumps(_payload("Read", file_path=str(tmp_path / "ok.txt"))).encode()
+    return env, deny, allow
+
+
+def _shim_with_stderr(stderr, env, payload, event="PreToolUse"):
+    return subprocess.run([str(SHIM), "hook", event], input=payload, stdout=subprocess.PIPE, stderr=stderr,
+                          env=env, timeout=10)
+
+
+def _broken_pipe_stderr():
+    r, w = os.pipe()
+    os.close(r)  # the reader is gone before the hook writes: EPIPE (SIGPIPE is ignored by subprocess)
+    return w
+
+
+def test_the_deny_still_exits_2_when_the_stderr_write_hits_a_closed_pipe_stderr(tmp_path):
+    env, deny, _ = _shim_env(tmp_path)
+    w = _broken_pipe_stderr()
+    try:
+        p = _shim_with_stderr(w, env, deny)
+    finally:
+        os.close(w)
+    assert p.returncode == 2 and p.stdout == b""
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="no /dev/full")
+def test_the_deny_still_exits_2_when_the_stderr_write_fails_with_enospc_stderr(tmp_path):
+    env, deny, _ = _shim_env(tmp_path)
+    with open("/dev/full", "wb") as full:
+        p = _shim_with_stderr(full, env, deny)
+    assert p.returncode == 2 and p.stdout == b""
+
+
+@pytest.mark.parametrize("err", ["EPIPE", "EBADF", "ENOSPC", "EIO"])
+def test_the_deny_returns_2_in_process_when_the_stderr_write_raises_oserror(tmp_path, err):
+    code = ("import errno, os, sys; sys.path.insert(0, %r)\n"
+            "from speckeeper import hooks\n"
+            "hooks.guard_reason = lambda payload, deadline=1: 'deny'\n"
+            "hooks.read_payload = lambda wait=1: {}\n"
+            "def boom(fd, b):\n"
+            "    raise OSError(errno.%s, 'x')\n"
+            "os.write = boom\n"
+            "rc = hooks.main(['PreToolUse'])\n"
+            "open(%r, 'w').write(str(rc))\n" % (str(LIB), err, str(tmp_path / "out.txt")))
+    subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, timeout=30,
+                   env={"PATH": os.environ.get("PATH", "")}, cwd=str(tmp_path))
+    assert (tmp_path / "out.txt").read_text() == "2"
+
+
+@pytest.mark.parametrize("event", ["PreToolUse", "SessionStart"])
+def test_a_non_deny_call_with_a_broken_stderr_still_fails_open_to_exit_0(tmp_path, event):
+    env, _, allow = _shim_env(tmp_path)
+    w = _broken_pipe_stderr()
+    try:
+        p = _shim_with_stderr(w, env, allow, event)
+    finally:
+        os.close(w)
+    assert p.returncode == 0 and p.stdout == b""
