@@ -17054,3 +17054,24 @@ did not say `--json` escapes control characters). Fixes in the follow-up commit:
 `_change-tiers.md` forces **T3**. data-reviewer and reliability-reviewer are added, and reviewer, security and
 documentation re-verify the new sha. test-engineer is not re-spawned: its verdict was APPROVED at 407e0f3, and the
 tests it proposed were added verbatim (sprint dates as it ran them). reviewer checks the added tests at the new sha.
+
+**Gate round 2 (at aac8198).**
+- APPROVED: documentation (its round-1 finding is closed), reviewer, security (P2-1 and P2-2 closed) and
+  reliability-reviewer (P2/P3 follow-ups only).
+- CHANGES-REQUESTED: data-reviewer, P1. `resolve()` treated every 8-hex ref as a short id. The server resolves an
+  ident key-first, and a task key has no format rule, so an 8-hex key such as `deadbeef` could show a different task.
+- Fixes in the follow-up commit:
+  - a ref is now always sent as given first;
+  - only an 8-hex ref the server 404s falls back to the short-id list match;
+  - rows repeated across pages are printed once;
+  - with no `X-Has-More`, a `rel="next"` `Link` also counts as "more";
+  - the real-server paging test now asserts the exact order against one `limit=1000` read;
+  - a round trip on both backends covers an 8-hex key.
+- Test pager: it now 404s idents the "server" does not know, as the real one does. Two short-id tests were updated
+  to expect the extra first GET. That changes the expected request sequence, not the asserted outcome.
+- Re-verify: data-reviewer on the new sha, plus reviewer, security and documentation, since the code and docs changed
+  again.
+- Not re-spawned:
+  - reliability-reviewer. The fix adds at most one GET before the existing list fallback and touches no failure path
+    it reviewed.
+  - test-engineer. Its round-1 tests are kept and still pass.

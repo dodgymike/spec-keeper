@@ -37,8 +37,11 @@ class _R(io.BytesIO):
 
 class Pager:
     """Serves ``rows`` from GET /tasks honouring limit/offset, with ``X-Has-More`` (header case varies on purpose)."""
-    def __init__(self, rows, task=None, notes=None, error=None, lie_more=False):
+    def __init__(self, rows, task=None, notes=None, error=None, lie_more=False, known=None):
         self.rows, self.task, self.notes, self.error, self.lie_more, self.reqs = rows, task, notes, error, lie_more, []
+        # idents GET /tasks/{ident}[/notes] answers (the server resolves key, then public_id; else 404). None: any.
+        self.known = set(known) if known is not None else (
+            {self.task.get("public_id"), self.task.get("key")} if isinstance(self.task, dict) else None)
 
     def __call__(self, req, timeout=None):
         self.reqs.append(req)
@@ -52,6 +55,10 @@ class Pager:
             page = self.rows[off:off + lim]
             more = self.lie_more or off + lim < len(self.rows)
             return _R(200, json.dumps(page).encode(), {"x-has-more": "true" if more else "false"})
+        ident = urllib.parse.unquote(u.path.split("/tasks/", 1)[1].split("/", 1)[0])
+        if self.known is not None and ident not in self.known:
+            raise urllib.error.HTTPError(req.full_url, 404, "x", {"Content-Type": "application/json"},
+                                         io.BytesIO(b'{"code":"not_found","message":"Task not found."}'))
         if u.path.endswith("/notes"):
             return _R(200, json.dumps(self.notes or []).encode(), {})
         return _R(200, json.dumps(self.task).encode(), {})
@@ -185,17 +192,59 @@ def test_short_id_resolves_from_the_list(env):
     env.use(Pager(rows, task={"public_id": UID, "key": "A-1"}))
     rc, out, _ = env.go("task", "show", "0123ABCD", "--json")
     assert rc == 0 and json.loads(out)["task"]["key"] == "A-1"
-    assert env.opener.paths()[-1].path.endswith(f"/tasks/{UID}")
+    paths = [p.path for p in env.opener.paths()]
+    assert paths[0].endswith("/tasks/0123ABCD")  # tried as given first: the server 404s it
+    assert paths[1].endswith("/tasks") and paths[-1].endswith(f"/tasks/{UID}")
 
 
 def test_short_id_ambiguous_or_missing_is_a_clear_error(env):
-    env.use(Pager([{"public_id": UID}, {"public_id": UID2}]))
+    env.use(Pager([{"public_id": UID}, {"public_id": UID2}], known=()))
     rc, out, _ = env.go("task", "show", "0123abcd")
     assert rc == 2 and "matches 2 tasks" in json.loads(out)["error"]["message"]
-    env.use(Pager([{"public_id": UID}]))
+    env.use(Pager([{"public_id": UID}], known=()))
     rc, out, _ = env.go("notes", "list", "deadbeef")
     assert rc == 2 and "no task id starts with deadbeef" in json.loads(out)["error"]["message"]
-    assert all(p.path.endswith("/tasks") for p in env.opener.paths())
+    assert [p.path.rsplit("/", 2)[-2:] for p in env.opener.paths()] == [["deadbeef", "notes"], ["proj", "tasks"]]
+
+
+def test_an_8_hex_key_wins_over_a_short_id(env):
+    """data-reviewer P1: the server resolves a key first, so an 8-hex KEY must never be read as another task's
+    short id."""
+    other = {"public_id": "deadbeef-0000-4000-8000-000000000009", "key": "X-9"}
+    mine = {"public_id": UID, "key": "deadbeef", "title": "mine"}
+    env.use(Pager([other, mine], task=mine))
+    rc, out, _ = env.go("task", "show", "deadbeef", "--json")
+    assert rc == 0 and json.loads(out)["task"]["public_id"] == UID
+    assert len(env.opener.reqs) == 1
+    env.use(Pager([other, mine], task=mine, notes=[{"body": "n"}]))
+    rc, out, _ = env.go("notes", "list", "deadbeef", "--json")
+    assert rc == 0 and json.loads(out)["notes"] == [{"body": "n"}] and len(env.opener.reqs) == 1
+
+
+def test_a_404_on_a_non_short_ref_is_not_retried(env):
+    env.use(Pager(_rows(3), known=()))
+    rc, out, _ = env.go("task", "show", "NOPE-1")
+    assert rc == 1 and json.loads(out)["error"]["status"] == 404 and len(env.opener.reqs) == 1
+
+
+def test_rows_repeated_across_pages_are_printed_once(env, monkeypatch):
+    monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
+    rows = _rows(3)
+    env.use(Pager([rows[0], rows[1], rows[1], rows[2]]))  # a row shifted back a page between requests
+    d = json.loads(env.go("task", "list", "--json")[1])
+    assert [t["key"] for t in d["tasks"]] == ["K-0", "K-1", "K-2"] and not d["truncated"]
+
+
+def test_missing_has_more_with_a_trimmed_page_follows_link(env, monkeypatch):
+    monkeypatch.setattr(rd, "PAGE_LIMIT", 3)
+    pages = iter([(_rows(2), {"Link": '<?limit=3&offset=2>; rel="next"'}), (_rows(4)[2:], {})])
+
+    def call(req, timeout=None):
+        page, hdr = next(pages)
+        return _R(200, json.dumps(page).encode(), hdr)
+    env.use(call)
+    d = json.loads(env.go("task", "list", "--json")[1])
+    assert d["count"] == 4 and not d["truncated"]
 
 
 def test_invalid_reference_is_usage(env):
@@ -285,6 +334,8 @@ def test_round_trip_list_pages_through_the_real_server(real, client, project, mo
     d = json.loads(out)
     assert rc == 0 and d["count"] == 6 and not d["truncated"]
     assert {t["public_id"] for t in made} <= {t["public_id"] for t in d["tasks"]}
+    once = client.get(f"/api/v1/projects/{project}/tasks?limit=1000").get_json()
+    assert [t["public_id"] for t in d["tasks"]] == [t["public_id"] for t in once]  # same order, no skip or repeat
     assert all("notes" not in t for t in d["tasks"])  # list rows omit notes/commits
 
 
@@ -315,7 +366,7 @@ def test_round_trip_show_and_notes_by_short_id(real, client, project):
 def test_short_id_missing_while_truncated_says_so(env, monkeypatch):
     monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
     monkeypatch.setattr(rd, "MAX_ROWS", 3)
-    env.use(Pager(_rows(10)))
+    env.use(Pager(_rows(10), known=()))
     rc, out, _ = env.go("task", "show", "deadbeef")
     assert rc == 2 and "in the first 3 tasks" in json.loads(out)["error"]["message"]
 
@@ -323,10 +374,11 @@ def test_short_id_missing_while_truncated_says_so(env, monkeypatch):
 def test_short_id_single_match_in_a_truncated_list_is_refused(env, monkeypatch):
     monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
     monkeypatch.setattr(rd, "MAX_ROWS", 3)
-    env.use(Pager(_rows(10), task={"public_id": "x"}))
+    env.use(Pager(_rows(10), known=()))
     rc, out, _ = env.go("task", "show", "00000001")
     assert rc == 2 and "not provably unique" in json.loads(out)["error"]["message"]
-    assert all(p.path.endswith("/tasks") for p in env.opener.paths())
+    assert env.opener.paths()[0].path.endswith("/tasks/00000001")
+    assert all(p.path.endswith("/tasks") for p in env.opener.paths()[1:])
 
 
 def test_has_more_header_case_and_value_are_tolerated(env, monkeypatch):
@@ -412,3 +464,12 @@ def test_round_trip_sprint_active(real, client, project):
     assert client.post(f"/api/v1/projects/{project}/sprints/S1/start").status_code == 200
     d = json.loads(real("task", "list", "--sprint", "active", "--json")[1])
     assert [t["public_id"] for t in d["tasks"]] == [a["public_id"]]
+
+
+def test_round_trip_an_8_hex_key_resolves_as_a_key(real, client, project):
+    mine = _mk(client, project, key="deadbeef", title="keyed")
+    other = _mk(client, project, title="other")
+    for ref in ("deadbeef", other["public_id"][:8]):
+        rc, out = real("task", "show", ref, "--json")
+        assert rc == 0, out
+    assert json.loads(real("task", "show", "deadbeef", "--json")[1])["task"]["public_id"] == mine["public_id"]
