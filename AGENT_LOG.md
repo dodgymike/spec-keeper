@@ -17127,3 +17127,79 @@ description and the `GET /sprints` description.
 reliability-reviewer — see the completion note for each verdict's sha. Tests: `tests/test_sprint_filters_api.py`
 (both backends): list vs single value, order independence, repeats, all five states == no filter, paging, 11 refused
 shapes (422), and the storage-level `InvalidInput`.
+
+## 2026-11-29 — deploy-coordinator: production wave 34 — `main` @ `d6748e9` → API Lambda + 412-share alarms
+
+**Authorisation.** The operator ("deploy once the queue is merged"), relayed by the orchestrator once the integrator
+had finished the queue. Pinned to `d6748e9dffdf78766ef3e08e78449c5c7b18dbf2`, built from the detached worktree
+`/mnt/sdb4/claude-tmp/deploy-w34-d6748e9`. Scope: `-target=aws_cloudwatch_log_metric_filter.etag
+-target=aws_cloudwatch_metric_alarm.etag_412_share -target=aws_lambda_function.app`. The reaper and
+`aws_cognito_user_group.agents` stay excluded. No reconcile or backfill script was run, and Cloudflare and Cognito users
+were not touched.
+
+**What shipped (`c14011c..d6748e9`).** 9e44bf07 claim-by-id, `POST /projects/{slug}/tasks/{ident}/claim` (merge
+`9dbdf5f`; `app/services.py`, `app/storage/**`, `app/blueprints/tasks.py`, `app/schemas.py`, `app/__init__.py`), plus
+the CCPLUGIN-77 docstring/description text (`app/blueprints/sprints.py`, `app/schemas.py`). f62c125e's 412-share alarms
+(`infra/terraform/etag_alarms.tf`, merged `d5b20bb`, never applied until now). a231c570 (`lock_alarms.tf` whitespace)
+plans as no change. Plugin, docs and agent-definition changes ship to agents, not Lambda. 9b8b8f02 (threshold change)
+did not land, so both alarms are at the original 0.75.
+
+**Pre-checks.** `git diff c14011c..d6748e9` is empty for `ui/`, `migrations/`, the requirements files, `scripts/`,
+`wsgi*.py`, `app/models.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`. No data shape change, so there is no
+DynamoDB migration step. `GET /locks` was empty before acquiring. Wave 33 completed cleanly, so there were no failed-wave
+notes to read.
+
+**Pre-state.** API `nxvJc9csBLETvm5Iqvcjb57RvnGNwd/cI1ixwa1FbTc=` (wave 32, modified 2026-11-28 16:24:11Z). SPA
+`index-CqljLG4_.js` + `index-BhXcQRw7.css` (wave 33). OpenAPI 110 paths.
+
+**Build.** `scripts/build_lambda.sh` (under `memcap`) gave `nSL10Mo4L52WWBvGeaDlI/K4XFOqrdtWTtb2BX0R2H8=`
+(32,773,326 bytes). A second build into a separate `BUILD_DIR` was byte-identical (`cmp`). The zip's `app/` is identical
+to the pinned tree, and the only `plugins/` entry is `redact.py`.
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `7 to add, 2 to change, 0 to destroy`. That is the 4
+  `aws_cloudwatch_log_metric_filter.etag[...]` (`folders_2xx`, `folders_412`, `tasks_2xx`, `tasks_412`), the 2
+  `aws_cloudwatch_metric_alarm.etag_412_share[...]` (`project_folders`, `task_mutations`, threshold 0.75), the app
+  `source_code_hash` (`nxvJc9cs…` → `nSL10Mo4…`, plus the cosmetic `filename`, with no environment change), and the
+  standing exclusions (reaper `DISABLED -> ENABLED`, `agents` create). Nothing beyond it.
+- **Targeted plan** `6 to add, 1 to change, 0 to destroy`, saved with `-out` outside the repo and applied from that file
+  (21:44:44Z–21:45:30Z): `Apply complete! Resources: 6 added, 1 changed, 0 destroyed.` The plan file was deleted.
+- **Hash reconcile:** the API read back as `nSL10Mo4…`, 32,773,326 bytes, `Active`/`Successful` (modified
+  21:45:22Z), which equals the local zip, so no `update-function-code` was needed. No other Lambda's source changed.
+- **Alarms:** `spec-server-dev-etag-412-project-folders` and `spec-server-dev-etag-412-task-mutations`, threshold 0.75,
+  actions enabled, `INSUFFICIENT_DATA` at creation. The 4 metric filters are on `/aws/apigateway/spec-server-dev-api`.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. Everything in this wave is clean.
+
+**SPA: skipped.** `ui/` is unchanged since `c14011c`. A rebuild (`npm ci`, `npm run build`, `.env.production` copied from
+the main checkout) produced `index-CqljLG4_.js` md5 `f570f791…` and `index.html` md5 `40a6e5ac…`, byte-identical to what
+`spec.elasticninja.com` serves. No S3 write and no invalidation.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`).** `/readyz` **200**. `/openapi.json` **200**, valid JSON,
+**111** paths (was 110). `/api/v1/projects` with no token **401**, with an agent token **200**. No 5xx.
+
+**Claim-by-id.** `/api/v1/projects/{slug}/tasks/{ident}/claim` is in `/openapi.json` with `post`. An unauthenticated
+`POST` returns **401**.
+
+**e8d393d8 (CORS expose-headers).** `GET /api/v1/projects/spec-server/tasks?limit=2` with `Origin:
+https://spec.elasticninja.com` returns `access-control-allow-origin: https://spec.elasticninja.com`, `vary: origin` and
+`access-control-expose-headers: etag,link,x-has-more,x-total-count`, both on the no-token 401 and on the authenticated
+200. The 200 also carried `x-has-more: true` and a `link` `rel="next"`. Left for spec-keeper to close.
+
+**CloudWatch** since 21:45Z: **0** `[ERROR]`, `Traceback` and `Task timed out` lines on the API Lambda. The API Gateway
+access log shows only 200/201/204. The only ALARMs in the account are the unrelated `birdup-*` ones.
+
+**Rollback, if needed.** `update-function-code` with a wave 32/33 build (`nxvJc9cs…`, i.e. `main` @ `c14011c`). No
+data shape changed. To drop the alarms, run a targeted destroy of the two `etag` resource sets. They hold no data.
+
+**Data.** No production data was written. The only mutations were the targeted apply and the lease calls. The copied
+`backend.hcl`/`terraform.tfvars`, `.terraform/`, `ui/.env.production`, the plan file and the plan/apply logs (all
+containing the account id) were deleted after use.
+
+**Lease.** `deploy:prod` **fence 58**. Acquired at 21:39:43Z with TTL 1800, heartbeat under `setsid` with a hard
+`timeout`. Released after this record.
+
+**Credential deviation (as in previous waves).** There is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open.** e8d393d8 is verified but not yet closed (spec-keeper). The wave 29–33 items are unchanged.
