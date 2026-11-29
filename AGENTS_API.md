@@ -1551,12 +1551,14 @@ curl -s -H 'Content-Type: application/json' \
     "proof_cmd":"pytest -k preview_cache",
     "tags":["needs-approval"],
     "client_id":"<uuid>",         // optional override; any value needs billing (see "Clients")
-    "sprint":"S12"                // the active sprint's key, or "backlog" (SPRINT-5)
+    "sprint":"S12"                // the delivered milestone's sprint, or "backlog" if unplanned (SPRINT-5)
   }'
 ```
 
-**Always send `sprint`** (the active iteration's key from `GET .../sprints?state=active&kind=iteration`, or
-`"backlog"` when that is empty; plain `?state=active` also lists the always-active backlog sprint, first)
+**Always send `sprint`**: the sprint of the milestone the task delivers, namely the active iteration's key from
+`GET .../sprints?state=active&kind=iteration` when it targets that milestone, otherwise that milestone's planned sprint
+(`GET .../sprints?milestone=<key>&state=planned`); `"backlog"` only for genuinely unplanned work (plain
+`?state=active` also lists the always-active backlog sprint, first)
 and read `advisories` in the response: `sprint_missing` means the task went in without one; a 422 with
 `code: "sprint_required"` means the project enforces it, so add the sprint and retry once (both below).
 The deployed server accepts `sprint` only after the sprint deploy, **wave 28**; an older server rejects
@@ -1576,8 +1578,8 @@ Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint;
 **`sprint_missing` (SPRINT-12).** When the project's `effective_sprint_policy` is `advisory`, a create (or a later
 `PATCH`) that leaves an open task without a sprint still succeeds (201/200) but carries
 `"advisories": [{"code": "sprint_missing", "field": "sprint", "phase": "advisory", "enforce_after": "<date>|null", ...}]`
-and `X-Spec-Advisory: sprint_missing`. Fix it by sending `"sprint"` (the active sprint's key, or `"backlog"` for
-"nobody has scheduled this"). A task whose sprint is closed or cancelled counts as having none, so its next PATCH is
+and `X-Spec-Advisory: sprint_missing`. Fix it by sending `"sprint"` (the delivered milestone's sprint, or `"backlog"` only for
+genuinely unplanned work). A task whose sprint is closed or cancelled counts as having none, so its next PATCH is
 told to move it. Terminal tasks, claim-next, renew, release, complete, `/status` and imports never carry it. The same
 code is on `POST /epics` and `PATCH /epics/{key}` for an epic that is in no open sprint and still has open work (or no
 tasks yet); add it with `POST .../epics/{key}/sprints`. With the policy `off` (the default) nothing is checked. On
@@ -1594,7 +1596,7 @@ the request). The task case is decided from the task as written. Imports do not 
 (`POST /tasks`, `PATCH /tasks/{id}`, `POST /epics`, `PATCH /epics/{key}`) are refused instead of warned, with **422**
 `{"code": "sprint_required", "status": "Unprocessable Entity", "field": "sprint", "message": "..."}` and nothing
 written. `code` is a STRING here, unlike the integer `code` of a marshmallow 422: branch on `code == "sprint_required"`,
-add a sprint (the active sprint's key, or `"backlog"`) and retry once. It is returned when the write would leave an
+add a sprint (the delivered milestone's sprint, or `"backlog"` only if genuinely unplanned) and retry once. It is returned when the write would leave an
 OPEN task (not `done`/`superseded`/`cancelled`) or open epic (one with a non-terminal task, or no tasks) in no open
 sprint, namely:
 - task create without `sprint`, or with `"sprint": null`; task PATCH with `"sprint": null`; a task PATCH that leaves the

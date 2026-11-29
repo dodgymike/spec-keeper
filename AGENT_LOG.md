@@ -16623,3 +16623,11 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Still open:** the wave 29/30/31 items are unchanged (the two reconcile runs, `scripts/backfill_client_markers.py`, the
 `spec-agents` rollout 9e76b046, the reaper decision, the wave 24 items, CCPLUGIN-44..53). The manual dashboard check is
 now possible on the live stack: move a project into a folder, reload, and confirm it stays filed.
+
+## CCPLUGIN-74 (f0d062d0) — sprint-placement wording aligned with the planning cadence (feature-runner, 2026-11-29)
+
+- Restated: make `.claude/agents/backlog-triage.md` and `AGENTS_API.md` say what CLAUDE.md step 7 and spec-keeper.md already say since CCPLUGIN-73: place a task in the sprint of the milestone it delivers (active iteration if it targets that milestone, else that milestone's planned sprint via `GET .../sprints?milestone=<key>&state=planned`); `backlog` only if genuinely unplanned.
+- Edited in place: `backlog-triage.md` "Dispatching a task by id is not claiming it" bullet; `AGENTS_API.md` create-task curl `sprint` comment, the "**Always send `sprint`**" paragraph, the `sprint_missing (SPRINT-12)` fix sentence, and the `sprint_required (SPRINT-14)` retry sentence. The `sprint_active_exists` 409 line (still says "the active sprint's key") is not placement guidance and is unchanged.
+- Consumer surface: `AGENTS_API.md` → existing "Always send `sprint`" paragraph under the create-task recipe, line now reads "the sprint of the milestone the task delivers ... `"backlog"` only for genuinely unplanned work"; workflow rule also in `.claude/agents/backlog-triage.md` (the agent that executes it).
+- Tier T1 (floor: `.claude/agents/**`); gates reviewer + security. test-engineer/documentation/data-reviewer/reliability-reviewer not required at T1 (no route/param/field/code change). Optional CLAUDE.md "Every Friday" If-Match bullet from the task text deliberately NOT done: CLAUDE.md is not union-merged and was out of this run's brief.
+- Tests: none run, prose only; proof `grep -n "active sprint's key, or" AGENTS_API.md .claude/agents/backlog-triage.md` → no hits.
