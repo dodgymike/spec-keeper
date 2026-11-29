@@ -17012,3 +17012,71 @@ Docs/workflow-rule change, no code. **Consumer surfaces** (file, pre-existing se
 - `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, "Rules" (before "Friday rollover."): "**Every 3rd sprint is a maintenance sprint.**"
 - `plugins/spec-keeper/README.md`, "The planning cadence the plugin supports": "Every 3rd sprint reserves at least 1/3 of its tasks for refactoring, tech debt, bugs and docs ...".
 Open: non-numeric sprint keys and milestone-progress counting (3ed0f734); tag reliability waits on d0aacd6f.
+
+## 2026-11-29 — feature-runner: CCPLUGIN-80 (6246e554) `speckeeper task create` (S2, P1)
+
+**Task.** A plugin CLI verb that files a task and prints its id and key as JSON. It sends an Idempotency-Key with
+exit-7 maybe-applied semantics, handles 422 `sprint_required` and `advisories`, and refuses the plugin's secret
+files as `--body-file`.
+
+**Claim.** PATCH `owner`+`status=in_progress` with If-Match, approved by the user for dispatched tasks. Claim-by-id
+is merged but not yet deployed.
+
+**Branch.** `agent/ccplugin-80-task-create`, rebased onto main d6748e9. The commits are 7641bba (feature), c220410
+(gate fixes) and e7882ad (create 503 is maybe_applied), plus this log commit.
+
+**Tier.** Estimated and measured T2: a new CLI verb and flags, and no `app/**`. It escalated to T3 when the
+documentation gate returned CHANGES-REQUESTED on a code branch.
+- Surprise (1): create takes a sprint key or `backlog`, not `active` (`app/schemas.py` `_sprint_ref`), so the CLI
+  resolves `active` itself.
+- Confirmed: create does not honour Idempotency-Key (server task 6183a460). A note on the task records the
+  dependency.
+
+**Gates.** Pre-rebase sha, with the rebased twin in brackets.
+- On 6c87c16 (7641bba): reviewer APPROVED, security APPROVED, test-engineer APPROVED, documentation
+  CHANGES-REQUESTED.
+- On 5dad047 (c220410): documentation re-verify APPROVED, reviewer APPROVED, security APPROVED,
+  reliability-reviewer CHANGES-REQUESTED. Its P1: on DynamoDB a 503 can follow a committed create.
+- On e7882ad: reliability re-verify APPROVED, reviewer APPROVED, security APPROVED.
+
+**Skipped gates.**
+- data-reviewer, skipped: the T3 escalation came from a docs-only CHANGES-REQUESTED, and the diff has no storage,
+  schema, migration or server-side data path. It touches only `plugins/spec-keeper/**`, tests and docs, and every
+  reliability-relevant server path was traced by reliability-reviewer.
+- test-engineer was not re-spawned after 6c87c16, for two reasons. Its two proposed tests were adopted verbatim.
+  Later test changes were reviewed by reviewer and reliability-reviewer, who re-ran the narrow slices.
+
+**Process slip.** The pre-flight on the e7882ad commit reported STALE, and the commit ran anyway because the
+command was not chained on its exit code. It was rebased onto main before any gate saw it. `git range-diff` showed
+the patches unchanged, and the pre-flight was re-run and gave 0.
+
+**Tests.** `memcap -m 4G -t 30m python -m pytest -q tests/plugin` with TEST_BACKENDS=postgres,dynamodb, on a
+private Postgres on :55880 and DynamoDB Local on :8880. 47 dynamodb params were collected.
+- e7882ad: `2627 passed, 45 warnings`.
+- 6c87c16: one run gave `1 failed, 2622 passed`. The failure was
+  `test_metrics_hooks.py::test_every_body_is_accepted_by_the_ingestion_route[dynamodb]`, which passes in isolation
+  on this tree and on main. A re-run gave `2623 passed`.
+
+**Merge probe.** `git merge-tree` is clean against agent/ccplugin-60-import-export, agent/ccplugin-64-whoami-verify
+and agent/ccplugin-63-pin-origin. `cmd_task.py` is byte-identical to CCPLUGIN-81's uncommitted copy, and that
+branch's cli.py hunk is in `main()`.
+
+**Consumer surface.**
+- `plugins/spec-keeper/README.md`, under the existing "### The `speckeeper` CLI":
+  - the usage line `speckeeper [--agent SLUG] task create --title T --body-file F|- ...`;
+  - the paragraph "`task create` files a task ...", which replaces "The CLI has no task-create verb yet".
+- `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, under the existing rule "Always set a sprint when you create a
+  task": the lines "From the plugin CLI, file a task ... `speckeeper task create ... --sprint KEY`".
+
+**Follow-ups for spec-keeper to file. Not filed here, because spec-keeper owns task state.**
+1. P2: the stdin-redirect secret refusal on main's older `--*-file` verbs (security P2-1). CCPLUGIN-60 closes it.
+2. P2: server TaskIn has no length bounds on `tags`, `component` or `created_by` (security P2-3).
+3. P1: TasksCollection.post re-reads after the commit, so a committed create can return 404 or 503 on DynamoDB.
+   Return the DTO from the write, or use a consistent read. This is a parity gap.
+4. P2: DynamoDB create_task should send a ClientRequestToken, so an SDK resend is not a 409 or 503 after the commit.
+5. Raise 6183a460's priority. Once it lands, switch the CLI hint to "re-send with the printed key".
+6. P3: shape-check the other echoed view fields (`key`, `epic_key`, `status`).
+7. P3: the README's generic exit-code list should note the create-503 exception. The api.py:133 comment "503 is
+   nothing written" is stale for the other verbs too.
+8. P3: refresh the cli.py module-docstring usage list after the parallel branches merge.
+9. P3: add a test for a 422 followed by a 503 on the second POST.
