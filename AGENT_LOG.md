@@ -16782,3 +16782,18 @@ planned sprint is created BEFORE the retarget PATCH (server then refuses its clo
 the re-plan task-note write is bounded to 3 attempts with back-off, then report and do not close. Line ranges now:
 spec-keeper.md Friday rollover bullet :54-111, cross-milestone sub-bullet :85-108, missed-Friday bullet :112-119;
 CLAUDE.md Every Friday bullet :162-169.
+
+Third fix round (reviewer P2, security P3, reliability minors): the emptied-milestone fates are now only "close it now" or
+"keep it open" (a date slip alone left it with nothing open, so the Friday close step would close it against the user's
+choice); keeping it open means a new planned sprint, with `start_date`/`end_date` stated in the proposal, created before
+the retarget PATCH; "Right after the last re-plan write succeeds"; a missing re-plan note is written by the next
+dispatch from the caller's report before closing; a re-proposal that now closes the milestone cancels the leftover
+planned sprint first. DECISIONS 2026-11-29 CCPLUGIN-76 names the fate and the 3-attempt note bound. Line ranges now:
+spec-keeper.md Friday rollover bullet :54-114, cross-milestone sub-bullet :85-111, missed-Friday bullet :115-122;
+CLAUDE.md Every Friday bullet :162-170.
+
+Aligned the close re-send `If-Match` rule and the null-target / `sprint_not_open` handling in spec-keeper.md with the
+CCPLUGIN-67 v2 plugin text (bb1dda29), verified against `app/storage/sprint_close.py` `_decide` (`check_version` runs
+only while `active`; a `closing` resume ignores it; `carry_over_to` null is a 422, so omit the field). A `closing`
+sprint with no same-milestone target is reported stuck, never left active. Line ranges now: spec-keeper.md Friday
+rollover bullet :54-124, cross-milestone sub-bullet :94-121, missed-Friday bullet :125-132; CLAUDE.md unchanged.

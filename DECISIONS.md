@@ -6758,7 +6758,8 @@ project. Existing settings migrate so nothing visible changes.
   to the feature-runner by the coordinator; resolves follow-up e54cdd72): keep the CCPLUGIN-73 rule. spec-keeper may
   re-plan across milestones (retarget the planned sprint, or slip the `due_date`) once the user confirms, leaving a
   task note saying why. What CCPLUGIN-76 adds around it: the confirmation must come from the user via the
-  orchestrating session, name the specific re-plan, and be quoted in the task note; without it the sprint stays active
+  orchestrating session, name the specific re-plan, and be quoted in the task note; a milestone a retarget empties is closed now or kept open with a planned sprint created
+  before the retarget; the re-plan note write is bounded to 3 attempts; without it the sprint stays active
   and the rollover is reported blocked; the due-date planning guard yields only to such a confirmed re-plan.
 - **Known residual risk.** The gates (reviewer round 2 N1, security round 2 P1) found that spec-keeper only ever
   receives the confirmation as its caller's message, so it cannot verify it came from the user; a caller that
