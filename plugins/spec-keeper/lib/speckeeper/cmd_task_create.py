@@ -15,7 +15,8 @@
   so a create whose answer was lost (exit 7, ``maybe_applied``) must be checked with ``speckeeper task list`` (or
   ``GET .../tasks``) before it is re-sent; re-sending, even with ``--idempotency-key``, can create a duplicate until
   6183a460 is deployed.
-* A 2xx without a task in it is also exit 7 (``maybe_applied``): the task was probably created.
+* A 2xx without a task in it, and a 503 from the create itself, are also exit 7 (``maybe_applied``): on DynamoDB a
+  503 can follow the committed write. A 503 from the ``GET /sprints`` lookup stays exit 6 (nothing was sent to create).
 * Output: one JSON object, ``{"created": {...}, "idempotency_key": ...}``. No binder nonce: a create claims nothing.
 """
 from __future__ import annotations
@@ -89,10 +90,15 @@ def _post(c, body: dict, key: str):
     try:
         return c.request("POST", "/tasks", body, {"Idempotency-Key": key})[1]
     except api.ApiError as e:
-        e.idempotency_key = key  # printed with the error line
-        if e.code == "maybe_applied":
+        if e.status == 503 and not e.waf:
+            # Not "nothing written" for a create: on DynamoDB a 503 can follow the committed write (the post-commit
+            # re-read, or an SDK resend that was then throttled; reliability gate). Status 0, so cli.run exits 7.
+            e = api.ApiError(0, "maybe_applied", "the server answered 503 to the create; it may have been applied"
+                             + NOT_IDEMPOTENT, e.retry_after)
+        elif e.code == "maybe_applied":
             e.message = (e.message + NOT_IDEMPOTENT)[:600]
-        raise
+        e.idempotency_key = key  # printed with the error line
+        raise e from None
 
 
 def run(args, cfg, c) -> int:

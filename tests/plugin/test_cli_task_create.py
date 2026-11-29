@@ -231,7 +231,7 @@ def test_a_lost_answer_exits_7_with_the_key_and_the_check_hint(fake_cli, tmp_pat
     assert {k.lower(): v for k, v in sent[0].header_items()}["idempotency-key"] == "fixed-key-123"
 
 
-@pytest.mark.parametrize("status,rc", [(500, 7), (502, 7), (503, 6), (409, 4), (404, 1), (422, 1)])
+@pytest.mark.parametrize("status,rc", [(500, 7), (502, 7), (503, 7), (409, 4), (404, 1), (422, 1)])
 def test_error_statuses_are_never_retried(fake_cli, tmp_path, status, rc):
     sent = []
 
@@ -308,3 +308,16 @@ def test_a_server_sprint_key_that_is_not_key_shaped_is_never_used(fake_cli, tmp_
     fake_cli.use(op)
     rc, _, err = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path), "--sprint", "active")
     assert rc == 2 and "active iteration" in err and all(r.get_method() == "GET" for r in sent)
+
+
+def test_a_503_on_create_is_maybe_applied_but_on_the_sprint_lookup_is_exit_6(fake_cli, tmp_path):
+    def err503(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 503, "x", {"Content-Type": "application/json",
+                                                              "Retry-After": "5"}, io.BytesIO(b"{}"))
+    fake_cli.use(err503)
+    rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path))
+    e = json.loads(out)["error"]
+    assert rc == 7 and e["code"] == "maybe_applied" and "503" in e["message"] and "task list" in e["message"]
+    assert e["retry_after"] == "5"
+    rc, out, _ = fake_cli("task", "create", "--title", "t", "--body-file", _body(tmp_path), "--sprint", "active")
+    assert rc == 6 and json.loads(out)["error"]["status"] == 503  # the GET: nothing was sent to create
