@@ -40,6 +40,24 @@ plugins/spec-keeper/
     hooks. Git stores the file as 0644; under the usual umask 002 it checks out 0664 in a 0775 `.claude`, which the
     loader accepts because the group is your own primary group (a group-writable file of another group, or any
     world-writable one, is refused).
+  - **The planning cadence the plugin supports** applies to a project that plans in Friday-to-Thursday iterations (it
+    has an active or planned `kind: iteration` sprint) or whose instructions adopt it. The Spec Server is the single
+    record of work (a task before the work starts). Milestones are verifiable outcomes with a `due_date`; sprints are
+    one-week iterations, one open milestone each, with the next one or two kept `planned`. The first session or agent
+    on or after a Friday closes the old sprint with `carry_over_to`, starts the next, and closes finished milestones;
+    a session start also catches up any missed Friday, finishing first a `closing` iteration (a close that answered
+    202 is re-sent, with the recorded `carry_over_to` (null: no body; a 422 then needs a same-milestone planned
+    sprint, else report blocked) and the first close's `If-Match`, until 200 before the next sprint starts; a 503 or
+    timeout is retried about 3 times, then reported as stuck `closing`).
+    If the project names a backlog-owner agent (here spec-keeper) that agent rolls over under its own definition
+    (here it re-plans explicitly and reports; CLAUDE.md "Planning cadence"), and a read-only agent never does.
+    The generic roller names every sprint or milestone closed or started and every retarget or slip in its reply.
+    For it, a cross-milestone carry-over (another milestone's sprint or `backlog`) is proposed to the user as a
+    re-plan and applied only on their confirmation; with no interactive user,
+    or if declined, it does not close the sprint, leaves it active and reports the rollover as blocked
+    (once; a blocked rollover ends the catch-up). "Today" is the UTC date unless the project states a timezone.
+    With no such sprint and no instruction, report instead. The detail is in the skill's Rules
+    (`skills/spec-keeper/SKILL.md`); the origin is this repository's `CLAUDE.md`.
 - **Hooks** are thin: each one runs `speckeeper hook <Event>`, and the logic is in `lib/speckeeper/hooks.py`.
   The hard rules from CC_PLUGIN_DEEPDIVE §4.5 are enforced and tested in `tests/plugin/test_hooks_contract.py`:
   - **H-1:** exit 0 on every path, including no `python3`, bad stdin, an exception or the deadline. The planned
@@ -522,8 +540,14 @@ land is returned instead of a second task. `claim-next --sprint` sends the SPRIN
 `backlog`, `active` or `none`; AGENTS_API.md → "Claim exactly one task"); it is omitted when not given, and only a
 server deployed in wave 28 or later accepts it (an older one answers 422). Tasks a SPEC.md import creates
 are in no sprint (or `backlog`), so `--sprint active` answers 204 for them until they are moved into the active
-sprint (AGENTS_API.md → "Claim exactly one task"). The CLI has no task-create verb yet, so
-set `sprint` on a create with an authenticated client. The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
+sprint (AGENTS_API.md → "Claim exactly one task"). Which of the two depends on the project's
+`effective_sprint_policy`: with `off` the open tasks of a SPEC.md import land in no sprint, otherwise in `backlog`
+(a re-send also moves existing open tasks it lists that have no sprint or a closed or cancelled one there, and
+bumps their `version`), so move each one to its milestone's sprint afterwards; the JSON import carries each task's
+sprint (AGENTS_API.md, "Import a repo's SPEC.md" and "Full-fidelity JSON export"). The CLI has no task-create verb
+yet, so set `sprint` on a create with an authenticated client. It has no milestone or sprint verbs either (so no
+rollover verb), so the Friday rollover is made with an authenticated client.
+The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 
 - **The agent slug is always sent** on every task mutation, `release` and `block` (a status change) included: an
