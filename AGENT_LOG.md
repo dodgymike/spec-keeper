@@ -16690,3 +16690,16 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+
+## 2026-11-29 — feature-runner: a231c570 terraform fmt drift in infra/terraform/lock_alarms.tf
+
+**Change.** Whitespace only: `alarm_name  =` → `alarm_name =` in `aws_cloudwatch_metric_alarm.lock_anomalies`
+(`infra/terraform/lock_alarms.tf:112`). `terraform fmt -check -recursive infra/terraform` exited 3 before and exits 0
+after; `git diff -w` is empty.
+
+**Tier.** Floor T1 (`infra/**`), measured T1, 0 surprises, no invariants touched. Gates: reviewer, security, plus
+aws-infra for a read-only targeted plan of the lock-alarm resources (expect no changes). test-engineer, documentation,
+data-reviewer and reliability-reviewer are not required at T1. No pytest slice applies to an fmt-only infra change.
+
+**Consumer surface.** None. A formatting-only change alters no resource, route, parameter, env var or runbook, so no
+consumer-facing doc changes.
