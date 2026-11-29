@@ -882,6 +882,11 @@ the caller posts them.
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
+The `public_id` may be spelled any way PostgreSQL's `uuid` type accepts, with the same result on both
+backends (6c9fbe42): upper or mixed case, no hyphens, wrapped in `{...}`, or a hyphen after any group
+of 4 hex digits. All of these name the same task, and responses always carry the canonical lowercase
+form. A spelling Postgres rejects, such as `urn:uuid:<id>`, a misplaced hyphen or surrounding
+whitespace, is a **404**, like an unknown id. The human key is matched first and exactly.
 
 **Release** (`POST .../release`, body `{"reset_to": "todo"}` by default) clears the owner and lease and sets the
 status you give it. `reset_to` must be an **open** status — `todo`, `in_progress`, `blocked` or `deferred`; `done`,

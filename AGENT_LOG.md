@@ -17203,3 +17203,18 @@ containing the account id) were deleted after use.
 default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
 
 **Still open.** e8d393d8 is verified but not yet closed (spec-keeper). The wave 29–33 items are unchanged.
+## 2026-11-29 — 6c9fbe42: DynamoDB resolves every task-id spelling Postgres resolves (feature-runner)
+**Re-plan.** Moved S2 -> S1 by spec-keeper (If-Match v1). The user confirmed this in the orchestrating session ("Move to S1 (Recommended)"), and a task note records it. The task was claimed by id as `feature-runner`.
+
+**Change (T3, `app/storage/**`).**
+- New `app/storage/keys.py:canonical_uuid`: PostgreSQL's `uuid_in` grammar, which is optional braces, a hyphen allowed after any 4-hex group, and ASCII hex only. It returns the canonical lowercase form, or None.
+- DynamoDB `_get_task_base`: after the key lookup it does a GetItem on the canonical form, then on the verbatim ident. The verbatim read keeps legacy items imported with a non-canonical id reachable.
+- Postgres `_get_task`: uses the same helper instead of `uuid.UUID`, which accepts a superset. `urn:uuid:`, a misplaced hyphen and a lone `{` now 404 cleanly instead of reaching the UUID cast.
+
+**Surprise (counted by feature-runner).** The brief said to fix DynamoDB only. Postgres also had to change, because its Python gate admitted spellings that its own cast rejects. Without that change the two backends would not return the same result for the same input.
+
+**Lookup paths checked.** Every caller-supplied task id on DynamoDB goes through `_get_task_base` (28 callers). These paths are canonical-only on both backends by design and are unchanged: rates `scope_id`, agent-run `task_id`, status intervals, sprint state and timers.
+
+**Tests.** New `tests/test_task_uuid_resolution.py` runs on both backends. It covers the good and bad spellings, PATCH with If-Match (200 and 412) and a note POST by a non-canonical id. A Postgres-only test checks `canonical_uuid` against `CAST(:s AS uuid)` for 26 strings.
+
+**Consumer surface.** `AGENTS_API.md`, existing section "## The workflow → API mapping", under the line "`{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.". The added text begins: "The `public_id` may be spelled any way PostgreSQL's `uuid` type accepts, with the same result on both backends (6c9fbe42) ...".

@@ -3191,7 +3191,15 @@ class DynamoBackend:
             base = self._get(K.pk(slug), K.task_sk(pubid), consistent=consistent)
             if base is not None:
                 return base
-        base = self._get(K.pk(slug), K.task_sk(ident), consistent=consistent)
+        # Postgres casts ident to uuid, so any spelling its uuid_in accepts names
+        # the task; try the canonical form first, then the verbatim ident (LEGACY
+        # items imported with a non-canonical public_id stay reachable).
+        canon = K.canonical_uuid(ident)
+        base = None
+        if canon is not None:
+            base = self._get(K.pk(slug), K.task_sk(canon), consistent=consistent)
+        if base is None and canon != ident:
+            base = self._get(K.pk(slug), K.task_sk(ident), consistent=consistent)
         if base is None:
             raise NotFound(f"Task '{ident}' not found.")
         return base

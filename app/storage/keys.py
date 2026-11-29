@@ -126,6 +126,41 @@ def epic_note_sk(key: str, ts: str, uid: str) -> str:
     return f"EPIC#{key}#NOTE#{ts}#{uid}"
 
 
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def canonical_uuid(value) -> str | None:
+    """The canonical lowercase hyphenated form of ``value`` under PostgreSQL's
+    ``uuid_in`` grammar (utils/adt/uuid.c ``string_to_uuid``), or ``None`` when
+    Postgres would reject it. Not ``uuid.UUID``: Python accepts a superset
+    (``urn:uuid:``, a hyphen at any position) that Postgres refuses, so the two
+    backends would disagree on what names a task. Grammar: optional ``{``; 16
+    hex pairs, each odd-indexed pair (except the last) optionally followed by one
+    ``-``; a closing ``}`` iff opened; then end of string. ASCII hex only."""
+    if not isinstance(value, str):
+        return None
+    i, n = 0, len(value)
+    braces = n > 0 and value[0] == "{"
+    if braces:
+        i = 1
+    digits = []
+    for byte in range(16):
+        if i + 2 > n or value[i] not in _HEX or value[i + 1] not in _HEX:
+            return None
+        digits.append(value[i:i + 2])
+        i += 2
+        if byte % 2 == 1 and byte < 15 and i < n and value[i] == "-":
+            i += 1
+    if braces:
+        if i >= n or value[i] != "}":
+            return None
+        i += 1
+    if i != n:
+        return None
+    h = "".join(digits).lower()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
 def task_sk(pubid: str) -> str:
     return f"TASK#{pubid}"
 
