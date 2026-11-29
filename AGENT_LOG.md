@@ -17012,3 +17012,46 @@ Docs/workflow-rule change, no code. **Consumer surfaces** (file, pre-existing se
 - `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, "Rules" (before "Friday rollover."): "**Every 3rd sprint is a maintenance sprint.**"
 - `plugins/spec-keeper/README.md`, "The planning cadence the plugin supports": "Every 3rd sprint reserves at least 1/3 of its tasks for refactoring, tech debt, bugs and docs ...".
 Open: non-numeric sprint keys and milestone-progress counting (3ed0f734); tag reliability waits on d0aacd6f.
+## 2026-11-29 — feature-runner: ff17a4e8 agent-run summary accepts the list's task/epic/agent/model filters
+
+**Change.** `GET /projects/{slug}/agent-runs/summary` takes `task`, `epic`, `agent`, `model`, with the same names,
+validators and meaning as the list (`_RunFilterQuery` in `app/schemas.py`, inherited by `AgentRunQuery` and
+`AgentRunSummaryQuery`). `app/telemetry.py:summarise` takes a `RunFilter`. `task` is pushed to
+`iter_agent_runs(task_id=...)`, so it narrows the 5,000-run bound and the precount. `agent`/`model`/`epic` are applied after
+the read through the list's `_accepts`, so they never lift the bound. An unknown epic is an empty 200 before any count, as on
+the list. A chosen run counts whole. `runs_read` stays the count of runs read, taken before those three filters. Auth is
+unchanged: the reader gate is the blueprint `before_request`. No storage file changed, on either backend.
+
+**Tier.** Floor T2 (new request params). Measured **T3** by escalator: `app/telemetry.py` was not named in the brief.
+Surprises: 1. The brief placed the work in the agent-runs storage code, but both adapters already supported
+`task_id` + `precount`. Gates on c94b947, all APPROVED: reviewer, security, data-reviewer, reliability-reviewer,
+test-engineer, documentation. Round-1 P2s were the unknown-epic exception missing from the "422 whatever the filter"
+wording, and test gaps. They were fixed in d6dc44b with no behaviour change: the app/ change there is two strings. The
+whole delta (strings + tests) is T1. On d6dc44b, reviewer, security and test-engineer re-verified and APPROVED (test-engineer
+ran mutants on both backends). data-reviewer, reliability-reviewer and documentation were not re-spawned on d6dc44b,
+because reviewer confirmed the delta contains no executing code. Their c94b947 verdicts cover the behaviour. Ask them again
+if the integrator wants verdicts at the head sha.
+
+**Tests.** Narrow slice (`tests/test_telemetry_summary.py tests/test_agent_runs_read.py`, `TEST_BACKENDS=postgres,dynamodb`,
+own Postgres :55941 / DynamoDB Local :8941): 164 passed, 2 skipped on d6dc44b. Full suite under `memcap -m 6G -t 150m`, on
+d6dc44b: 8548 passed, 467 skipped. On the rebased head 8a0f5b4: `3 failed, 8621 passed, 473 skipped`. The 3 failures are
+`tests/plugin/test_metrics_hooks.py` (`test_a_still_writing_tail_that_writes_during_the_parse_is_planned_once`,
+`test_an_unattributed_stretch_of_a_dead_tail_is_aborted_at_session_end`,
+`test_a_dead_tail_stretch_is_aborted_at_session_end_after_later_tasks`). That file then passed 115/115 alone on 8a0f5b4 and on
+a copy of main, so this is a load flake in a file this change does not touch. Collect-only `grep -c dynamodb` = 2891.
+
+**Rebase.** main moved 21 commits during the d6dc44b suite run and the pre-flight refused, so I rebased:
+c94b947→3acfef7 and d6dc44b→8a0f5b4, `git range-diff` `=` for both. reviewer APPROVED 8a0f5b4: patch-identical, no
+semantic interaction with main's new commits, pre-flight 0.
+main then moved 2 more commits (CCPLUGIN-79, prose and prompt files only, no `.py`), so I rebased again:
+3acfef7→441964e and 8a0f5b4→c1809cb, `range-diff` `=` for both. No `.py` differs between 8a0f5b4 and c1809cb, so
+the 8a0f5b4 suite result applies to the code. No gate re-ran on 441964e/c1809cb.
+
+**Consumer surface.** `AGENTS_API.md` → existing section "Read runs and the summary (CCPLUGIN-12/13)" → under the
+existing `GET .../agent-runs/summary` bullet, added the sub-bullet "**Filters (ff17a4e8).**" The route docstring and the
+422 description in OpenAPI also name the filters.
+
+**Follow-ups filed (sprint S1):** 508a79d1 (tags ui, telemetry): the dashboard agent-runs page passes its filter to the
+summary. 82918486 (P3): Postgres OperationalError → 503 in `_bounded_read`. fd8ac586 (P3): epic-path 503 tests and the
+DynamoDB project-deleted-mid-request case. Not filed: security P2-1 (the epic map is built before the agent/model filter;
+its worst case equals `group_by=epic`) and data-reviewer P2-3 (the existing DynamoDB stranded-pointer precount).
