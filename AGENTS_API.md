@@ -793,7 +793,8 @@ aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH \
   --client-id "$AGENTS_CLIENT_ID" \
   --auth-parameters USERNAME="$AGENT_USERNAME",PASSWORD="$AGENT_PASSWORD"
 # -> {"AuthenticationResult": {"AccessToken": "...", "RefreshToken": "...", "ExpiresIn": 3600, ...}}
-curl -s -H "Authorization: Bearer $ACCESS_TOKEN" "$B/projects/spec-server/tasks?status=todo"
+# Keep the token out of argv: pass the header from a 0600 file (see "Capture a token into a shell variable").
+curl -s -H @"$HDR" "$B/projects/spec-server/tasks?status=todo"
 ```
 
 **Use the helper** (recommended): `scripts/agent_token.py` runs the `USER_PASSWORD_AUTH` flow
@@ -817,6 +818,34 @@ headers = {"Authorization": f"Bearer {get_token()}"}
 
 `authorized_request` retries once on a 401 after re-authenticating, which is exactly the
 token-expiry case.
+
+**Capture a token into a shell variable** without it showing in the terminal (run from the repo root,
+or with `PYTHONPATH` pointing at it, with the same env the helper documents above). `agent_token.py` run
+as a script prints only its expiry, and the by-hand flow prints the whole `AccessToken`, so capture
+`get_token()` by command substitution and hand curl the header from a 0600 file or stdin:
+
+```bash
+ACCESS_TOKEN="$(python3 -c 'from scripts.agent_token import get_token; print(get_token())')"  # do not export
+umask 077; HDR="$(mktemp)"; trap 'rm -f "$HDR"' EXIT      # mktemp is 0600; umask is belt-and-braces
+printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" > "$HDR"   # printf is a builtin: no argv carries the token
+# stdin instead of the file (the token never touches disk; run before the unset):
+#   printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" | curl -s -H @- "$B/projects/spec-server/tasks?status=todo"
+unset ACCESS_TOKEN
+curl -s -H @"$HDR" "$B/projects/spec-server/tasks?status=todo"
+```
+
+`-H @file` (curl 7.55.0+) adds one header per line of the file, and `-H @-` reads them from stdin, so
+`-H @-` cannot be combined with a request body read from stdin (`-d @-`). Never put the token on a command
+line (`-H "Authorization: Bearer $TOKEN"`, `--oauth2-bearer`): argv is readable by other local users through
+the process table. Do not run this under `set -x`, which echoes the expanded `printf` line. The token
+expires (about an hour, `ExpiresIn` 3600) and the file does not refresh: re-run the capture on a 401.
+
+**Which identity a human operator uses for runbook probes.** Humans sign in to the dashboard with passkeys or
+email OTP and have no password credential, so they cannot run the helper as themselves, and must not copy a
+token out of the browser. An operator whose AWS credentials can read the `agent-credentials` secret runs the
+helper with `AGENT_USERNAME` set to a `spec-writers` agent identity that is a member of the project. Writes are
+attributed to that agent, not to the human. Do not use a `spec-admins` identity (`spec-keeper` and `aws-infra`
+are the default admins in `scripts/enrol_agents.py`) unless the probe needs admin: least privilege.
 
 **From the Claude Code plugin** (`plugins/spec-keeper`, CCPLUGIN-6): `speckeeper` resolves the same credentials in
 the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches the token 0600 in
