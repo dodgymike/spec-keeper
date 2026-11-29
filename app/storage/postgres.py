@@ -92,6 +92,7 @@ from ..services import (
     log_event,
     record_change,
     reserve_number as _reserve_number_svc,
+    stamp_claim,
     stop_task_timers,
 )
 from ..specmd import render_spec
@@ -172,6 +173,7 @@ from .errors import (
     NotPermitted,
     TimerRunning,
     VersionConflict,
+    claim_refusal,
 )
 
 
@@ -2405,6 +2407,40 @@ class PostgresBackend:
                 return _replay(stored)
         db.session.commit()
         return IdempotentOutcome(result=dto)
+
+    def claim_task(self, slug: str, ident: str, agent: str, *,
+                   lease_ttl: int | None = None,
+                   expected_version: str | None = None) -> TaskDTO:
+        """9e44bf07: claim ONE named task, with claim-next's atomicity.
+
+        The row is taken with a BLOCKING ``FOR UPDATE`` (not SKIP LOCKED: the
+        caller named this task, so a racer waits for the winner's commit and
+        then, under READ COMMITTED, re-reads the committed row). Every check —
+        If-Match first, then claim-next's own claimability predicate
+        (``claim_refusal``) — runs under that lock, so N racers on one id
+        give exactly one winner and N-1 ``task_held`` (or 412, if they sent the
+        now-stale If-Match). The write is ``stamp_claim``, the same one
+        claim-next uses."""
+        project = self._project(slug)
+        task = self._task(project.id, ident, for_update=True)        # 404
+        self._check_version(task, expected_version)                  # 412
+        now = utcnow()
+        refusal = claim_refusal(
+            task.display_id, status=task.status.value, owner=task.owner,
+            lease_expires_at=L.as_utc(task.lease_expires_at), now=now,
+            agent=agent)
+        if refusal is not None:
+            db.session.rollback()   # release the row lock; nothing was written
+            raise refusal
+        ttl = L.clamp_ttl(lease_ttl,
+                          default=int(current_app.config["LEASE_DEFAULT_TTL"]),
+                          maximum=int(current_app.config["LEASE_MAX_TTL"]))
+        stamp_claim(task, project.id, agent, ttl=ttl, now=now, project_slug=slug)
+        dto = _task_dto(task)
+        record_change(project.id, "task", task.public_id, "upsert",
+                      version=task.version, snapshot=task_snapshot(dto))
+        db.session.commit()
+        return dto
 
     def _claim_sprint_attempts(self, project: Project, sprint) -> list[tuple]:
         """SPRINT-11: ``SM.claim_attempts`` (the shared decision table) as

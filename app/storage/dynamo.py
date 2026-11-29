@@ -134,8 +134,10 @@ from .errors import (
     MemberChanged,
     NotFound,
     NotPermitted,
+    TaskHeld,
     TimerRunning,
     VersionConflict,
+    claim_refusal,
 )
 from .locks import LOCK_FENCE_NAMESPACE
 
@@ -5982,6 +5984,83 @@ class DynamoBackend:
         _base, dto = won
         return IdempotentOutcome(result=dto)
 
+    def claim_task(self, slug: str, ident: str, agent: str, *,
+                   lease_ttl: int | None = None,
+                   expected_version: str | None = None) -> TaskDTO:
+        """9e44bf07: claim ONE named task, with claim-next's atomicity.
+
+        The decision is a strong read classified by ``claim_refusal`` (the
+        predicate claim-next uses); the GUARD is claim-next's own conditional
+        write — ``_try_claim_partition`` with this one task as its only
+        candidate, so the ``ConditionExpression`` is the one claim-next
+        writes (``todo``: ``(attribute_not_exists(owner) OR owner = :agent)
+        AND status = todo``; reclaim: ``status = in_progress AND
+        lease_expires_at < :now``) plus the version pin. A racer that loses is
+        re-read and classified again: ``task_held`` for the winner's claim,
+        412 if it sent an If-Match the winner made stale."""
+        meta = self._project_item(slug)
+        base = self._get_task_base(slug, ident, consistent=True)     # 404
+        pubid = base["public_id"]
+        _check_version(int(_pyify(base["version"])), expected_version)   # 412
+        self._raise_claim_refusal(base, agent)
+        ttl = L.clamp_ttl(lease_ttl, default=_DEFAULT_LEASE_TTL,
+                          maximum=_MAX_LEASE_TTL)
+        exp_iso = (_now() + timedelta(seconds=ttl)).isoformat()
+        if base.get("status") == "todo":
+            partition = {
+                "status": "todo",
+                "condition": "(attribute_not_exists(#owner) OR #owner = :agent) "
+                             "AND #status = :cur",
+                "values": {":cur": "todo"},
+            }
+        else:   # claim_refusal admitted it: in_progress with an expired lease
+            partition = {
+                "status": "in_progress",
+                "condition": "#status = :cur AND lease_expires_at < :now",
+                "values": {":cur": "in_progress", ":now": _now_iso()},
+            }
+        transient = []
+        won = self._try_claim_partition(
+            slug, agent=agent, exp_iso=exp_iso, extra_filter=None,
+            forward=True, transient=transient,
+            project_pubid=meta.get("public_id"),
+            candidates=[{"public_id": pubid}],
+            pin_version=(None if expected_version is None
+                         else int(_pyify(base["version"]))),
+            **partition)
+        if won is not None:
+            return won[1]
+        if transient:
+            _log.warning("claim-by-id: unresolved after transient "
+                         "cancellations %r", transient[-1])
+            raise BackendUnavailable(
+                f"claim cancelled for a transient reason ({transient[-1]!r})")
+        # Lost: classify what is there now, exactly as Postgres does after its
+        # row lock wakes on the winner's commit.
+        fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        if fresh is None:
+            raise NotFound(f"Task '{ident}' not found.")
+        _check_version(int(_pyify(fresh["version"])), expected_version)
+        self._raise_claim_refusal(fresh, agent)
+        # Still looks claimable, yet every attempt failed its condition (e.g.
+        # an owner stored as an explicit NULL, which attribute_not_exists
+        # rejects — claim-next skips such a task the same way). Never a
+        # second winner; tell the caller to re-read.
+        display = fresh.get("key") or pubid
+        raise TaskHeld(f"task:{display}", (
+            f"The claim on task '{display}' changed while claiming it — "
+            f"re-read the task and claim it again if it is still todo."))
+
+    @staticmethod
+    def _raise_claim_refusal(base: dict, agent: str) -> None:
+        refusal = claim_refusal(
+            base.get("key") or base["public_id"], status=base.get("status"),
+            owner=base.get("owner"),
+            lease_expires_at=L.as_utc(_dt(base.get("lease_expires_at"))),
+            now=_now(), agent=agent)
+        if refusal is not None:
+            raise refusal
+
     #: SPRINT-11: a ``sprint_want`` meaning "no sprint filter".
     _ANY_SPRINT = ("any", None)
 
@@ -6111,8 +6190,16 @@ class DynamoBackend:
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
                              condition, values, forward, idem=None,
                              transient=None, project_pubid=None,
-                             extra_names=None, sprint_want=_ANY_SPRINT):
+                             extra_names=None, sprint_want=_ANY_SPRINT,
+                             candidates=None, pin_version=None):
         """Claim the first winnable candidate of one GSI1 status partition.
+
+        9e44bf07 (claim-by-id): ``candidates`` replaces the GSI1 query with a
+        caller-supplied list (``[{"public_id": ...}]``) — every candidate still
+        gets the same strong re-read, ``ConditionExpression`` and transaction.
+        ``pin_version`` (the caller's If-Match) stops the attempts as soon as a
+        strong read shows any other version, instead of re-pinning to it: the
+        caller then re-reads and answers 412.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
         ``idem`` (``(key, serialize)``) is given and a concurrent request with the
@@ -6141,7 +6228,8 @@ class DynamoBackend:
         }
         if extra_filter is not None:
             kwargs["FilterExpression"] = extra_filter
-        candidates = self._query(**kwargs)
+        if candidates is None:
+            candidates = self._query(**kwargs)
         names = {"#owner": "owner", "#status": "status", "#v": "version",
                  **(extra_names or {})}
         base_values = {":agent": agent, ":inprog": "in_progress",
@@ -6182,6 +6270,8 @@ class DynamoBackend:
                         break  # deleted since the GSI read
                     commits = notes = None
                 cur_v = int(_pyify(fresh["version"]))
+                if pin_version is not None and cur_v != pin_version:
+                    break  # If-Match is stale now: the caller 412s
                 if not self._sprint_matches(fresh, sprint_want):
                     # SPRINT-11: left the wanted sprint since the index read. The
                     # ConditionExpression conjunct stays the authority; this

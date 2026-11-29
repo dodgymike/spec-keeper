@@ -778,6 +778,27 @@ class StorageBackend(Protocol):
     # ``claim_prefers_active_sprint`` tries its active sprint first and then
     # claims unfiltered. Every attempt is one ordinary atomic claim, so the
     # exactly-one-winner guarantee is unchanged on both backends.
+    def claim_task(self, slug: str, ident: str, agent: str, *,
+                   lease_ttl: int | None = None,
+                   expected_version: str | None = None) -> TaskDTO: ...
+    # 9e44bf07: claim ONE named task (``POST /tasks/{ident}/claim``). The same
+    # claimability predicate as ``claim_next`` (``errors.claim_refusal``): a
+    # todo task unowned or owned by ``agent``, or an in_progress task whose
+    # lease has EXPIRED, whoever held it (claim-next's reclaim, unchanged).
+    # The same write too: Postgres ``services.stamp_claim`` under a blocking
+    # ``FOR UPDATE`` of the row; DynamoDB claim-next's conditional
+    # ``TransactWriteItems`` with this task as the only candidate. So N
+    # concurrent claimers of one id give exactly one winner on both backends.
+    # ``lease_ttl`` is clamped like ``renew_task_lease``'s.
+    # Raises, in this order: NotFound (unknown project/task, or a task in
+    # another project), VersionConflict (412, ``expected_version`` given and
+    # stale), NotClaimable (409 ``not_claimable`` — not todo and not a
+    # reclaimable in_progress), TaskHeld (409 ``task_held`` — another owner,
+    # a live lease, or the caller's own claim), BackendUnavailable (503,
+    # DynamoDB transient cancellations only). Nothing is written on any of them.
+    # No Idempotency-Key: a retry of a claim that landed gets ``task_held``
+    # naming the caller as owner, which is the answer the retry needs.
+
     # Guarded like ``renew_task_lease`` below: ONE conditional write on both
     # backends (Postgres ``UPDATE ... WHERE ... RETURNING``, DynamoDB a
     # ``ConditionExpression`` on the base item's ``Put`` inside the same

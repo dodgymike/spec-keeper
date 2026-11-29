@@ -1772,6 +1772,26 @@ class ClaimNextIn(Schema):
             "task).")})
 
 
+
+class TaskClaimIn(Schema):
+    """Body of ``POST /tasks/{ident}/claim`` (9e44bf07): claim ONE named task."""
+    agent = fields.Str(
+        required=True,
+        validate=TASK_OWNER_VALIDATORS,
+        metadata={"description": (
+            "Claiming agent's slug, stored as the task's `owner` — the same "
+            "field, rules and trust as `claim-next`'s `agent` (the slug is "
+            "taken from the body on both routes; renew and complete check "
+            "it against `owner`).")},
+    )
+    lease_ttl = fields.Int(
+        allow_none=True,
+        validate=validate.Range(min=1),
+        metadata={"description": (
+            "Lease seconds; defaults to LEASE_DEFAULT_TTL and is CLAMPED to "
+            "LEASE_MAX_TTL, as on `/renew`.")},
+    )
+
 class CompleteIn(Schema):
     commit_sha = fields.Str(allow_none=True)
     repo = fields.Str(allow_none=True)

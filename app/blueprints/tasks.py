@@ -31,6 +31,7 @@ from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
     ClaimNextIn,
+    TaskClaimIn,
     ClientNoteOut,
     ClientRelationOut,
     ClientTaskListOut,
@@ -209,6 +210,42 @@ class ClaimNext(MethodView):
         if result.result is None:
             return Response(status=204)
         task = result.result
+        return task, 200, etag_headers(task)
+
+
+@blp.route("/<ident>/claim")
+class TaskClaim(MethodView):
+    @blp.arguments(TaskClaimIn)
+    @blp.response(200, TaskOut)
+    @blp.alt_response(409, description=(
+        "code=task_held — another owner holds it (a live lease, a todo task "
+        "owned by someone else, or a task claimed with no lease), or you "
+        "already do. code=not_claimable — its status is not todo (blocked, "
+        "deferred, done, superseded, cancelled, or in_progress with no "
+        "owner). Nothing was written on either."))
+    @blp.alt_response(503, description=(
+        "DynamoDB only: the claim kept losing to transient backend "
+        "cancellations (throttling, transaction conflicts) and was not "
+        "resolved. Nothing was written; safe to retry."))
+    def post(self, data, slug, ident):
+        """Atomically claim ONE named task, with a lease (9e44bf07).
+
+        For a task you were dispatched to, where ``claim-next`` could hand
+        you a different one. Same atomicity, predicate and lease as
+        ``claim-next``: it succeeds only if the task is todo and unowned (or
+        owned by you), or in_progress with an EXPIRED lease (an abandoned
+        task is reclaimed, whoever held it). N concurrent claimers of one
+        task get one 200 and N-1 409 ``task_held``. Returns the claimed task
+        and its new ETag; keep the lease alive with ``/renew``.
+
+        404 for an unknown task or one in another project. ``If-Match`` is
+        optional: sent and stale, 412 before anything else is checked.
+        ``Idempotency-Key`` is not honoured: a retried claim that already
+        landed answers 409 ``task_held`` naming you as owner."""
+        require_project_perm(slug, "write")
+        task = current_app.storage.claim_task(
+            slug, ident, data["agent"], lease_ttl=data.get("lease_ttl"),
+            expected_version=expected_version_from_request())
         return task, 200, etag_headers(task)
 
 

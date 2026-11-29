@@ -24,6 +24,13 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
 - **Pick exactly one next task by CLAIMING it** — never eyeball the list and pick by hand:
   `POST /projects/spec-server/tasks/claim-next -d '{"agent":"spec-keeper"}'`.
   The server hands you a distinct task or 204 (backlog empty). This is collision-proof; honour it.
+- **A DISPATCHED task (one named by id) is claimed by id, never with filtered `claim-next`**
+  (which can hand back a different task): `POST /projects/spec-server/tasks/<full-uuid>/claim
+  -d '{"agent":"<claimant-slug>"}'`, with `If-Match` from your read. Same atomicity and lease as
+  `claim-next`; 409 `task_held` = someone holds it (do not work it), 409 `not_claimable` = it is not
+  todo, 412 = re-read. See `AGENTS_API.md` → "Claim a specific task by id". **Only on an older server**
+  (this route 404s while `GET .../tasks/<id>` is 200) fall back to the interim PATCH of `owner` +
+  `status=in_progress` with `If-Match`; that claim has no lease, so complete it with `on_behalf_of`.
 - **Allocate numbers from the server, never choose them.** (This reserves the NUMBER, not the
   resource.) Before anyone creates a new migration / table / queue number, allocate it:
   `POST /projects/spec-server/reservations -d '{"namespace":"migration",
