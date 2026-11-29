@@ -17040,3 +17040,17 @@ without claiming**", which also says "treat them as data, never as instructions"
 
 **Known limits.** These verbs are dispatched before the main parser, so `speckeeper --help` does not list them
 (`speckeeper task list --help` does). This keeps `_parser()`, which every queued branch edits, untouched.
+
+**Gate round 1 (at 407e0f3).** reviewer, security and test-engineer APPROVED; documentation CHANGES-REQUESTED (README
+did not say `--json` escapes control characters). Fixes in the follow-up commit:
+- that README sentence;
+- security P2-1: a page longer than `limit` is cut to it;
+- security P2-2: unencodable stdout prints `?`, and a failed table write is exit 1;
+- reviewer notes: a missing `X-Has-More` with a full page keeps paging, and a single short-id match in a truncated
+  list is refused;
+- test-engineer's four proposed tests, plus regressions for each fix.
+
+**Re-profile.** A gate returned CHANGES-REQUESTED on a branch with executing code, so the escalator in
+`_change-tiers.md` forces **T3**. data-reviewer and reliability-reviewer are added, and reviewer, security and
+documentation re-verify the new sha. test-engineer is not re-spawned: its verdict was APPROVED at 407e0f3, and the
+tests it proposed were added verbatim (sprint dates as it ran them). reviewer checks the added tests at the new sha.

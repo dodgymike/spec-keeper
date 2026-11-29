@@ -309,3 +309,106 @@ def test_round_trip_show_and_notes_by_short_id(real, client, project):
     assert rc == 0 and [n["body"] for n in d["notes"]] == ["first synthetic note", "second synthetic note"]
     rc, out = real("task", "show", "00000000-0000-4000-8000-00000000dead")
     assert rc == 1 and json.loads(out)["error"]["status"] == 404
+
+
+# ------------------------------------------------------------- gate follow-ups (test-engineer, security, reviewer)
+def test_short_id_missing_while_truncated_says_so(env, monkeypatch):
+    monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
+    monkeypatch.setattr(rd, "MAX_ROWS", 3)
+    env.use(Pager(_rows(10)))
+    rc, out, _ = env.go("task", "show", "deadbeef")
+    assert rc == 2 and "in the first 3 tasks" in json.loads(out)["error"]["message"]
+
+
+def test_short_id_single_match_in_a_truncated_list_is_refused(env, monkeypatch):
+    monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
+    monkeypatch.setattr(rd, "MAX_ROWS", 3)
+    env.use(Pager(_rows(10), task={"public_id": "x"}))
+    rc, out, _ = env.go("task", "show", "00000001")
+    assert rc == 2 and "not provably unique" in json.loads(out)["error"]["message"]
+    assert all(p.path.endswith("/tasks") for p in env.opener.paths())
+
+
+def test_has_more_header_case_and_value_are_tolerated(env, monkeypatch):
+    monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
+    for name, val in (("X-Has-More", "true"), ("X-HAS-MORE", " TRUE "), ("x-has-more", "True")):
+        pager = Pager(_rows(3))
+        real_call = pager.__call__
+
+        def call(req, timeout=None, _n=name, _v=val, _real=real_call):
+            r = _real(req, timeout)
+            more = r.headers["x-has-more"] == "true"
+            r.headers = {_n: _v if more else "false"}
+            return r
+        env.use(call)
+        d = json.loads(env.go("task", "list", "--json")[1])
+        assert d["count"] == 3 and not d["truncated"], name
+
+
+def test_missing_has_more_header_keeps_paging_while_pages_are_full(env, monkeypatch):
+    monkeypatch.setattr(rd, "PAGE_LIMIT", 2)
+    pager = Pager(_rows(5))
+    real_call = pager.__call__
+
+    def call(req, timeout=None):
+        r = real_call(req, timeout)
+        r.headers = {}
+        return r
+    env.use(call)
+    d = json.loads(env.go("task", "list", "--json")[1])
+    assert d["count"] == 5 and not d["truncated"] and len(pager.reqs) == 3
+
+
+def test_an_over_sent_page_never_breaks_the_row_bound(env, monkeypatch):
+    monkeypatch.setattr(rd, "MAX_ROWS", 3)
+
+    def call(req, timeout=None):
+        return _R(200, json.dumps(_rows(50)).encode(), {"X-Has-More": "false"})
+    env.use(call)
+    d = json.loads(env.go("task", "list", "--json")[1])
+    assert d["count"] == 3 and d["truncated"] is True and d["next_offset"] == 3
+
+
+def test_unencodable_stdout_replaces_rather_than_dropping_the_table(env, monkeypatch):
+    rows = _rows(1)
+    rows[0]["title"] = "café ☃"
+    env.use(Pager(rows))
+    buf = io.BytesIO()
+    out = io.TextIOWrapper(buf, encoding="ascii")
+    monkeypatch.setattr("sys.stdout", out)
+    assert cli.main(["task", "list"]) == 0
+    out.flush()
+    text = buf.getvalue().decode("ascii")
+    assert "K-0" in text and "caf? ?" in text
+
+
+def test_a_failed_table_write_is_not_exit_0(env, monkeypatch):
+    env.use(Pager(_rows(1)))
+
+    class Broken(io.StringIO):
+        def write(self, s):
+            raise OSError("broken pipe")
+    monkeypatch.setattr("sys.stdout", Broken())
+    assert cli.main(["task", "list"]) == 1
+
+
+def test_agent_flag_accepted_on_show_and_notes(env):
+    env.use(Pager([], task={"public_id": UID, "key": "A-1"}, notes=[]))
+    assert env.go("--agent", "x", "task", "show", UID, "--json")[0] == 0
+    assert env.go("--agent=x", "notes", "list", UID, "--json")[0] == 0
+    assert rd.handles(["--agent", "x", "task", "list"]) and rd.handles(["--agent=x", "notes", "list"])
+    assert not rd.handles(["--agent", "x", "task", "create"])
+
+
+def test_round_trip_sprint_active(real, client, project):
+    assert client.post(f"/api/v1/projects/{project}/milestones", json={"key": "M1", "title": "M1"}).status_code == 201
+    r = client.post(f"/api/v1/projects/{project}/sprints", json={
+        "key": "S1", "name": "S1", "milestone": "M1", "kind": "iteration",
+        "start_date": "2026-11-27", "end_date": "2026-12-03"})
+    assert r.status_code == 201, r.get_json()
+    a = _mk(client, project, title="in sprint", sprint="S1")
+    _mk(client, project, title="elsewhere", sprint="backlog")
+    assert json.loads(real("task", "list", "--sprint", "active", "--json")[1])["count"] == 0
+    assert client.post(f"/api/v1/projects/{project}/sprints/S1/start").status_code == 200
+    d = json.loads(real("task", "list", "--sprint", "active", "--json")[1])
+    assert [t["public_id"] for t in d["tasks"]] == [a["public_id"]]
