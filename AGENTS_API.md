@@ -1828,7 +1828,8 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"key":"S12","name":"Sprint 12","milestone":"v1","start_date":"2027-01-04","end_date":"2027-01-15"}'
                                                                             # 201 planned, ETag: "v1"
 curl -s -X POST "$API/sprints/S12/start" -H "$AUTH" -H 'If-Match: "v1"'    # 200 active, ETag: "v2"
-curl -s "$API/sprints?state=active&kind=iteration" -H "$AUTH"               # the current sprint ([] if none)
+curl -s "$API/sprints?state=active&kind=iteration" -H "$AUTH"               # the current sprint ([] if none)...
+curl -s "$API/sprints?state=closing&kind=iteration" -H "$AUTH"              # ...or this one while it is closing; at most one of the two is non-empty
 curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"kind":"backlog"}'                                                   # 200, the backlog sprint
 ```
@@ -1846,8 +1847,9 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   `sprint_not_active` and `close_in_progress`; their 422s carry `carry_over_target_required` or
   `carry_over_target_invalid`. A duplicate key is the plain numeric-`code` 409.
 - `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
-  `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
-  the backlog sprint, which is always active.
+  `start_date`, then key. **The current sprint is the iteration in state `active` or `closing`**: `state` takes one value, so
+  query `?state=active&kind=iteration`, then `?state=closing&kind=iteration` (at most one is non-empty); `?state=active`
+  alone also returns the backlog sprint, which is always active.
 - **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. **Always send `If-Match`
   on start and cancel**: without it a retried start answers **409** `sprint_not_planned` whether your first call landed
   or not. With it, a retry answers **412**. Then `GET /sprints/{key}` and decide by the OUTCOME, not by who did it

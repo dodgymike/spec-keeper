@@ -1190,8 +1190,8 @@ class SprintProgressOut(_ProgressCountsMixin):
 
 class SprintQuery(Schema):
     state = fields.Str(validate=validate.OneOf(_SP.STATES), metadata={
-        "description": "`active` also matches the backlog sprint; add `kind=iteration` "
-                       "for the current sprint."})
+        "description": "`active` also matches the backlog sprint; add `kind=iteration`; "
+                       "for the current sprint query `active`, then `closing` (one value per query)."})
     kind = fields.Str(validate=validate.OneOf(_SP.KINDS))
     milestone = fields.Str(validate=_plan_key, metadata={
         "description": "Only sprints targeting this milestone key."})
