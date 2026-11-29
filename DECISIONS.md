@@ -6789,3 +6789,14 @@ project. Existing settings migrate so nothing visible changes.
   where Postgres lands (data-reviewer P1).
 - **Who decided.** The orchestrator's brief set the constraints. The feature-runner made the two deviations above,
   and the gates confirmed them.
+
+## 2026-11-29 — CCPLUGIN-79 (9db5528e): every 3rd sprint is a maintenance sprint (at least 1/3 of its tasks)
+
+The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a focus on refactoring, tech debt, closing bugs and documentation". Answers: size = "At least 1/3 of tasks" (the sprint still targets its milestone; at least a third of its placed tasks are refactoring, tech-debt, bug or docs work, drawn from open follow-ups and bugs); scope = "Repo and plugin".
+
+- **Which sprints.** Iteration sprints only, never the backlog sprint. Numeric `S<n>` keys with n divisible by 3 (S3, S6, S9...). Non-numeric keys need the user's confirmation of the method: OPEN (follow-up 3ed0f734); no method picked.
+- **What counts.** Tags first: `refactor`, `tech-debt`, `bug`, `docs`. Untagged fallback: title starts `fix`, `docs`, `refactor` or `chore` (or a docs component). No new field. Tag counting becomes reliable once d0aacd6f (PATCHing tags) ships; until then tags can only be set at create, so the title-prefix fallback carries existing tasks.
+- **Enforcement.** spec-keeper checks the share while the sprint is `planned` and at the Friday rollover that starts it; under 1/3 it reports counts and the number needed and proposes candidates from open bugs and follow-ups. It moves nothing itself. Candidates from the backlog sprint or a same-milestone sprint need no confirmation; from another milestone's sprint is a cross-milestone re-plan needing the user's confirmation (CCPLUGIN-73/76).
+- **Milestone progress.** Whether maintenance tasks count toward the sprint milestone's progress: OPEN (follow-up 3ed0f734), not decided.
+- **S3.** S3 already meets the third by content; on 2026-11-29 spec-keeper moved 4 maintenance tasks into S3 with the user's explicit confirmation.
+- **Surfaces.** CLAUDE.md "Planning cadence", `.claude/agents/spec-keeper.md`, the plugin SKILL.md Rules and plugin README cadence bullet.

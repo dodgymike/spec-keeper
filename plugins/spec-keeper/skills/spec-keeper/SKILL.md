@@ -31,6 +31,14 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
   them, `GET /projects/{slug}/sprints?kind=iteration&state=active`, then `...&state=closing` and `...&state=planned`
   (`state` takes one value; an unfiltered list is ascending by `start_date`, capped at 200, so the current sprint can
   fall off page 1; the backlog sprint is `kind: backlog`, so `kind=iteration` leaves it out).
+- **Every 3rd sprint is a maintenance sprint.** In a project on this cadence, every 3rd sprint (iteration
+  sprints only, never the backlog sprint; numeric keys `S3`, `S6`, `S9`...) places at least 1/3 of its tasks on
+  refactoring, tech debt, bugs and docs: tagged `refactor`, `tech-debt`, `bug` or `docs`, or untagged with a
+  `fix`/`docs`/`refactor`/`chore` title prefix. For non-numeric keys, ask the user which sprints count. The
+  backlog-owner agent (if the project names one, else the planner or roller) checks the share while that sprint
+  is `planned` and at the rollover that starts it, reports a shortfall with candidates from open bugs and
+  follow-ups, and moves nothing itself; moving a candidate in from another milestone's sprint needs the user's
+  confirmation. The sprint still targets one milestone; whether these tasks count toward its progress is open.
 - **Friday rollover.** This applies to a project that plans in Friday-to-Thursday iterations (it has an active or
   planned `kind: iteration` sprint). Where there is no such sprint and no instruction in the project to adopt the
   cadence, report that a rollover is due or that the cadence is not set up; do not create or close sprints on your

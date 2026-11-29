@@ -17005,3 +17005,10 @@ Both are recorded in DECISIONS.md.
 - Backlog: `e20818e0` Postgres lock_timeout; `279428ff` claim-next NULL-owner condition; `7f5ab0d4` alarms, including
   adding `/claim` to the etag_alarms.tf route list.
 - A note on `6fef38a9` (slug-principal binding) adds this route to its scope.
+## 2026-11-29 — CCPLUGIN-79 (9db5528e): every-3rd-sprint maintenance rule (feature-runner)
+Docs/workflow-rule change, no code. **Consumer surfaces** (file, pre-existing section, line added):
+- `CLAUDE.md`, "Planning cadence" (before "A missed Friday"): "**Maintenance sprints.** In this rule, every 3rd sprint (`S3`, `S6`, `S9`...; ...) places at least 1/3 of its tasks on refactoring, tech debt, bugs and docs ...".
+- `.claude/agents/spec-keeper.md`, beside "Friday rollover is your duty": "**Maintenance sprints (every 3rd sprint).**" with the full check procedure.
+- `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, "Rules" (before "Friday rollover."): "**Every 3rd sprint is a maintenance sprint.**"
+- `plugins/spec-keeper/README.md`, "The planning cadence the plugin supports": "Every 3rd sprint reserves at least 1/3 of its tasks for refactoring, tech debt, bugs and docs ...".
+Open: non-numeric sprint keys and milestone-progress counting (3ed0f734); tag reliability waits on d0aacd6f.

@@ -168,6 +168,11 @@ Regenerate the `SPEC.md` mirror from `GET .../export` after backlog changes.
   close it now, or keep it open with a new planned sprint, dates stated, created before the retarget), and a task
   note says why, names who relayed it and quotes it; otherwise the sprint stays active and the rollover is
   reported blocked.
+- **Maintenance sprints.** In this rule, every 3rd sprint (`S3`, `S6`, `S9`...; iteration sprints only, never the backlog
+  sprint) places at least 1/3 of its tasks on refactoring, tech debt, bugs and docs, tagged `refactor`,
+  `tech-debt`, `bug` or `docs` (untagged: a `fix`/`docs`/`refactor`/`chore` title prefix). It still targets one
+  milestone. spec-keeper checks the share while the sprint is `planned` and at the Friday rollover that starts
+  it, and reports any shortfall; it moves nothing itself (detail: `.claude/agents/spec-keeper.md`).
 - **A missed Friday is caught up by the first session afterwards**: the orchestrating session
   dispatches spec-keeper for this check on its first backlog action, which rolls over once per
   missed Friday. A session cron dies with its session. This is a convention; no hook enforces it.

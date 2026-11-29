@@ -43,7 +43,7 @@ plugins/spec-keeper/
   - **The planning cadence the plugin supports** applies to a project that plans in Friday-to-Thursday iterations (it
     has an active or planned `kind: iteration` sprint) or whose instructions adopt it. The Spec Server is the single
     record of work (a task before the work starts). Milestones are verifiable outcomes with a `due_date`; sprints are
-    one-week iterations, one open milestone each, with the next one or two kept `planned`. The first session or agent
+    one-week iterations, one open milestone each, with the next one or two kept `planned`. Every 3rd sprint reserves at least 1/3 of its tasks for refactoring, tech debt, bugs and docs (reported, never moved, by the planner). The first session or agent
     on or after a Friday closes the old sprint with `carry_over_to`, starts the next, and closes finished milestones;
     a session start also catches up any missed Friday, finishing first a `closing` iteration (a close that answered
     202 is re-sent, with the recorded `carry_over_to` (null: no body; a 422 then needs a same-milestone planned
