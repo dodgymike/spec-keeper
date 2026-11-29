@@ -16731,8 +16731,8 @@ CHANGES-REQUESTED on a branch with an executing `.tf`. Surprises: 0. Review roun
 
 **Gates, final, with sha.**
 - reviewer: APPROVE 154b300 (CHANGES-REQUESTED on 5b8aaa2 and d2150c3, each re-verified).
-- security: APPROVE 154b300.
-- reliability-reviewer: APPROVE 154b300 (CHANGES-REQUESTED on 5fae7a3 and 0f4ab33, each re-verified).
+- security: APPROVE 154b300 (its P2 on the token in argv was addressed in 154b300).
+- reliability-reviewer: APPROVE 154b300 (CHANGES-REQUESTED on 5fae7a3, d2150c3 and 0f4ab33, each re-verified).
 - data-reviewer: APPROVE 5fae7a3. Every later delta is README prose; no data surface.
 - documentation: APPROVE d2150c3. Later deltas are probe wording, re-reviewed by reviewer, reliability-reviewer and
   security.
