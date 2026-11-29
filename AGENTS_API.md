@@ -229,6 +229,18 @@ curl -s -X POST $B/projects/lookhere/members -H 'Content-Type: application/json'
 #   {"principal_sub":"<sub3>","billing":false}             -> 200 {..., "billing":false}
 ```
 
+**Ask what the verified caller itself is: `GET /projects/{slug}/members/me`** (read-only; any
+caller whose token grants read). It returns your own membership (`role`, `billing`, `created_at`)
+plus `global_admin`, `isolation_enforced` and `effective_permissions` (sorted `read`/`write`/`admin`:
+the token's global-group permissions, intersected with the role's when isolation is on and you are
+not a global admin). The caller is the verified token's `sub` only. **No membership is a 404
+byte-identical to a missing project**, so a global admin who is not a member gets 404 here even
+though `GET /projects/{slug}` is 200 for them, and open local mode and `API_KEYS` mode (no
+identity) are always 404. A client-group token gets the unknown-URL 404 (the route is not on
+the client allow-list). `billing` is the stored grant only; effective billing also needs the human
+marker, so it is not reported. `DELETE /projects/{slug}/members/me` is unchanged: it removes a
+member whose sub is literally `me`.
+
 Server code that serves money calls `app.helpers.require_project_billing(slug, perm)` instead
 of `require_project_perm`. Serializers that must drop amount, rate or per-person-duration fields
 use `app.helpers.caller_has_project_billing(slug)`, which returns a boolean.

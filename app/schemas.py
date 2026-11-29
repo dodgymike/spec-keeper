@@ -330,6 +330,23 @@ class MemberOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+class MemberSelfOut(MemberOut):
+    """The VERIFIED caller's own membership of a project (``GET .../members/me``)."""
+    global_admin = fields.Bool(dump_only=True, metadata={"description": (
+        "True iff the verified token carries the global admin group."
+    )})
+    isolation_enforced = fields.Bool(dump_only=True, metadata={"description": (
+        "PROJECT_ISOLATION_ENFORCED: whether membership gates this project."
+    )})
+    effective_permissions = fields.List(fields.Str(), dump_only=True, metadata={"description": (
+        "Sorted subset of read/write/admin the caller holds on THIS project, by the "
+        "same rules as the project gate: the token's global-group permissions, "
+        "intersected with the role's permissions when isolation is enforced and the "
+        "caller is not a global admin. Billing is NOT reported here: it also needs "
+        "the human marker, so use the stored `billing` grant only as a grant."
+    )})
+
+
 # --------------------------------------------------------------------------- #
 # Money fields (4410e910). A field that carries an amount, a rate, per-person
 # time or client-visible billing configuration is marked with ``money_field`` and
