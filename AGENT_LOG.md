@@ -16690,3 +16690,52 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+## 2026-11-29 — feature-runner: bfe9b038 read-only `GET /projects/{slug}/members/me` (caller's own membership role)
+
+**Change.** New `MemberSelf` view in `app/blueprints/members.py` and `MemberSelfOut` in `app/schemas.py`. The gate is
+`require_project_perm(slug, "read")`, then a client token gets 404, then `get_membership(slug, <verified sub>)`. No
+row, or no verified identity, raises the storage `NotFound` with a missing project's text, byte-identical, so a global
+admin without a row gets 404 as well. The response has role, billing grant, `created_at` (via `as_utc`), `global_admin`,
+`isolation_enforced` and `effective_permissions`. The last comes from the new `helpers.effective_project_permissions`,
+built on `_global_permissions`, which was extracted verbatim from `_verify_cognito_caller`. Both backends use the
+existing `get_membership`, and no storage file changed. Tests: `tests/test_members_me.py` (21 x {postgres, dynamodb})
+and one allow-list entry `MemberSelfOut.billing` in `tests/test_money_isolation.py`.
+
+**Tier.** Estimated T2. Floor T2 at 51c522f, measured T3 by the escalator: a test file the brief did not name was
+changed to make the suite pass. 062926b adds `app/helpers.py` auth code, which puts the path floor at T3 too. Surprises: 1.
+
+**Gates.** Round 1 on 51c522f:
+- APPROVE: security (P2s), test-engineer (added 2 tests), documentation (added a cross-reference), reliability-reviewer.
+- CHANGES-REQUESTED: reviewer (uncommitted gate edits in the worktree), data-reviewer (P1, `created_at` naive on
+  Postgres vs aware on DynamoDB).
+
+Round 2 on 062926b: reviewer, security, test-engineer, documentation, data-reviewer and reliability-reviewer all
+APPROVE (re-verified).
+
+**Tests.**
+- `tests/test_members_me.py`: 42 passed, 21 dynamodb-collected.
+- Full suite on 062926b, split into two halves under `memcap -m 6G -t 120m` with the container also `--memory 6g`:
+  - A: `2642 passed, 159 skipped`.
+  - B: `1 failed, 5911 passed, 308 skipped`. The failure is
+    `tests/plugin/test_datadir.py::test_datadir_stranded_intents_are_recovered_at_stop_in_write_order_and_nothing_else_is_touched`
+    (`assert (1 == 2)`). The branch has no diff under `plugin/` or `tests/plugin/`. The test passed in the earlier
+    serial run on the same sha and 3 of 3 times in isolation, so it is a flake under load (filed).
+- One serial full run hit the 120 min timeout at about 98% (exit 137, from `timeout --kill-after`). memcap wrapped only
+  the docker client, so the container kept running (filed as 6a3aaa20).
+
+**Consumer surface.** In `AGENTS_API.md`:
+- Pre-existing section "Project membership roles and the billing permission": added a paragraph after its member
+  recipe's curl block. It starts with ``GET /projects/{slug}/members/me`` and covers the 404 rule, global admins,
+  identity-less modes, client tokens, `effective_permissions` and `DELETE /members/me`.
+- Pre-existing section "Authenticating to the deployed server": the group → route mapping paragraph gains one
+  sentence pointing to the route. The schema descriptions publish the same rules in OpenAPI.
+
+**Follow-ups filed:**
+- 7d352d0a: `whoami --verify` adopts the route (S2).
+- 19f0de75: Postgres `created_at` offset on `GET /members` (S2).
+- 6f1563fc: DynamoDB project META read consistency.
+- 4d1a7628: Postgres 500 vs 503.
+- d1a938dd: `DELETE /members/me` no-op.
+- 8cb8fe62: helper docstring and client backstop test.
+- 6a3aaa20: suite timeout and container memory cap (S2).
+- The plugin datadir flake.

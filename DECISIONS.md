@@ -6751,3 +6751,19 @@ project. Existing settings migrate so nothing visible changes.
   board with no params shows all tasks without `sprint` in the URL. Both are documented in `ui/README.md`.
 - **Who decided.** The operator asked for the default; the feature-runner chose `*`, and ui-reviewer approved it over
   `all` and empty.
+
+## 2026-11-29 — bfe9b038: `GET /projects/{slug}/members/me` is membership-only; a global admin without a row gets 404
+
+- **What.** A read-only route reports the VERIFIED caller's own membership of a project: `role`, the stored `billing`
+  grant, `created_at` (always UTC-offset), plus `global_admin`, `isolation_enforced` and `effective_permissions`.
+- **404 for every caller holding no membership row** — a global admin included, isolation on or off, and static
+  `API_KEYS` / open mode (no verified identity). The body is the storage `NotFound` text, byte-identical to a missing
+  project, so the route is not an existence oracle. Rejected: 200 with `role: null` for a global admin, because the
+  route exists precisely so `whoami --verify` stops reading "project GET is 200" as proof of membership.
+- **How the global group factors in.** `effective_permissions` is the token's global-group set (empty for a client
+  token), intersected with the role's permissions only when `PROJECT_ISOLATION_ENFORCED` is on and the caller is not a
+  global admin — the same rules as `require_project_perm`, via one helper (`helpers.effective_project_permissions`, on
+  `_global_permissions` extracted verbatim from `_verify_cognito_caller`). Route-specific extra gates (agent-writer
+  group, billing + human marker, manager scope) are not reflected; effective billing is not reported.
+- **Who decided.** The task text required the 404; the feature-runner chose the admin case and the shared helper, the
+  latter at the request of reviewer and security in round 1.
