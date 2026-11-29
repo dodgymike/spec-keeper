@@ -16956,3 +16956,20 @@ the exit-2 deny contract: added "The exit 2 does not depend on that write: a den
 (EPIPE, ENOSPC, closed fd) still exits 2." The README line "A deny exits 2 with the reason on stderr" was left alone:
 CCPLUGIN-65 (in the merge queue) inserts a line directly below it, so an edit there would conflict, and the documented
 contract (deny = exit 2) is unchanged; this change makes the code meet it.
+
+## 2026-11-29 — feature-runner: spec-keeper plugin release 0.4.0 (branch `release/spec-keeper-0.4.0`)
+
+**Change.** `scripts/plugin_release.py minor`: 0.3.0 -> 0.4.0 in `plugins/spec-keeper/.claude-plugin/plugin.json`,
+the `.claude-plugin/marketplace.json` `spec-keeper` entry and `speckeeper.__version__`; `--check` reports
+"plugin versions agree: 0.4.0". `claude plugin validate plugins/spec-keeper` and `claude plugin validate .` both pass
+(one ICON_MISSING directory warning, unchanged). Requested directly by the user; no backlog task existed beforehand.
+Plugin changes since 0.3.0 (`git log 654f0b5..HEAD -- plugins/`): 95c1c84e guard deny exits 2 even when the stderr
+write fails; CCPLUGIN-67 plugin onboarding docs gain the planning cadence (+ gate P2s); CCPLUGIN-66 docs for endpoint
+roles, export title source, imported tasks vs `claim-next --sprint active`.
+
+**Tier.** Floor T1 (plugin code `__init__.py` + manifests; no route/param/env/CLI-flag change, no T3 path), measured
+T1, 0 surprises. Gates: reviewer, security.
+
+**Consumer surface.** None new: the version is a manifest field that `claude plugin update` already keys on, and
+`speckeeper --version` already prints it. The plugin README has no changelog/release-notes section (its "Releases."
+bullet describes the procedure), so the change list lives in the commit message per the brief.
