@@ -16690,3 +16690,98 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+## 2026-11-29 — CCPLUGIN-67 (62bc33cc): plugin onboarding docs gain the planning cadence
+
+**Task.** Put the planning cadence (the Spec Server as the single record of work, verifiable milestones, one-week
+Friday-to-Thursday sprints, the Friday rollover and the missed-Friday catch-up) on the plugin's consumer-facing
+onboarding surface, consistent with the repo-side wording CCPLUGIN-73 put in `CLAUDE.md` and
+`.claude/agents/spec-keeper.md`. Docs and prompts only. No code, and no plugin version bump.
+
+**Chain.** The gates on each commit are listed with their verdicts:
+- uncommitted first draft: reviewer and security both CHANGES-REQUESTED;
+- `6e5cc157`: reviewer APPROVE, security CHANGES-REQUESTED (tier only, plus a non-blocking P2);
+- `44332035`: security and documentation APPROVE, reviewer, data-reviewer and reliability-reviewer CHANGES-REQUESTED;
+- `fb57ea86` (round 3): reviewer, security, data-reviewer and documentation APPROVE, reliability-reviewer
+  CHANGES-REQUESTED (P1: the resume of an unfinished close had no bound for a 503 or timeout that keeps recurring);
+- `15fb4ba3` (round 4): bounds the resume, keeps `If-Match` on a re-send, resumes from the recorded `carry_over_to`,
+  and scopes cross-milestone and a blocked catch-up. reviewer, security, data-reviewer, reliability-reviewer and
+  documentation all APPROVE, with non-blocking P2s filed as follow-ups;
+- the final commit changes only this log entry (recording the round-4 verdicts), and reviewer checks it.
+- **Re-applied on main `d5b20bb`** as one commit on `agent/ccplugin-67-cadence-docs-v2`, after the integrator
+  refused the first branch. The shas above are on the old branch `agent/ccplugin-67-cadence-docs`. The re-applied
+  commit:
+  - resolves the README conflict with CCPLUGIN-66 by keeping both sentences: 66's "`--sprint active` answers 204
+    for imported tasks", then this task's rollover-verb and import-placement sentences;
+  - corrects the null recorded `carry_over_to`, a claim from CCPLUGIN-76's reliability-reviewer that the code
+    confirms (`app/storage/sprint_close.py` `_decide`): re-send the close with no body. A 200 means done; a 422
+    with `state: closing` means re-send naming a same-milestone planned sprint, else report it blocked. The old text
+    reported it blocked straight away, which leaves it stuck `closing`;
+  - keeps "send the first close's `If-Match`" but words it plainly. The claim that this misleads did not hold:
+    `_decide` checks the version only while the sprint is still `active`, so after a 503 that came before the
+    transition the retry is a fresh close the header still guards; re-reading the ETag would hide a concurrent
+    change.
+  Every T3 gate re-ran on this commit (test-engineer skipped as before). The runner's final report and a task note
+  record each verdict against the commit sha.
+
+**Tier.** The floor is **T3**: `_change-tiers.md:40` triggers on the diff containing `If-Match`/`version`, and the new
+rollover text tells agents how to use the sprint and milestone `If-Match` protocol. The path alone gives T0, and the
+implementer first measured T1. The reviewer had also judged T1, which missed the content trigger. Security caught it,
+the reviewer withdrew its T1, and data-reviewer and reliability-reviewer were then spawned. Gate skipped:
+**test-engineer**, because the diff has no executable file and no behaviour a test could pin (prose in two markdown
+files plus this log).
+
+**Gate findings (round 1), all fixed in round 2:**
+- reviewer P1: the import sentence was wrong. The JSON import does carry sprints. A SPEC.md import puts open tasks
+  in `backlog` under any policy except `off`, on the first import as well as on a re-send.
+- reviewer P1 and security P1: the rollover duty went to every agent and dropped the human-visibility clause. The fix
+  adds a scope condition (only a project that has an iteration sprint), a carve-out for a project's backlog-owner
+  agent (read-only agents never roll over), and a duty to name every close, start, retarget and slip to the user.
+- P2s: the task note must be prose; a cross-reference relied on paragraph order; README line wrapping.
+- Security P2 on re-verification: a cross-milestone retarget or due-date slip is now proposed to the user and applied
+  only on their confirmation; with no interactive user it is left undone and reported.
+
+**Gate findings on `44332035`, fixed in round 3:**
+- reviewer P1 and reliability P1: with no interactive user, the cross-milestone path still moved work into another
+  milestone's sprint, and could then auto-close the source milestone as done. Now the sprint is not closed; the
+  rollover is reported as blocked pending a re-plan.
+- reviewer P2: the confirmation rule is scoped to the generic roller. A backlog-owner agent follows its own definition.
+- data-reviewer P1 and reliability P1: a `closing` sprint is the current iteration too. A 202, 503 or timed-out close
+  is re-sent unchanged until 200, before any start. The missed-Friday check finishes a `closing` sprint first.
+- data-reviewer P2s: 422 `carry_over_target_required` (never carry to `backlog` just to pass it), "today" is the UTC
+  date, and the import sentence uses `effective_sprint_policy` and covers closed or cancelled sprints.
+- Left as follow-ups (reliability P2s, equally present in this repo's own rule): create the next same-milestone
+  sprint when none is planned, and bound the catch-up when there are fewer planned sprints than missed Fridays.
+
+**Gate findings on `fb57ea86`, fixed in round 4:**
+- reliability P1: the resume of an unfinished close had no bound. Now a 202 is re-sent until 200, and a 503 or a
+  timeout backs off and stops after about 3 attempts, reported as stuck `closing`.
+- data-reviewer P2: the resume said no `If-Match` was needed, which is wrong for a 503 that came before the close
+  began. It now keeps the same `If-Match`. Also: a 409 `sprint_not_active` that GETs as `closed` means finished, and
+  sprint discovery queries by state so the current sprint cannot fall off page 1.
+- security P2 and reliability P2: a resumer uses the sprint's recorded `carry_over_to`; a null one stays `closing`
+  and is reported as blocked.
+- reliability P2s: cross-milestone applies only when work would move, includes a `backlog` target, and covers a
+  declined re-plan. A blocked rollover ends the catch-up.
+
+**Non-blocking P2s on `15fb4ba3`, filed as follow-ups:** cap repeated 202s that carry nothing; a recorded target that
+is no longer open (409 `sprint_not_open`) is reported as blocked; the list order is backlog first and 200 is the
+default page size, not a cap; omit `carry_over_to` rather than send `null`.
+
+**Consumer surface (definition of done):**
+- `plugins/spec-keeper/README.md`, existing section "The plugin skeleton (CCPLUGIN-5)", under the existing
+  "Opt-in per project" bullet: added the sub-bullet "**The planning cadence the plugin supports** …".
+- `plugins/spec-keeper/README.md`, existing section "The `speckeeper` CLI": next to "The CLI has no task-create verb
+  yet", added that there are no milestone or sprint verbs (so no rollover verb), plus what a SPEC.md import versus a
+  JSON import does to a task's sprint.
+- `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, existing "## Rules", next to the existing sprint bullets: refined
+  "Always set a sprint when you create a task" (the sprint of the milestone the task delivers), and added the bullets
+  "The Spec Server is the single record of work", "Milestones are outcomes someone can verify", "Sprints are one-week
+  `iteration`s, Friday to Thursday", "Friday rollover", "Check for a missed Friday when a session starts" and "The
+  plugin's CLI has no milestone or sprint verbs yet".
+
+**Scope cut.** The task text also names the AGENTS_API.md sprints and milestones sections. The orchestrator held
+AGENTS_API.md back because CCPLUGIN-74, running in parallel, is aligning its sprint-placement wording. That part is
+filed as a follow-up. AGENTS_API.md:1920 ("imports never change a task's sprint") contradicts its own import recipe at
+~2462 and is left for CCPLUGIN-74.
+
+**Tests.** None: docs only. `scripts/worktree_preflight.sh` was run before the commit.

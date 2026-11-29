@@ -14,10 +14,69 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
 - **Claim with `claim-next`, never by choosing.** `POST /projects/{slug}/tasks/claim-next` hands each caller a
   different task. Never list tasks and pick one yourself; two agents would race onto the same task. To work the
   current sprint, claim with `sprint: "active"` (`speckeeper claim-next --sprint active`).
-- **Always set a sprint when you create a task**: `"sprint": "<the active sprint's key>"` or `"backlog"`. Read
-  `advisories` in the response (`sprint_missing` means you forgot); a 422 with `code: "sprint_required"` means the
-  project enforces it, so add the sprint and retry once. Only a server deployed in wave 28 or later accepts
-  `sprint`; an older one rejects the field with a 422.
+- **Always set a sprint when you create a task**: the key of the sprint of the milestone the task delivers (the
+  active iteration, found with `GET /projects/{slug}/sprints?state=active&kind=iteration`; `?state=active` alone
+  also returns the backlog sprint; or that milestone's `planned` sprint), and `"backlog"` only for genuinely
+  unplanned work. Read `advisories` in the response (`sprint_missing` means you forgot); a 422 with
+  `code: "sprint_required"` means the project enforces it, so add the sprint and retry once. Only a server
+  deployed in wave 28 or later accepts `sprint`; an older one rejects the field with a 422.
+- **The Spec Server is the single record of work.** Make the work a task before you start it; a repo file or a
+  chat is never its only record. If the project keeps a `SPEC.md` mirror, regenerate it from
+  `GET /projects/{slug}/export` after backlog changes.
+- **Milestones are outcomes someone can verify**, each with a `due_date` and a description of what "done" means.
+  Work that fits no open milestone gets a new milestone first.
+- **Sprints are one-week `iteration`s, Friday to Thursday**, each targeting exactly one open milestone. Every task
+  is placed in one. Keep the next one or two `planned` (dated, milestone set, tasks placed), or milestone
+  progress reads high. Place a task in an `active` or `planned` sprint: nothing can join a `closing` one. To find
+  them, `GET /projects/{slug}/sprints?kind=iteration&state=active`, then `...&state=closing` and `...&state=planned`
+  (`state` takes one value; an unfiltered list is ascending by `start_date`, capped at 200, so the current sprint can
+  fall off page 1; the backlog sprint is `kind: backlog`, so `kind=iteration` leaves it out).
+- **Friday rollover.** This applies to a project that plans in Friday-to-Thursday iterations (it has an active or
+  planned `kind: iteration` sprint). Where there is no such sprint and no instruction in the project to adopt the
+  cadence, report that a rollover is due or that the cadence is not set up; do not create or close sprints on your
+  own initiative. A read-only agent (a reviewer or gate) never rolls over. Who rolls over:
+  - A project that names a backlog-owner agent (in the Spec Server repo that is spec-keeper; CLAUDE.md "Planning
+    cadence" says the session dispatches it) has that agent roll over under its own definition, including the
+    re-plan: the confirmation rule below is for the generic roller only. Dispatch it; do not roll over yourself.
+  - Otherwise the first session or agent on or after a Friday rolls over.
+  - Steps: close the current sprint (the iteration in `active` or `closing`) with `carry_over_to` (prefer a
+    `planned` sprint of the SAME milestone), start the next one, and close any milestone with nothing open and no
+    open sprint. Send `If-Match` on the close, the start and the milestone `PATCH`; on a 412 or 409 re-read, and stop
+    if the rollover is no longer due.
+  - A close answering 202 (`complete: false`) made progress: re-send it until 200. Keep sending the `If-Match` from
+    the first close: the server ignores it once the sprint is `closing`, but if the first attempt never reached
+    `closing` (say a 503 before the transition committed) the retry is a fresh close and it still guards it; on a 412
+    re-read and stop if the rollover is no longer due. Do not swap in the ETag from a new GET: while the sprint is
+    still `active` that would hide a concurrent change. Resume with the sprint's recorded `carry_over_to` (GET the
+    sprint; a fresh session cannot know it otherwise). If that is null, re-send with no body (omit the field; JSON
+    `null` is a 422): 200 means done; a 422 `carry_over_target_required` with `state: closing` means unfinished work
+    needs a target, so re-send naming a `planned` sprint of the SAME milestone if one exists, else treat it as
+    cross-milestone and report it blocked (never `backlog`). On a 503 or a timeout back off (honour `Retry-After` if
+    sent) and stop after about 3 attempts: report the sprint as stuck `closing`; the next session-start check resumes
+    it. A 409 `sprint_not_active` whose GET shows `closed` means the close already finished. Never start the next
+    sprint before the close is 200 or `closed`.
+  - A close with open work and no target is 422 `carry_over_target_required`: never carry to `backlog` just to get
+    past it; report instead.
+  - Cross-milestone (unfinished tasks would move, and the target is another milestone's sprint or `backlog`): never
+    just move the tasks, which would also let the source milestone close as done. Propose the re-plan (retarget the
+    planned sprint or slip the due date) to the user and apply it only on their confirmation, then close and start, and
+    leave a task note saying why (prose only; see "Notes are prose"). With no interactive user, or if the user declines
+    the re-plan, do NOT close the sprint: leave it active, which keeps its milestone open, and report the rollover as
+    blocked pending a re-plan. The next check finds it.
+  - Name, in the reply to the user or caller, every sprint closed or started, every milestone closed, every retarget
+    or due-date slip, and every rollover left blocked, so a human sees it. A rollover script should be idempotent and
+    run as a dry run first.
+- **Check for a missed Friday when a session starts.** "Today" is the UTC date unless the project states a timezone
+  (sprint dates are date-only; the server never acts on them). One is missed when the current iteration (`active` or
+  `closing`) has an `end_date` before today, or when there is no such iteration and a `planned` sprint's `start_date`
+  is today or earlier. A `closing` iteration is an unfinished rollover: finish its close first. Under the same scope,
+  owner and visibility rules as the Friday rollover, roll over once per missed Friday, oldest first, before other
+  backlog work. A blocked rollover ends the catch-up: report it once (noting new work is landing in the overdue active
+  sprint), then continue with other work. A session cron dies with its session and is only a reminder; this check is
+  the durable rule.
+- **The plugin's CLI has no milestone or sprint verbs yet**, so these calls go through an authenticated client
+  (see "The plugin" below). The exact request shapes are in `<api>/docs` and in AGENTS_API.md: "Milestones —
+  versioned, unlike epics", "Sprints — versioned, one active per project" and its "Close a sprint" recipe.
 - **Never choose a number.** Migration numbers, task keys and other sequence numbers come from
   `POST /projects/{slug}/reservations` with a `namespace`. Never read the highest number and add one.
 - **Always send your agent slug** as `agent` on every task mutation: `claim-next`, `renew`, `complete`, `release`
