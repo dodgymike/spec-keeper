@@ -250,3 +250,82 @@ def test_dynamo_large_sprint_chunks_and_retries(app, project):
     with app.app_context():
         with pytest.raises(BackendUnavailable):
             reader.list_tasks_page(SLUG, {"sprint": "S1", "limit": 10, "offset": 0})
+
+
+# --------------------------------------------------------------------------- #
+# b06e26b7: GET /sprints?state= takes a comma-separated list, so the current
+# sprint (the iteration in `active` OR `closing`) is ONE query on both backends.
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def states_board(app, client, project):
+    """S1 closed, S2 cancelled, S3 closing (a partial close), S4 planned, plus
+    the backlog sprint (always active)."""
+    _plan(app, "S1", "S2", "S3", "S4")
+    assert client.post(f"{API}/sprints", json={"kind": "backlog"}).status_code == 200
+    assert client.post(f"{API}/sprints/S1/start").status_code == 200
+    assert client.post(f"{API}/sprints/S1/close", json={}).status_code == 200
+    assert client.post(f"{API}/sprints/S2/cancel").status_code == 200
+    assert client.post(f"{API}/sprints/S3/start").status_code == 200
+    for i in range(25):
+        r = client.post(f"{API}/tasks", json={"title": f"t{i:02}", "sprint": "S3"})
+        assert r.status_code == 201, r.get_json()
+    first = _call(app, "close_sprint", SLUG, "S3", "S4", max_chunks=1)
+    assert (first.complete, first.sprint.state) == (False, "closing")
+
+
+def _sprint_keys(client, query):
+    r = client.get(f"{API}/sprints?{query}")
+    assert r.status_code == 200, r.get_json()
+    return [s["key"] for s in r.get_json()]
+
+
+def test_sprint_state_filter_takes_a_list(client, states_board):
+    current = _sprint_keys(client, "state=active,closing&kind=iteration")
+    assert current == ["S3"]                                    # the current sprint, while closing
+    assert _sprint_keys(client, "state=closing,active&kind=iteration") == current
+    assert _sprint_keys(client, "state=active,closing") == ["backlog", "S3"]
+    # Single values are unchanged.
+    assert _sprint_keys(client, "state=active") == ["backlog"]
+    assert _sprint_keys(client, "state=closing") == ["S3"]
+    assert _sprint_keys(client, "state=active&kind=iteration") == []
+    # Order is the list order (backlog first, then start_date, key), never the
+    # order the states were named in; a repeat is ignored.
+    assert _sprint_keys(client, "state=planned,closed,cancelled") == ["S1", "S2", "S4"]
+    assert _sprint_keys(client, "state=cancelled,planned,closed") == ["S1", "S2", "S4"]
+    assert _sprint_keys(client, "state=closing,closing") == ["S3"]
+    every = "state=planned,active,closing,closed,cancelled"
+    assert _sprint_keys(client, every) == _sprint_keys(client, "") == [
+        "backlog", "S1", "S2", "S3", "S4"]
+    r = client.get(f"{API}/sprints?state=active,closing&kind=iteration&limit=1")
+    assert [s["key"] for s in r.get_json()] == ["S3"] and r.headers["X-Has-More"] == "false"
+
+
+def test_sprint_state_list_finds_the_active_sprint_too(app, client, project):
+    _plan(app, "S1")
+    assert _sprint_keys(client, "state=active,closing&kind=iteration") == []
+    assert client.post(f"{API}/sprints/S1/start").status_code == 200
+    assert _sprint_keys(client, "state=active,closing&kind=iteration") == ["S1"]
+    assert client.post(f"{API}/sprints/S1/close", json={}).status_code == 200
+    assert _sprint_keys(client, "state=active,closing&kind=iteration") == []
+
+
+@pytest.mark.parametrize("bad", [
+    "", ",", "active,", ",active", "active,,closing", "active,done", "done",
+    "active, closing", "ACTIVE", "active;closing",
+    "planned,active,closing,closed,cancelled,active",          # more than five items
+])
+def test_sprint_state_list_rejects_bad_values(client, project, bad):
+    r = client.get(f"{API}/sprints", query_string={"state": bad})
+    assert r.status_code == 422, (bad, r.get_json())
+
+
+def test_sprint_state_list_in_storage(app, states_board):
+    def keys(state):
+        return [s.key for s in _call(app, "list_sprints", SLUG, state=state)]
+
+    assert keys("active,closing") == keys(("closing", "active")) == ["backlog", "S3"]
+    assert keys("closing") == ["S3"]
+    for bad in ("", "active,", "active,done", ("active", "x"), (),
+                ("planned", "active", "closing", "closed", "cancelled", "active")):
+        with pytest.raises(InvalidInput):
+            keys(bad)

@@ -8563,11 +8563,11 @@ class DynamoBackend:
 
     def list_sprints(self, slug: str, *, state: str | None = None,
                      milestone: str | None = None) -> list[SprintDTO]:
-        SP.require_state_filter(state)
+        states = SP.require_state_filter(state)
         pid = self._milestone_meta_pid(slug)
         return SP.sort_rows([
             self._sprint_dto(it) for it in self._sprint_items(slug, pid)
-            if (state is None or it.get("state") == state)
+            if (states is None or it.get("state") in states)
             and (milestone is None or it.get("milestone_key") == milestone)])
 
     def _sprint_mutate(self, slug: str, ident: str, expected_version, plan) -> SprintDTO:

@@ -229,9 +229,19 @@ def check_patch_allowed(current, clean: dict) -> dict:
 
 
 def require_state_filter(state):
-    if state is not None and state not in STATES:
-        raise InvalidInput("state must be one of: " + ", ".join(STATES) + ".")
-    return state
+    """The ``state`` filter of ``list_sprints`` as a tuple of states, or
+    ``None`` for no filter. Takes one state or a comma-separated list
+    (``"active,closing"``): every listed value must be a known state, empty
+    items and whitespace are refused, at most ``len(STATES)`` items are
+    accepted, and a repeat is ignored. Shared by both backends and by the
+    ``SprintQuery`` schema so they refuse alike."""
+    if state is None:
+        return None
+    parts = state.split(",") if isinstance(state, str) else list(state)
+    if not parts or len(parts) > len(STATES) or any(p not in STATES for p in parts):
+        raise InvalidInput("state must be one of, or a comma-separated list of: "
+                           + ", ".join(STATES) + ".")
+    return tuple(dict.fromkeys(parts))
 
 
 def sort_rows(rows):

@@ -16956,3 +16956,27 @@ the exit-2 deny contract: added "The exit 2 does not depend on that write: a den
 (EPIPE, ENOSPC, closed fd) still exits 2." The README line "A deny exits 2 with the reason on stderr" was left alone:
 CCPLUGIN-65 (in the merge queue) inserts a line directly below it, so an edit there would conflict, and the documented
 contract (deny = exit 2) is unchanged; this change makes the code meet it.
+## 2026-11-29 — feature-runner: b06e26b7 `GET /sprints?state=` takes a comma-separated list
+
+**Change.** `?state=active,closing&kind=iteration` returns the current sprint in ONE query, removing the two-GET window
+(data-reviewer / reliability-reviewer on CCPLUGIN-77) in which a close moves the sprint from one answer to the other.
+`sprints.require_state_filter` (`app/storage/sprints.py`) now parses one state or a comma-separated list into a tuple:
+every item must be in `STATES`, empty items and whitespace are refused, at most `len(STATES)` (5) items, a repeat is
+ignored. Both adapters call it — Postgres `Sprint.state.in_(states)`, DynamoDB `it.get("state") in states` — and both
+still order via `sort_rows`, so the order never depends on the order the states were named in. The `SprintQuery.state`
+schema validator calls the same function (422 on the HTTP path, `InvalidInput` in storage). Single values unchanged.
+
+**Base.** `main` @ 1a81a10, after CCPLUGIN-77 merged (afb59a7). 77's text "`state` takes one value, so query `active`,
+then `closing`" (OpenAPI `state` description, `GET /sprints` docstring, `AGENTS_API.md`) is false after this change, so
+those lines are rewritten rather than appended to.
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing "Sprints" section: under the `GET /sprints` bullet, new bullet
+"**`state` takes a comma-separated list**, so `?state=active,closing&kind=iteration` returns the current sprint in one
+query…"; the recipe block's two-query pair is replaced by `curl -s "$API/sprints?state=active,closing&kind=iteration"`;
+the `claim-next` 204 note (pre-existing "Claim" section) points at the one query. Also the OpenAPI `state` query-param
+description and the `GET /sprints` description.
+
+**Tier.** T3 by path (`app/storage/**`). Gates: reviewer, security, test-engineer, documentation, data-reviewer,
+reliability-reviewer — see the completion note for each verdict's sha. Tests: `tests/test_sprint_filters_api.py`
+(both backends): list vs single value, order independence, repeats, all five states == no filter, paging, 11 refused
+shapes (422), and the storage-level `InvalidInput`.
