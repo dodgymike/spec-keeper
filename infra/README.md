@@ -207,8 +207,10 @@ four metrics and raises two alarms to the cost-alerts topic (about $1/month in a
 
 - **`<name_prefix>-etag-412-project-folders`** (`spec-server-dev-...` in this stack): at least 3 and more than half (strict
   `> 0.5`) of the last hour's `PUT /me/project-folders` writes returned 412. A few 412s are normal lost races (the UI retries
-  each one, so a pure-race hour reads as exactly 0.5 or lower and the `>= 3` guard keeps it out; 0.75 had missed the 28 Nov
-  13:00 regression hour at 0.6, task 9b8b8f02); nearly all failing means If-Match handling regressed. 6496d010 was
+  each one, so a two-writer race hour reads at most 0.5 and the `>= 3` guard keeps it out; 0.75 had missed the 28 Nov
+  13:00 regression hour at 0.6, task 9b8b8f02); nearly all failing means If-Match handling regressed. 3+ simultaneous
+  writers (e.g. three stale tabs), a rebase-conflict give-up, or a retry crossing the hour boundary can also read above
+  0.5 and page, so check the access log for one caller versus many callers before blaming If-Match. 6496d010 was
   Cloudflare weakening the response ETag to `W/"v<n>"`, the client echoing it back, and the server not stripping `W/`.
   Look first at `app/helpers.py` `expected_version_from_request` (shared by both routes), then `app/blueprints/me.py`.
   Filter the access-log group on `status` 412 for the path.
