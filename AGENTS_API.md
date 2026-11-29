@@ -776,7 +776,13 @@ Everything below matters only against a deployed server that has `COGNITO_ISSUER
 **Group → route mapping** (what each call needs; see the table above for the authoritative form):
 `GET`/`HEAD` → read (any of `spec-readers`/`spec-writers`/`spec-admins`); task/epic/reservation/
 note/commit/log/chain mutations → write (`spec-writers` or `spec-admins`); project/agent admin
-(create/update a project or the agent roster) → admin (`spec-admins` only). An agent's Cognito
+(create/update a project or the agent roster) → admin (`spec-admins` only). `POST .../import`
+and the dry-run `POST .../export/diff` (it writes nothing) need write, `GET .../export` needs read,
+and `POST .../tasks/claim-next` needs write; an import can need more: billing when the project or an
+epic names a client (403 otherwise), and for a JSON import that changes them, project admin or manager for
+`sprint_policy`/`sprint_enforce_after`, project admin for any other setting, and project admin for the
+project header (without it the header is a `failed` row, 207, and the rest imports); see "Migrate a SPEC.md
+in and out" and "Clients and project attachments"). An agent's Cognito
 user is placed in whichever group(s) match the work it does.
 
 **Mint a token by hand** — *reference only; not a fallback if the helper fails or is blocked (see below)*
@@ -917,7 +923,11 @@ curl -s -H 'Content-Type: application/json' \
   key (or `public_id`) or `backlog`; `active` for the project's active (or closing) sprint; `none` for tasks
   in no sprint. Nothing matching is **204**, `active` when no sprint is active is **204**, an unknown sprint
   is **404**, a malformed value **422**. The filter also applies to reclaiming expired leases. Example:
-  `{"agent":"alice","sprint":"active"}`.
+  `{"agent":"alice","sprint":"active"}`. Tasks a SPEC.md import creates are in no sprint (SPEC.md has
+  no sprint syntax), or in `backlog` while the project's `effective_sprint_policy` is not `off`, so
+  `sprint: "active"` answers 204 for them until each is moved into the active sprint with a PATCH of `sprint`
+  ("Put a task in a sprint (SPRINT-5)"); `none` (policy `off`) or `backlog` (policy on), or no `sprint`, claims them. A zero
+  `tasks_placed_in_backlog` is expected with the policy `off` (or when every open task already had an open sprint).
 - **Project preference `claim_prefers_active_sprint`** (default `false`; set with `PATCH /projects/{slug}`,
   project admin): when `true` and the body sends no `sprint` (or `null`), the claim first tries the active
   sprint and, only if that finds nothing, claims as if unfiltered, so backlog and unscheduled tasks are still
@@ -2351,7 +2361,9 @@ curl -s -X POST $B/projects/corsearch/import \
 #         "epics_created":5,"epics_updated":0,
 #         "message":"imported: 43 task(s) created, 0 updated, 0 unchanged; ..."}
 
-# Render the backlog back to a SPEC.md mirror:
+# Render the backlog back to a SPEC.md mirror (the `# <title>` line is the project's `name`, else its slug;
+# a SPEC.md import never stores the file's title: set the name at project create, with a project admin's
+# PATCH, or by a project admin's JSON import):
 curl -s $B/projects/corsearch/export > SPEC.md
 
 # Dry-run: what would change vs a local SPEC.md (adoption safety)?

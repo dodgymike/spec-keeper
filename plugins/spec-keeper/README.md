@@ -520,7 +520,9 @@ prints and always exits 0.
 success and on an error line: after a timeout or a 503, re-send with `--idempotency-key <it>` so a claim that did
 land is returned instead of a second task. `claim-next --sprint` sends the SPRINT-11 `sprint` filter (a sprint key,
 `backlog`, `active` or `none`; AGENTS_API.md → "Claim exactly one task"); it is omitted when not given, and only a
-server deployed in wave 28 or later accepts it (an older one answers 422). The CLI has no task-create verb yet, so
+server deployed in wave 28 or later accepts it (an older one answers 422). Tasks a SPEC.md import creates
+are in no sprint (or `backlog`), so `--sprint active` answers 204 for them until they are moved into the active
+sprint (AGENTS_API.md → "Claim exactly one task"). The CLI has no task-create verb yet, so
 set `sprint` on a create with an authenticated client. The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 
