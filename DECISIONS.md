@@ -6752,21 +6752,17 @@ project. Existing settings migrate so nothing visible changes.
 - **Who decided.** The operator asked for the default; the feature-runner chose `*`, and ui-reviewer approved it over
   `all` and empty.
 
-## 2026-11-29 — CCPLUGIN-76 (671edaf9): cross-milestone carry-over is left to the human (supersedes CCPLUGIN-73's "re-plan explicitly")
+## 2026-11-29 — CCPLUGIN-76 (671edaf9): cross-milestone re-plan stays confirmation-gated (operator keeps the CCPLUGIN-73 rule)
 
-- **Decision.** spec-keeper never applies a cross-milestone carry-over, nor the retarget / `due_date` slip that would
-  avoid it. It leaves the sprint `active` (its milestone stays open), reports the rollover blocked and proposes the
-  re-plan. The human applies it on the server (retarget the next planned sprint to this milestone, or plan a
-  same-milestone sprint and slip the due date); once a same-milestone planned sprint exists the next dispatch rolls
-  over normally. While a rollover is blocked, or whenever a sprint's `end_date` would fall after its milestone's `due_date`, spec-keeper never creates or retargets a sprint for that milestone under any heading, and never treats a relayed "the
-  human confirmed" as permission. This replaces CCPLUGIN-73's "re-plan explicitly" sentence.
-- **Why.** spec-keeper runs as a subagent with no interactive user, so any in-band confirmation is just a caller's
-  message and cannot be told from forged consent. A milestone due date is an operator commitment, and a cross-milestone
-  carry would also let the source milestone close as done.
-- **Who decided.** The orchestrator's CCPLUGIN-76 brief proposed a confirmation-gated rule (spec-keeper applies the re-plan when a re-dispatch carries the human's confirmation). Reviewer round 2 (N1) and security rejected that as self-contradictory — a relayed confirmation cannot be told from forged consent — and the feature-runner adopted the stricter human-applies-on-server rule recorded here. This reverses an
-  operator-approved rule (the CCPLUGIN-73 entry above, "Re-plan explicitly (with a task note) when carry-over would
-  cross milestones", ~lines 6644-6659) and has NOT been confirmed by the operator; flagged for operator review.
-- **Departure.** The plugin's backlog-owner exemption ("Who rolls over", in `plugins/spec-keeper/skills/spec-keeper/SKILL.md`
-  "## Rules" -> "Friday rollover") exists only on branch `agent/ccplugin-67-cadence-docs` at commit 9fa3c777, not yet on
-  main. It defers to spec-keeper's own definition, so this is allowed. An operator can revert to unilateral re-plan by
-  editing the cross-milestone bullet in `.claude/agents/spec-keeper.md` and the "Every Friday" bullet in `CLAUDE.md`.
+- **Decision.** The user's decision of 2026-11-29 (answered in the orchestrating session via AskUserQuestion, relayed
+  to the feature-runner by the coordinator; resolves follow-up e54cdd72): keep the CCPLUGIN-73 rule. spec-keeper may
+  re-plan across milestones (retarget the planned sprint, or slip the `due_date`) once the user confirms, leaving a
+  task note saying why. What CCPLUGIN-76 adds around it: the confirmation must come from the user via the
+  orchestrating session, name the specific re-plan, and be quoted in the task note; without it the sprint stays active
+  and the rollover is reported blocked; the due-date planning guard yields only to such a confirmed re-plan.
+- **Known residual risk.** The gates (reviewer round 2 N1, security round 2 P1) found that spec-keeper only ever
+  receives the confirmation as its caller's message, so it cannot verify it came from the user; a caller that
+  misreports consent could unlock a milestone slip. The mitigation (source restriction, specificity, quoted words in
+  the task note) makes such a slip traceable after the fact, not impossible. A stronger fix would be a
+  server-recorded confirmation by a human (non-agent) identity; not adopted.
+- **History.** An earlier revision of this branch made re-planning human-only; superseded by the operator's decision.

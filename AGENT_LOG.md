@@ -16749,3 +16749,17 @@ milestone's sprint (security R3/R5 advisory P2s; both gaps predate this change).
 revert the confirmation-gated cross-milestone rule (DECISIONS 2026-11-29 CCPLUGIN-76). (3) Wording nits:
 spec-keeper.md:50 "never into a blocked rollover" and :101's propose/may-create mix; a milestone `due_date` that falls
 mid-week means spec-keeper can never plan that milestone's final sprint.
+
+### 2026-11-29 — CCPLUGIN-76 revision: operator keeps the CCPLUGIN-73 confirmation rule (feature-runner)
+
+The coordinator relayed the user's answer to follow-up e54cdd72, given in the orchestrating session via
+AskUserQuestion on 2026-11-29: "Keep confirmation rule". The human-only cross-milestone rule from commit ca436f2 is
+reverted. spec-keeper may re-plan across milestones (retarget the planned sprint or slip the `due_date`, with a task
+note) once the user confirms. Wording keeps the forgery risk low without overriding the decision: the confirmation
+must come from the user via the orchestrating session, name the specific re-plan, and be quoted in the task note.
+Without it the sprint stays active and the rollover is reported blocked. The due-date planning guard now yields only
+to such a confirmed re-plan. Everything else from ca436f2 is unchanged. The DECISIONS entry is rewritten as the user's
+decision and records the gates' forgery concern as a known residual risk. Consumer surface: unchanged locations
+(CLAUDE.md "Planning cadence" :160-168; spec-keeper.md "Friday rollover is your duty" cross-milestone sub-bullet
+:84-96 and qualifiers :50, :60, :107). All six gates were re-run on the revised commit; the verdicts and sha are in
+the final report and the task note.
