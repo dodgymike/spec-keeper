@@ -88,14 +88,26 @@ class Client:
         self.origin = origin_of(api_base)
 
     # ------------------------------------------------------------------------------------ transport
-    def request(self, method: str, path: str, body=None, headers=None, query=None):
-        """Returns ``(status, parsed JSON or None, response headers)``; raises ApiError on >= 400."""
+    def request(self, method: str, path: str, body=None, headers=None, query=None, raw_body=None,
+                content_type=None, raw_response=False, read_only=False):
+        """Returns ``(status, parsed JSON or None, response headers)``; raises ApiError on >= 400.
+
+        ``raw_body`` (bytes) with ``content_type`` sends those bytes as-is instead of JSON-encoding ``body`` (the
+        import document, CCPLUGIN-60); the two are exclusive. ``raw_response=True`` returns the response bytes
+        unparsed in place of the JSON (the export document); a GET body that is too large is then a plain
+        error, not ``maybe_applied``, because a read changed nothing (a non-GET keeps ``maybe_applied``). ``read_only=True``
+        marks a non-GET call that writes nothing (the import dry run): its failures map like a GET's. Neither changes
+        any other guarantee. A body shorter than its ``Content-Length`` (the connection closed early) is an error on
+        every path, never a short answer."""
+        if raw_body is not None and (body is not None or not content_type):
+            raise ValueError("a raw body needs a content type and excludes a JSON body")
+        ro = read_only or method == "GET"
         url = self.base + path + (("?" + urllib.parse.urlencode(query)) if query else "")
-        data = json.dumps(body).encode() if body is not None else None
+        data = bytes(raw_body) if raw_body is not None else (json.dumps(body).encode() if body is not None else None)
         for attempt in (0, 1):
             h = {"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})}
             if data is not None:
-                h["Content-Type"] = "application/json"
+                h["Content-Type"] = content_type if raw_body is not None else "application/json"
             if self.tokens is not None:
                 # The token goes only to the approved origin: the URL actually requested must have exactly that
                 # origin (security gate, CCPLUGIN-6), whatever the path or query held.
@@ -128,21 +140,37 @@ class Client:
                 code = code if code and _CODE.fullmatch(code) else None
                 retry = exc.headers.get("Retry-After") if exc.headers else None
                 retry = retry.strip() if isinstance(retry, str) and _RETRY_AFTER.fullmatch(retry.strip()) else None
-                if method != "GET" and exc.code >= 500 and exc.code != 503:
+                if not ro and exc.code >= 500 and exc.code != 503:
                     # A Lambda timeout after the write committed surfaces as an API Gateway 500 (or a 502/504 from the
                     # edge): the mutation may have landed (reliability gate). 503 is the server's "nothing written".
                     raise ApiError(exc.code, "maybe_applied", "the server answered %d; the request may have been "
                                    "applied, so check before re-running" % exc.code, retry) from None
                 raise ApiError(exc.code, code, _short(msg) or "request failed", retry) from None
             except urllib.error.URLError as exc:
-                if method == "GET" or _not_sent(exc.reason):  # a read never "may have been applied"
+                if ro or _not_sent(exc.reason):  # a read never "may have been applied"
                     raise ApiError(0, "network", f"could not reach the Spec Server ({type(exc.reason).__name__})") \
                         from None
                 raise _maybe_applied(exc.reason) from None
             except (TimeoutError, OSError, http.client.HTTPException) as exc:
-                if method == "GET":
+                if ro:
                     raise ApiError(0, "network", f"could not reach the Spec Server ({type(exc).__name__})") from None
                 raise _maybe_applied(exc) from None
+            clen = next((v for k, v in headers.items() if k.lower() == "content-length"), None)
+            if clen is not None and len(raw) <= MAX_RESPONSE_BYTES and str(clen).strip().isdigit() \
+                    and int(str(clen).strip()) != len(raw):
+                # http.client returns a short body with no error when the connection closes early
+                if ro:
+                    raise ApiError(0, "network", "the response was cut short (the connection closed early)")
+                raise ApiError(0, "maybe_applied", "the response was cut short; the request may have been applied, "
+                               "so check before re-running")
+            if raw_response:
+                if len(raw) > MAX_RESPONSE_BYTES and not ro:  # a write may have landed
+                    raise ApiError(0, "maybe_applied", "the response was too large to read; the request may have "
+                                   "been applied, so check before re-running")
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise ApiError(0, "too_large", "the response was larger than the %d byte limit"
+                                   % MAX_RESPONSE_BYTES)
+                return status, raw, headers
             # A 2xx whose body is cut short, too big or not JSON: the server DID act, the answer just did not arrive.
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ApiError(0, "maybe_applied", "the response was too large to read; the request may have been "

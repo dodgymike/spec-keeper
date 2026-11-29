@@ -648,3 +648,38 @@ def test_a_retried_complete_with_if_match_that_already_landed_is_a_replay(run_cl
     assert run_cli("complete", t["public_id"], "--commit", "abc1234", "--if-match", '"v%d"' % v)[0] == 0
     rc, out, _ = run_cli("complete", t["public_id"], "--commit", "abc1234", "--if-match", '"v%d"' % v)
     assert rc == 0 and json.loads(out.splitlines()[0])["replayed"] is True
+
+
+# --------------------------------------------------------------- import / export (CCPLUGIN-60)
+def test_cli_import_dry_run_export_round_trip(run_cli, client, project, tmp_path):
+    doc = tmp_path / "SPEC.md"
+    doc.write_text("# Demo\n\n## Core\n\n- [ ] RT-1 · Round trip task\n- [ ] RT-2 · Second task\n")
+    rc, out, _ = run_cli("import", str(doc))
+    r = json.loads(out)["imported"]
+    assert rc == 0 and r["created"] == 2 and r["failed"] == []
+    rc, out, _ = run_cli("import", str(doc))  # idempotent
+    assert rc == 0 and json.loads(out)["imported"]["created"] == 0
+    rc, out, _ = run_cli("export", "-o", str(tmp_path / "out.md"))
+    assert rc == 0 and json.loads(out)["exported"]["format"] == "markdown"
+    exported = (tmp_path / "out.md").read_text()
+    assert "RT-1" in exported and "Round trip task" in exported
+    rc, out, _ = run_cli("import", str(tmp_path / "out.md"), "--dry-run")  # what we exported differs from nothing
+    msg = json.loads(out)["dry_run"]["message"]
+    assert rc == 0 and "0 new" in msg and "0 changed" in msg and "0 only-in-server" in msg
+    rc, out, _ = run_cli("import", str(tmp_path / "out.md"))  # re-importing the mirror changes nothing
+    r = json.loads(out)
+    assert rc == 0 and "partial" not in r and r["imported"]["failed"] == []
+    assert (r["imported"]["created"], r["imported"]["updated"], r["imported"]["unchanged"]) == (0, 0, 2)
+    # A KEYLESS task (created through the API) cannot ride the SPEC.md mirror (the mirror's keyless rendering is
+    # server defect e7691ed2-31b5-4c83-bd5c-b96f0c196d6d). The JSON document carries it faithfully.
+    keyless = _mk_task(client, project, title="keyless round trip task", sprint="backlog")
+    rc, out, _ = run_cli("export", "-o", str(tmp_path / "out2.md"))
+    assert rc == 0 and "RT-1" in (tmp_path / "out2.md").read_text()
+    rc, out, _ = run_cli("export", "--json", "-o", str(tmp_path / "out.json"))
+    tasks = json.loads((tmp_path / "out.json").read_text())["tasks"]
+    assert rc == 0 and {t["key"] for t in tasks if t.get("key")} >= {"RT-1", "RT-2"}
+    assert keyless["public_id"] in {t["public_id"] for t in tasks} and len(tasks) == 3
+    rc, out, _ = run_cli("import", str(tmp_path / "out.json"))  # the JSON document imports back, unchanged
+    r = json.loads(out)
+    assert rc == 0 and "partial" not in r and r["imported"]["failed"] == []
+    assert (r["imported"]["created"], r["imported"]["updated"], r["imported"]["unchanged"]) == (0, 0, len(tasks))

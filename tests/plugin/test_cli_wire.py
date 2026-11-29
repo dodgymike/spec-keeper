@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import urllib.error
 
@@ -1363,3 +1364,559 @@ def test_usage_text_lists_sprint(capsys):
     except SystemExit:
         pass
     assert "--sprint" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ import / export (CCPLUGIN-60)
+class Raw:
+    """Answers every request with (status, content-type, bytes); records them."""
+    def __init__(self, status=200, ctype="application/json", body=b"{}", error=None):
+        self.reqs, self.reply, self.error = [], (status, ctype, body), error
+
+    def __call__(self, req, timeout=None):
+        self.reqs.append(req)
+        if self.error:
+            raise self.error
+        status, ctype, body = self.reply
+        r = _R(status, body)
+        r.headers = {"Content-Type": ctype}
+        return r
+
+    @property
+    def last(self):
+        r = self.reqs[-1]
+        return r.get_method(), r.full_url, {k.lower(): v for k, v in r.header_items()}, r.data
+
+
+MD = "# Demo\n\n## E\n\n- [ ] T-1 · A task\n"
+
+
+def test_request_raw_body_sends_bytes_and_content_type():
+    f = Raw()
+    client(f).request("POST", "/import", raw_body=b"# x\xc3\xa9", content_type="text/markdown")
+    m, url, h, data = f.last
+    assert (m, url.endswith("/projects/proj/import"), h["content-type"], data) == \
+        ("POST", True, "text/markdown", b"# x\xc3\xa9")
+    with pytest.raises(ValueError):
+        client(f).request("POST", "/import", body={"a": 1}, raw_body=b"x", content_type="text/markdown")
+    with pytest.raises(ValueError):
+        client(f).request("POST", "/import", raw_body=b"x")
+
+
+def test_request_json_behaviour_is_unchanged():
+    f = Fake()
+    st, d, _ = client(f).request("POST", "/x", {"a": "é"})
+    assert st == 200 and d["status"] == "todo"
+    assert f.last[2]["content-type"] == "application/json" and f.last[3] == {"a": "é"}
+    f2 = Raw(ctype="text/markdown", body=b"# not json")
+    with pytest.raises(api.ApiError) as ei:  # a JSON caller still gets maybe_applied for a non-JSON 2xx
+        client(f2).request("POST", "/x", {"a": 1})
+    assert ei.value.code == "maybe_applied"
+
+
+def test_raw_response_returns_bytes_and_a_get_failure_is_not_maybe_applied(monkeypatch):
+    st, raw, h = client(Raw(ctype="text/markdown", body=b"# doc")).request("GET", "/export", raw_response=True)
+    assert (st, raw) == (200, b"# doc")
+    monkeypatch.setattr(api, "MAX_RESPONSE_BYTES", 4)
+    with pytest.raises(api.ApiError) as ei:
+        client(Raw(ctype="text/markdown", body=b"# too big")).request("GET", "/export", raw_response=True)
+    assert ei.value.code == "too_large" and ei.value.code != "maybe_applied"
+
+
+def test_import_markdown_wire(env):
+    f = Raw(200, "application/json", b'{"created": 1, "failed": []}')
+    env.use(f)
+    rc, out, _ = env.go("import", env.text(MD, "SPEC.md"))
+    assert rc == 0 and json.loads(out) == {"imported": {"created": 1, "failed": []}}
+    m, url, h, data = f.last
+    assert (m, url.split("/projects/proj")[1], h["content-type"], data) == ("POST", "/import", "text/markdown",
+                                                                           MD.encode())
+    assert not env.pending()
+
+
+def test_import_json_document_is_detected_and_sent_unmodified(env):
+    doc = b'  {"project":  {"slug": "p"},\n "tasks": []}\n'
+    f = Raw(200, "application/json", b'{"created": 0}')
+    env.use(f)
+    rc, out, _ = env.go("import", env.text(doc, "x.dat"))
+    assert rc == 0
+    assert f.last[2]["content-type"] == "application/json" and f.last[3] == doc  # not re-serialised
+    # a markdown file that merely starts with a brace, or broken JSON, is markdown
+    # ("[1]" moved to the refusal test: valid non-object JSON is now a usage error, not markdown)
+    for text in ("{not json}\n", "{\"a\": 1} trailing"):
+        env.use(Raw())
+        env.go("import", env.text(text, "y.md"))
+        assert env.fake.last[2]["content-type"] == "text/markdown"
+
+
+def test_import_207_exits_0_and_marks_partial(env):
+    env.use(Raw(207, "application/json", b'{"created": 1, "failed": [{"key": "T-2"}]}'))
+    rc, out, _ = env.go("import", env.text(MD))
+    assert rc == 0 and json.loads(out)["partial"] is True and json.loads(out)["imported"]["failed"]
+
+
+def test_import_dry_run_posts_to_the_diff_route(env):
+    f = Raw(200, "application/json", b'{"message": "diff vs posted: 0 new"}')
+    env.use(f)
+    rc, out, _ = env.go("import", env.text(MD), "--dry-run")
+    assert rc == 0 and json.loads(out) == {"dry_run": {"message": "diff vs posted: 0 new"}}
+    assert f.last[1].endswith("/projects/proj/export/diff") and f.last[2]["content-type"] == "text/markdown"
+
+
+def test_import_dry_run_refuses_a_json_document(env):
+    f = Raw()
+    env.use(f)
+    rc, out, err = env.go("import", env.text('{"tasks": []}'), "--dry-run")
+    assert rc == 2 and f.reqs == [] and "SPEC.md only" in err
+
+
+def test_import_size_cap_utf8_and_missing_file(env):
+    f = Raw()
+    env.use(f)
+    rc, _, err = env.go("import", env.text(b"a" * (cli.MAX_DOC_BYTES + 1)))
+    assert rc == 2 and "longer than" in err
+    rc, _, err = env.go("import", env.text(b"a" * cli.MAX_DOC_BYTES, "ok.md"))
+    assert rc == 0  # exactly at the cap is accepted
+    rc, _, err = env.go("import", env.text(b"\xff\xfe", "bad.md"))
+    assert rc == 2 and "UTF-8" in err
+    rc, _, err = env.go("import", str(env.tmp / "nope.md"))
+    assert rc == 2
+    rc, _, err = env.go("import", str(env.tmp))  # a directory
+    assert rc == 2
+    assert len(f.reqs) == 1
+
+
+def test_import_refuses_a_plugin_secret_file(env, monkeypatch):
+    p = env.text("secret", "creds.dat")
+    monkeypatch.setattr(cli, "_refused_paths", lambda: [p])
+    env.use(Raw())
+    rc, out, err = env.go("import", p)
+    assert rc == 2 and "secret" in err and env.fake.reqs == []
+
+
+def test_import_5xx_is_maybe_applied_and_errors_never_carry_the_body(env):
+    body = "# TOP-SECRET-BODY\n"
+    env.use(Fake(error=(500, "text/plain", b"boom", {})))
+    rc, out, _ = env.go("import", env.text(body))
+    assert rc == 7 and "maybe_applied" in out and "TOP-SECRET-BODY" not in out
+    env.use(Raw(error=urllib.error.URLError(TimeoutError())))
+    rc, out, _ = env.go("import", env.text(body))
+    assert rc == 7 and "TOP-SECRET-BODY" not in out
+
+
+def test_import_needs_no_agent(env, monkeypatch):
+    monkeypatch.delenv("SPECKEEPER_AGENT")
+    env.use(Raw())
+    assert env.go("import", env.text(MD))[0] == 0
+    assert env.go("export")[0] != 2
+
+
+def _export_env(env, body=b"# Demo\n", ctype="text/markdown; charset=utf-8"):
+    f = Raw(200, ctype, body)
+    env.use(f)
+    return f
+
+
+def test_export_to_stdout_is_the_raw_document(env, monkeypatch, capsys):
+    f = _export_env(env, "# Démo\n".encode())
+    out = io.BytesIO()
+
+    class Stdout:
+        buffer = out
+
+        def write(self, s):
+            raise AssertionError("text write")
+    monkeypatch.setattr(sys, "stdout", Stdout())
+    rc = cli.main(["export"])
+    assert rc == 0 and out.getvalue() == "# Démo\n".encode()
+    m, url, h, _ = f.last
+    assert (m, url.split("/projects/proj")[1], h["accept"]) == ("GET", "/export", "text/markdown")
+
+
+def test_export_json_query(env):
+    f = _export_env(env, b'{"tasks": []}', "application/json")
+    rc, out, _ = env.go("export", "--json", "-o", str(env.tmp / "d.json"))
+    assert rc == 0 and f.last[1].endswith("/projects/proj/export?format=json")
+    assert json.loads(out) == {"exported": {"path": str(env.tmp / "d.json"), "format": "json", "bytes": 13}}
+    assert (env.tmp / "d.json").read_bytes() == b'{"tasks": []}'
+
+
+def test_export_output_is_atomic_replaces_symlink_and_leaves_no_temp(env):
+    _export_env(env, b"# new\n")
+    target = env.tmp / "elsewhere.txt"
+    target.write_text("keep")
+    link = env.tmp / "SPEC.md"
+    link.symlink_to(target)
+    rc, out, _ = env.go("export", "-o", str(link))
+    assert rc == 0 and json.loads(out)["exported"]["bytes"] == 6 and json.loads(out)["exported"]["format"] == "markdown"
+    assert not link.is_symlink() and link.read_bytes() == b"# new\n"
+    assert target.read_text() == "keep"  # the symlink's target was not written through
+    assert [p.name for p in env.tmp.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_export_output_refuses_secret_files_and_bad_paths(env, monkeypatch):
+    secret = env.text("secret", "creds.dat")
+    monkeypatch.setattr(cli, "_refused_paths", lambda: [secret, str(env.tmp / "not-yet.dat")])
+    f = _export_env(env)
+    for target in (secret, str(env.tmp / "not-yet.dat")):
+        rc, _, err = env.go("export", "-o", target)
+        assert rc == 2 and "secret" in err
+    assert open(secret).read() == "secret" and f.reqs == []
+    assert env.go("export", "-o", str(env.tmp))[0] == 2  # a directory
+    assert env.go("export", "-o", str(env.tmp / "no" / "dir" / "x"))[0] == 2
+    assert f.reqs == []
+
+
+def test_export_non_json_answer_is_a_plain_error_not_maybe_applied(env):
+    env.use(Raw(200, "text/html", b"<html>edge page</html>"))
+    rc, out, _ = env.go("export")
+    assert rc == 1 and "maybe_applied" not in out and "edge page" not in out
+    env.use(Raw(200, "text/markdown", b"# x"))
+    rc, out, _ = env.go("export", "--json")  # asked for JSON, got markdown
+    assert rc == 1 and "maybe_applied" not in out
+    env.use(Raw(error=urllib.error.URLError(TimeoutError())))
+    rc, out, _ = env.go("export")
+    assert rc == 1 and "maybe_applied" not in out
+
+
+# ---- CCPLUGIN-60 test-engineer gap fills
+def test_401_re_mint_resends_the_raw_body_and_content_type():
+    f = Raw(error=urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(b'{"code":"unauthorized"}')))
+    t = Tok()
+    with pytest.raises(api.ApiError) as e:
+        client(f, t).request("POST", "/import", raw_body=b"# \xc3\xa9\n", content_type="text/markdown")
+    assert e.value.status == 401 and len(f.reqs) == 2 and t.inv == 1
+    for r in f.reqs:
+        assert r.data == b"# \xc3\xa9\n" and r.get_header("Content-type") == "text/markdown"
+    assert f.reqs[1].get_header("Authorization") == "Bearer tok2"
+
+
+def test_import_cap_boundary_is_exact_and_a_json_array_is_refused(env):
+    f = Raw()
+    env.use(f)
+    assert cli._read_doc(env.text(b"a" * cli.MAX_DOC_BYTES, "at.md"))[1] == "text/markdown"
+    with pytest.raises(cli._Usage):
+        cli._read_doc(env.text(b"a" * (cli.MAX_DOC_BYTES + 1), "over.md"))
+    # Changed on a gate finding (reviewer P2-3), not to make a test pass: valid JSON that is not an object used to be
+    # sent as markdown and silently import nothing; it is now refused before anything is sent.
+    for i, doc in enumerate((b'[{"a": 1}]', b"42", b'"str"', b"null", b"true")):
+        rc, _, err = env.go("import", env.text(doc, f"nonobj{i}.json"))
+        assert rc == 2 and "neither a SPEC.md nor an export document" in err
+    assert f.reqs == []
+    assert cli._read_doc(env.text(b"[ ] not json", "md.md"))[1] == "text/markdown"  # unparsable: still markdown
+    assert cli._read_doc(env.text(b"-1 item", "md2.md"))[1] == "text/markdown"
+
+
+def test_import_refuses_secret_by_hard_link_and_symlink(env, monkeypatch, tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text("pw")
+    hard, soft = tmp_path / "hard", tmp_path / "soft"
+    os.link(secret, hard)
+    soft.symlink_to(secret)
+    monkeypatch.setattr(cli, "_refused_paths", lambda: [str(secret)])
+    f = Raw()
+    env.use(f)
+    for p in (secret, hard, soft):
+        rc, out, err = env.go("import", str(p))
+        assert rc == 2 and "secret" in err and "pw" not in out + err
+    assert f.reqs == []
+
+
+def test_export_output_refuses_secret_by_hard_link_and_symlink(env, monkeypatch, tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text("pw")
+    hard, soft = tmp_path / "hard", tmp_path / "soft"
+    os.link(secret, hard)
+    soft.symlink_to(secret)
+    monkeypatch.setattr(cli, "_refused_paths", lambda: [str(secret)])
+    f = _export_env(env)
+    for p in (hard, soft):
+        rc, _, err = env.go("export", "-o", str(p))
+        assert rc == 2 and "secret" in err
+    assert secret.read_text() == "pw" and f.reqs == []
+
+
+def test_export_write_and_replace_failures_leave_no_temp_and_keep_the_target(env, monkeypatch, tmp_path):
+    _export_env(env, b"# new\n")
+    target = tmp_path / "SPEC.md"
+    target.write_text("old")
+
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+    for name in ("replace", "fsync"):
+        with monkeypatch.context() as m:
+            m.setattr(cli.os, name, boom)
+            rc, _, err = env.go("export", "-o", str(target))
+        assert rc == 2 and "cannot write" in err and target.read_text() == "old"
+        assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_export_http_failure_is_exit_1_not_7_and_charset_markdown_is_accepted(env):
+    env.use(Raw(error=urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"boom"))))
+    rc, out, _ = env.go("export")
+    assert rc == 1 and "maybe_applied" not in out
+    _export_env(env, b"# ok\n", "text/markdown; charset=utf-8")
+    assert env.go("export", "-o", str(env.tmp / "o.md"))[0] == 0
+
+
+# ---- CCPLUGIN-60 fix round (reviewer + security gates)
+def _stdout_failing(monkeypatch, where, exc):
+    class Buf:
+        def write(self, b):
+            if where == "write":
+                raise exc
+            return len(b)
+
+        def flush(self):
+            if where == "flush":
+                raise exc
+
+    class Stdout:
+        buffer = Buf()
+    monkeypatch.setattr(sys, "stdout", Stdout())
+
+
+@pytest.mark.parametrize("where", ["write", "flush"])
+def test_export_to_stdout_failure_is_a_non_zero_exit_with_a_stderr_line(env, monkeypatch, capsys, where):
+    _export_env(env, b"# x\n")
+    _stdout_failing(monkeypatch, where, OSError(28, "No space left on device"))
+    assert cli.main(["export"]) == cli.EXIT["error"]
+    assert "could not write the export" in capsys.readouterr().err
+
+
+def test_export_to_a_broken_pipe_exits_non_zero_quietly(env, monkeypatch, capsys):
+    _export_env(env, b"# x\n")
+    _stdout_failing(monkeypatch, "flush", BrokenPipeError())
+    assert cli.main(["export"]) == cli.EXIT["error"]
+    assert capsys.readouterr().err == ""
+
+
+def test_import_detects_a_json_object_behind_a_bom_and_sends_the_original_bytes(env):
+    doc = b'\xef\xbb\xbf \n{"tasks": []}'
+    data, ct = cli._read_doc(env.text(doc, "bom.json"))
+    assert (data, ct) == (doc, "application/json")
+    # the server accepts ONE leading BOM then whitespace; whitespace then a BOM, or two BOMs, is not JSON there
+    for bad in (b' \xef\xbb\xbf{"tasks": []}', b'\xef\xbb\xbf\xef\xbb\xbf{"tasks": []}'):
+        assert cli._read_doc(env.text(bad, "badbom.json"))[1] == "text/markdown"
+    assert cli._read_doc(env.text(b"\xef\xbb\xbf# Spec\n", "bom.md"))[1] == "text/markdown"
+    rc, _, err = env.go("import", env.text(b"\xef\xbb\xbf[1]", "bomarr.json"))
+    assert rc == 2 and "neither a SPEC.md" in err
+
+
+def test_raw_response_on_a_non_get_keeps_maybe_applied_when_too_large(monkeypatch):
+    monkeypatch.setattr(api, "MAX_RESPONSE_BYTES", 4)
+    with pytest.raises(api.ApiError) as ei:
+        client(Raw(ctype="text/markdown", body=b"# too big")).request("POST", "/x", raw_response=True)
+    assert ei.value.code == "maybe_applied"
+
+
+def test_write_atomic_fsyncs_the_directory_and_ignores_its_failure(tmp_path, monkeypatch):
+    synced = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        synced.append(os.path.isdir(f"/proc/self/fd/{fd}"))
+        return real_fsync(fd)
+    monkeypatch.setattr(cli.os, "fsync", fsync)
+    cli._write_atomic(str(tmp_path / "a.md"), b"x")
+    assert synced == [False, True] and (tmp_path / "a.md").read_bytes() == b"x"
+
+    def fsync_dir_fails(fd):
+        if os.path.isdir(f"/proc/self/fd/{fd}"):
+            raise OSError(5, "EIO")
+        return real_fsync(fd)
+    monkeypatch.setattr(cli.os, "fsync", fsync_dir_fails)
+    cli._write_atomic(str(tmp_path / "b.md"), b"y")
+    assert (tmp_path / "b.md").read_bytes() == b"y"
+
+
+def test_export_target_that_does_not_exist_yet_obeys_the_credentials_recovery_name_rule(tmp_path, monkeypatch):
+    paths = load_speckeeper("paths")
+    cdir = tmp_path / "cfg"
+    cdir.mkdir()
+    cred = str(cdir / "trusted.json")
+    monkeypatch.setattr(paths, "trusted_credentials_file", lambda: cred)
+    monkeypatch.setattr(cli, "_refused_paths", lambda: [])
+    link = tmp_path / "via-link"
+    link.symlink_to(cdir)
+    for target in (cred, str(cdir / ".abc123.trusted.json"), str(link / ".ff00.trusted.json"),
+                   str(cdir / ".." / "cfg" / "trusted.json")):
+        with pytest.raises(cli._Usage, match="secret"):
+            cli._check_export_target(target)
+    cli._check_export_target(str(cdir / "SPEC.md"))  # another name in the same directory is fine
+    cli._check_export_target(str(tmp_path / "trusted.json"))  # the same name elsewhere is fine
+
+
+def test_export_rechecks_the_target_just_before_writing(env, monkeypatch):
+    _export_env(env, b"# new\n")
+    target = env.tmp / "SPEC.md"
+    calls = []
+    real = cli._check_export_target
+
+    def check(p):
+        calls.append(p)
+        if len(calls) == 2:  # the path turned into a secret while the request was in flight
+            raise cli._Usage("speckeeper: refusing to write over a plugin secret file")
+        real(p)
+    monkeypatch.setattr(cli, "_check_export_target", check)
+    rc, _, err = env.go("export", "-o", str(target))
+    assert rc == 2 and "secret" in err and len(calls) == 2 and not target.exists()
+
+
+def test_stdin_that_is_a_regular_secret_file_is_refused(env, monkeypatch, tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text("pw")
+    monkeypatch.setattr(cli, "_refused_paths", lambda: [str(secret)])
+    with open(secret, "rb") as fh:
+        class In:
+            buffer = fh
+
+            def fileno(self):
+                return fh.fileno()
+        monkeypatch.setattr(sys, "stdin", In())
+        rc, out, err = env.go("note", TID, "--body-file", "-")
+    assert rc == 2 and "secret" in err and "pw" not in out + err and env.fake.reqs == []
+    other = tmp_path / "other.txt"
+    other.write_text("fine")
+    with open(other, "rb") as fh:
+        class In2:
+            buffer = fh
+
+            def fileno(self):
+                return fh.fileno()
+        monkeypatch.setattr(sys, "stdin", In2())
+        assert env.go("note", TID, "--body-file", "-")[0] == 0
+
+
+# ---- CCPLUGIN-60 fix round 2
+class Short(Raw):
+    """Declares more bytes than it delivers: the connection closed early (http.client returns the short body)."""
+    def __call__(self, req, timeout=None):
+        r = super().__call__(req, timeout)
+        r.headers["content-length"] = str(len(self.reply[2]) + 50)  # lower-case: the lookup is case-insensitive
+        return r
+
+
+def test_a_response_shorter_than_its_content_length_is_an_error_on_every_path():
+    body = b'{"a": 1}'
+    with pytest.raises(api.ApiError) as ei:
+        client(Short(body=body)).request("GET", "/x")
+    assert ei.value.code == "network"
+    with pytest.raises(api.ApiError) as ei:
+        client(Short(body=body)).request("GET", "/export", raw_response=True)
+    assert ei.value.code == "network"
+    with pytest.raises(api.ApiError) as ei:
+        client(Short(body=body)).request("POST", "/x", {"a": 1})
+    assert ei.value.code == "maybe_applied"
+    with pytest.raises(api.ApiError) as ei:
+        client(Short(body=body)).request("POST", "/export/diff", raw_body=b"x", content_type="text/markdown",
+                                         read_only=True)
+    assert ei.value.code == "network"
+
+    class Exact(Raw):
+        def __call__(self, req, timeout=None):
+            r = super().__call__(req, timeout)
+            r.headers["Content-Length"] = str(len(body))
+            return r
+    assert client(Exact(body=body)).request("GET", "/x")[1] == {"a": 1}
+
+
+def test_a_truncated_export_keeps_the_existing_target_and_leaves_no_temp(env):
+    target = env.tmp / "SPEC.md"
+    target.write_bytes(b"# the good mirror\n")
+    env.use(Short(200, "text/markdown", b"# trunc"))
+    rc, out, _ = env.go("export", "-o", str(target))
+    assert rc == 1 and "network" in out
+    assert target.read_bytes() == b"# the good mirror\n"
+    assert [p.name for p in env.tmp.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_a_truncated_export_to_stdout_writes_nothing_and_exits_non_zero(env, monkeypatch, capsys):
+    env.use(Short(200, "application/json", b'{"tasks": ['))
+    out = io.BytesIO()
+
+    class Stdout:
+        buffer = out
+
+        def write(self, s):  # the JSON error line
+            return len(s)
+
+        def flush(self):
+            pass
+    monkeypatch.setattr(sys, "stdout", Stdout())
+    assert cli.main(["export", "--json"]) == 1
+    assert out.getvalue() == b""
+
+
+def test_export_json_must_be_a_json_object(env, tmp_path):
+    for bad in (b'{"tasks": [', b"[1]", b"42"):
+        env.use(Raw(200, "application/json", bad))
+        rc, out, _ = env.go("export", "--json", "-o", str(tmp_path / "e.json"))
+        assert rc == 1 and "bad_response" in out and not (tmp_path / "e.json").exists()
+
+
+def test_import_retry_safe_flag_for_json_documents_without_public_ids(env):
+    def run(doc, err):
+        env.use(Raw(error=err) if not isinstance(err, tuple) else Fake(error=err))
+        rc, out, _ = env.go("import", env.text(doc, "d.json"))
+        return rc, json.loads(out)["error"]
+    no_id = json.dumps({"tasks": [{"public_id": "a1", "title": "x"}, {"title": "y"}]})
+    all_id = json.dumps({"tasks": [{"public_id": "a1", "title": "x"}]})
+    for err, code in ((urllib.error.URLError(TimeoutError()), 7), ((500, "text/plain", b"boom", {}), 7),
+                      ((503, "application/json", b'{"code": "unavailable"}', {}), 6)):
+        rc, e = run(no_id, err)
+        assert rc == code and e["retry_safe"] is False and "duplicate" in e["hint"]
+        rc, e = run(all_id, err)
+        assert rc == code and "retry_safe" not in e and "hint" not in e
+    rc, e = run(MD, urllib.error.URLError(TimeoutError()))  # a SPEC.md is always safe to re-run
+    assert rc == 7 and "retry_safe" not in e
+
+
+def test_dry_run_timeout_is_a_plain_network_error(env):
+    env.use(Raw(error=urllib.error.URLError(TimeoutError())))
+    rc, out, _ = env.go("import", env.text(MD), "--dry-run")
+    assert rc == 1 and "network" in out and "maybe_applied" not in out
+    env.use(Fake(error=(500, "text/plain", b"boom", {})))
+    rc, out, _ = env.go("import", env.text(MD), "--dry-run")
+    assert rc == 1 and "maybe_applied" not in out and '"status":500' in out
+    env.use(Fake(error=(503, "application/json", b'{"code": "unavailable"}', {})))
+    rc, out, _ = env.go("import", env.text(MD), "--dry-run")
+    assert rc == 6 and "maybe_applied" not in out
+
+
+def test_write_atomic_cleans_up_when_fdopen_or_an_interrupt_strikes(tmp_path, monkeypatch):
+    closed = []
+    real_close = os.close
+
+    def bad_fdopen(fd, *a, **k):
+        raise OSError(24, "too many open files")
+    monkeypatch.setattr(cli.os, "fdopen", bad_fdopen)
+    monkeypatch.setattr(cli.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
+    with pytest.raises(OSError):
+        cli._write_atomic(str(tmp_path / "a.md"), b"x")
+    assert closed and list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+
+    def interrupt(fd):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli.os, "fsync", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli._write_atomic(str(tmp_path / "b.md"), b"x")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stdout_failure_mutes_fd_1_when_it_is_real(env, monkeypatch):
+    called = []
+    monkeypatch.setattr(cli.os, "dup2", lambda a, b: called.append(b))
+
+    class Buf:
+        def write(self, b):
+            raise OSError(28, "full")
+
+    class Stdout:
+        buffer = Buf()
+
+        def fileno(self):
+            return 1
+    _export_env(env, b"# x\n")
+    monkeypatch.setattr(sys, "stdout", Stdout())
+    assert cli.main(["export"]) == 1 and called == [1]

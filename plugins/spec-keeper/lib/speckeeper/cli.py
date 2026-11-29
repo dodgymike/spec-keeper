@@ -12,6 +12,8 @@
     speckeeper note <task> --body-file F           (F may be "-" for stdin)
     speckeeper reserve <namespace>
     speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]   (CCPLUGIN-59; see enrol.py)
+    speckeeper import <file|-> [--dry-run]         (CCPLUGIN-60; a SPEC.md or a JSON export document, up to 4 MiB)
+    speckeeper export [--json] [-o PATH]           (CCPLUGIN-60; the document on stdout, or written to PATH)
     speckeeper lock acquire <resource> [--ttl S] [--note-file F]
     speckeeper lock renew <resource> --fence N [--ttl S]
     speckeeper lock release <resource> --fence N
@@ -19,6 +21,10 @@
 * ``--agent`` (or ``$SPECKEEPER_AGENT``, else ``$AGENT_USERNAME``) is ALWAYS sent, on every task mutation
   (claim-next, renew, complete, release, status): on the deployed server the verified identity is a namespaced alias,
   never the slug, and an owned task refuses a change that names no agent (409 ``lease_not_held``).
+* ``import`` and ``export`` do not need ``--agent``: the token attributes them. Re-running ``import`` after exit 7
+  (``maybe_applied``) is safe for a SPEC.md or a document produced by ``export --json`` (a JSON task with no
+  ``public_id`` gets a new id each time, so the error then carries ``"retry_safe": false``); a 207 (``failed`` or ``plan_failed`` is non-empty) exits 0 with ``"partial": true``
+  and the server's ``failed``/``plan_failed`` lists in the output.
 * Free text comes from a file or stdin, never from a shell-quoted argument.
 * Output: one JSON object on stdout, plus, for task-scoped verbs, a final machine line
   ``speckeeper-event: <nonce>`` on stdout AND stderr for the binder (CCPLUGIN-8; stderr survives a stdout
@@ -38,6 +44,7 @@ import sys
 from speckeeper import __version__
 
 MAX_TEXT_BYTES = 16384  # the server's MAX_TEXT_LEN
+MAX_DOC_BYTES = 4 * 1024 * 1024  # the server's default MAX_CONTENT_LENGTH: the largest import body it accepts
 _AGENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,199}", re.ASCII)
 _IDEM = re.compile(r"[A-Za-z0-9_-]{8,128}", re.ASCII)
 EXIT = {"ok": 0, "error": 1, "usage": 2, "empty": 3, "conflict": 4, "waf": 5, "unavailable": 6, "check": 7}
@@ -59,6 +66,21 @@ def _refused_paths() -> list[str]:
     return [p for p in out if p]
 
 
+def _cred_rule():
+    """``(stat of the credentials directory, its path, name predicate)`` or None. The predicate matches the
+    credentials basename and enrol's ``.<hex>.<basename>`` recovery file (NOT every file in that directory)."""
+    try:
+        from speckeeper import paths
+        cred = paths.trusted_credentials_file()
+        cdir = os.stat(os.path.dirname(cred)) if cred else None
+    except Exception:  # noqa: BLE001
+        return None
+    if cdir is None:
+        return None
+    base = os.path.basename(cred)
+    return cdir, os.path.dirname(cred), (lambda n: n == base or (n.startswith(".") and n.endswith("." + base)))
+
+
 def _is_refused(fd: int, path: str) -> bool:
     """The opened file IS one of the plugin's secret files: same device and inode (a hard link or a symlink swapped in
     after a path check cannot slip past), or the same real path."""
@@ -66,17 +88,9 @@ def _is_refused(fd: int, path: str) -> bool:
         st = os.fstat(fd)
     except OSError:
         return True
-    try:
-        from speckeeper import paths
-        cred = paths.trusted_credentials_file()
-        cdir = os.stat(os.path.dirname(cred)) if cred else None
-    except Exception:  # noqa: BLE001
-        cdir = None
-    if cdir is not None:  # enrol's ``.<hex>.<basename>`` recovery file (NOT every file in that directory)
-        base = os.path.basename(cred)
-
-        def _is_cred_name(n: str) -> bool:
-            return n == base or (n.startswith(".") and n.endswith("." + base))
+    rule = _cred_rule()
+    if rule is not None:
+        cdir, cdir_path, _is_cred_name = rule
         try:
             pst = os.stat(os.path.dirname(os.path.realpath(path)))
             if (pst.st_dev, pst.st_ino) == (cdir.st_dev, cdir.st_ino) and _is_cred_name(
@@ -85,7 +99,7 @@ def _is_refused(fd: int, path: str) -> bool:
         except OSError:
             pass
         try:  # a hard link to such a file, placed elsewhere, is the same inode
-            with os.scandir(os.path.dirname(cred)) as it:
+            with os.scandir(cdir_path) as it:
                 for ent in it:
                     try:
                         es = ent.stat(follow_symlinks=False)
@@ -105,32 +119,173 @@ def _is_refused(fd: int, path: str) -> bool:
     return os.path.realpath(path) in [os.path.realpath(p) for p in _refused_paths()]
 
 
-def _read_text(path: str) -> str:
-    """Free text from a regular file, or stdin for ``-``: at most 16 KiB of UTF-8. A FIFO or device never blocks,
-    a symlink is followed only to a regular file, and the plugin's secret files are refused."""
+def _read_bytes(path: str, limit: int, noun: str) -> bytes:
+    """Up to ``limit`` + 1 bytes (the caller checks the cap) from a regular file, or stdin for ``-``. A FIFO or
+    device never blocks, a symlink is followed only to a regular file, and the plugin's secret files are refused."""
     if path == "-":
-        data = sys.stdin.buffer.read(MAX_TEXT_BYTES + 1)
-    else:
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        except OSError as e:
-            raise _Usage(f"speckeeper: cannot open the text file ({e.strerror})") from None
-        try:
-            if _is_refused(fd, path):
+            sfd = sys.stdin.fileno()
+            if stat.S_ISREG(os.fstat(sfd).st_mode) and _is_refused(sfd, "-"):  # ``< secret`` redirected in
                 raise _Usage("speckeeper: refusing to send a plugin secret file as text")
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise _Usage("speckeeper: the text file must be a regular file (or - for stdin)")
-            data = os.read(fd, MAX_TEXT_BYTES + 1)
-        except OSError as e:
-            raise _Usage(f"speckeeper: cannot read the text file ({e.strerror})") from None
-        finally:
-            os.close(fd)
+        except (OSError, ValueError, AttributeError):  # no real fd (a test stream): nothing to inspect
+            pass
+        return sys.stdin.buffer.read(limit + 1)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        raise _Usage(f"speckeeper: cannot open the {noun} ({e.strerror})") from None
+    try:
+        if _is_refused(fd, path):
+            raise _Usage("speckeeper: refusing to send a plugin secret file as text")
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _Usage(f"speckeeper: the {noun} must be a regular file (or - for stdin)")
+        chunks, got = [], 0
+        while got <= limit:
+            b = os.read(fd, min(1 << 20, limit + 1 - got))
+            if not b:
+                break
+            chunks.append(b)
+            got += len(b)
+        return b"".join(chunks)
+    except OSError as e:
+        raise _Usage(f"speckeeper: cannot read the {noun} ({e.strerror})") from None
+    finally:
+        os.close(fd)
+
+
+def _read_text(path: str) -> str:
+    """Free text from a regular file, or stdin for ``-``: at most 16 KiB of UTF-8."""
+    data = _read_bytes(path, MAX_TEXT_BYTES, "text file")
     if len(data) > MAX_TEXT_BYTES:
         raise _Usage(f"speckeeper: text longer than {MAX_TEXT_BYTES} bytes")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         raise _Usage("speckeeper: the text is not UTF-8") from None
+
+
+def _read_doc(path: str) -> tuple[bytes, str]:
+    """An import document: at most 4 MiB of UTF-8, returned as the raw bytes (sent as-is, never re-encoded) with its
+    Content-Type. The rule: ``application/json`` when the text is a JSON object (first non-blank character ``{``
+    and it parses to an object, i.e. a full-fidelity export document), else ``text/markdown`` (a SPEC.md)."""
+    data = _read_bytes(path, MAX_DOC_BYTES, "import file")
+    if len(data) > MAX_DOC_BYTES:
+        raise _Usage(f"speckeeper: the import file is longer than {MAX_DOC_BYTES} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _Usage("speckeeper: the import file is not UTF-8") from None
+    # Exactly what the server's JSON parse accepts: at most ONE leading BOM, then JSON whitespace (whitespace
+    # followed by a BOM is not JSON there, so it is markdown here).
+    probe = (text[1:] if text.startswith("\ufeff") else text).lstrip(" \t\r\n")
+    if probe.startswith("{"):
+        try:
+            if isinstance(json.loads(probe), dict):
+                return data, "application/json"
+        except ValueError:
+            pass
+    elif probe[:1] in ("[", '"', "-") or probe[:1].isdigit() or probe.startswith(("true", "false", "null")):
+        try:
+            json.loads(probe)  # valid JSON that is not an object: neither a SPEC.md nor an export document
+        except ValueError:
+            pass
+        else:
+            raise _Usage("speckeeper: the import file is neither a SPEC.md nor an export document (a JSON object)")
+    return data, "text/markdown"
+
+
+def _lacks_public_id(data: bytes) -> bool:
+    """True when the JSON import document has a ``tasks[]`` entry with no ``public_id``: the server mints a new id
+    for each such task, so re-running the import would duplicate them."""
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+    except ValueError:
+        return False
+    tasks = doc.get("tasks") if isinstance(doc, dict) else None
+    return isinstance(tasks, list) and any(not (isinstance(t, dict) and t.get("public_id")) for t in tasks)
+
+
+def _check_export_target(path: str) -> None:
+    """``export -o PATH``: refuse a path that is not a writable file location, or that IS one of the plugin's secret
+    files (same inode, or same real path when it does not exist yet)."""
+    if os.path.isdir(path):
+        raise _Usage("speckeeper: the export path is a directory")
+    if not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+        raise _Usage("speckeeper: the export path's directory does not exist")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        fd = None
+    if fd is not None:
+        try:
+            refused = _is_refused(fd, path)
+        finally:
+            os.close(fd)
+    else:  # the landing spot, computed without opening: os.replace replaces the last component, never follows it
+        real_dir = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+        name = os.path.basename(path)
+        landing = os.path.join(real_dir, name)
+        refused = landing in [os.path.realpath(p) for p in _refused_paths()]
+        rule = _cred_rule()
+        if rule is not None and not refused:
+            try:
+                ds = os.stat(real_dir)
+                refused = (ds.st_dev, ds.st_ino) == (rule[0].st_dev, rule[0].st_ino) and rule[2](name)
+            except OSError:
+                pass
+    if refused:
+        raise _Usage("speckeeper: refusing to write over a plugin secret file")
+
+
+def _write_atomic(path: str, data: bytes) -> None:
+    """Temp file in the same directory, fsync, ``os.replace``: a reader never sees half a document, and a symlink
+    at PATH is replaced, never followed. The mode is the umask's (a mirror, not a secret)."""
+    d, base = os.path.split(os.path.abspath(path))
+    tmp = os.path.join(d, f".{base}.{secrets.token_hex(6)}.tmp")
+    fd = None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)  # O_EXCL: it is ours, or this raises
+        with os.fdopen(fd, "wb") as f:
+            fd = None  # the file object owns it now
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        try:  # best effort: make the rename itself durable
+            dfd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _mute_stdout() -> None:
+    """After a failed stdout write, point fd 1 at /dev/null so Python's shutdown flush cannot turn exit 1 into 120."""
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(fd, sys.stdout.fileno())
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, AttributeError):  # no real stdout (a test stream): nothing to do
+        pass
+
+
+def _ctype(headers: dict) -> str:
+    return next((v for k, v in headers.items() if k.lower() == "content-type"), "").split(";", 1)[0].strip().lower()
 
 
 def _agent_or_none(args) -> str | None:
@@ -171,6 +326,14 @@ def _parser() -> argparse.ArgumentParser:
     bd = sub.add_parser("bind"); bd.add_argument("task")
     rs = sub.add_parser("reserve"); rs.add_argument("namespace")
     rs.add_argument("--idempotency-key", help="re-send a reservation that timed out with the key it printed")
+    im = sub.add_parser("import", help="import a SPEC.md or a JSON export document (re-running is safe for a SPEC.md or an "
+                                                  "export --json document)")
+    im.add_argument("file", help="the document (or - for stdin), at most 4 MiB")
+    im.add_argument("--dry-run", action="store_true", help="compare a SPEC.md with the server (POST /export/diff) "
+                                                           "and change nothing")
+    ex = sub.add_parser("export", help="print the SPEC.md mirror (or the JSON document) of the project")
+    ex.add_argument("--json", action="store_true", help="the full-fidelity JSON document instead of SPEC.md")
+    ex.add_argument("-o", "--output", metavar="PATH", help="write atomically to PATH and print a summary line")
     lk = sub.add_parser("lock").add_subparsers(dest="lock_verb", required=True)
     la = lk.add_parser("acquire"); la.add_argument("resource"); la.add_argument("--ttl", type=int)
     la.add_argument("--note-file")
@@ -261,6 +424,59 @@ def run(argv: list[str]) -> int:
         if args.verb == "whoami":  # the agent the mutations would send (same resolution, never fatal)
             _emit({"project": cfg.project, "api": cfg.api, "agent": _agent_or_none(args)})
             return 0
+        if args.verb == "import":
+            data, ctype = _read_doc(args.file)
+            if args.dry_run:
+                if ctype != "text/markdown":
+                    raise _Usage("speckeeper: --dry-run compares a SPEC.md only, not a JSON document")
+                _emit({"dry_run": c.request("POST", "/export/diff", raw_body=data, content_type=ctype,
+                                            read_only=True)[1]})  # writes nothing: a failure is never maybe_applied
+                return 0
+            unsafe_retry = ctype == "application/json" and _lacks_public_id(data)
+            try:
+                status, result, _ = c.request("POST", "/import", raw_body=data, content_type=ctype)
+            except api.ApiError as e:
+                if unsafe_retry:
+                    e.retry_safe = False
+                raise
+            _emit({"imported": result, **({"partial": True} if status == 207 else {})})
+            return 0
+        if args.verb == "export":
+            if args.output:
+                _check_export_target(args.output)
+            fmt = "json" if args.json else "markdown"
+            _, doc, hdrs = c.request("GET", "/export", query={"format": "json"} if args.json else None,
+                                     headers={"Accept": "application/json" if args.json else "text/markdown"},
+                                     raw_response=True)
+            ct = _ctype(hdrs)
+            if not (("json" in ct) if args.json else ct in ("text/markdown", "text/plain")):
+                raise api.ApiError(0, "bad_response", "the export answer was not the expected document type")
+            if args.json:
+                try:
+                    ok = isinstance(json.loads(doc), dict)
+                except ValueError:
+                    ok = False
+                if not ok:
+                    raise api.ApiError(0, "bad_response", "the export answer was not a JSON object")
+            if args.output:
+                try:
+                    _check_export_target(args.output)  # again: the path may have changed during the request
+                    _write_atomic(args.output, doc)
+                except OSError as e:
+                    raise _Usage(f"speckeeper: cannot write the export ({e.strerror})") from None
+                _emit({"exported": {"path": args.output, "format": fmt, "bytes": len(doc)}})
+            else:
+                try:
+                    sys.stdout.buffer.write(doc)
+                    sys.stdout.buffer.flush()
+                except BrokenPipeError:
+                    _mute_stdout()
+                    return EXIT["error"]  # the reader went away; nothing useful to say
+                except (OSError, ValueError):
+                    _mute_stdout()
+                    sys.stderr.write("speckeeper: could not write the export to stdout\n")
+                    return EXIT["error"]
+            return 0
         agent = _agent(args)
         if args.verb == "reserve":
             key = args.idempotency_key or secrets.token_hex(16)
@@ -341,6 +557,10 @@ def run(argv: list[str]) -> int:
         return EXIT["error"]
     except api.ApiError as e:
         err = {"status": e.status, "code": e.code, "message": e.message, "retry_after": e.retry_after}
+        if getattr(e, "retry_safe", True) is False and (e.status == 503 or e.code == "maybe_applied"):
+            err["retry_safe"] = False
+            err["hint"] = ("re-running may duplicate tasks that have no public_id; check the backlog before "
+                           "re-running")
         _emit({"error": err, **({"idempotency_key": e.idempotency_key} if getattr(e, "idempotency_key", None)
                                 else {})})
         if e.waf:

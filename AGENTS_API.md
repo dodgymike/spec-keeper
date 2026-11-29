@@ -2340,6 +2340,8 @@ curl -s "$B/projects/corsearch/tasks/EC2-PROD-SCALE/status-history?limit=200"
 
 Adopt incrementally: import an existing `SPEC.md`, run file-and-server in parallel, then go
 server-only. Bodies are raw `text/markdown`.
+Claude Code plugin users: `speckeeper import <file|-> [--dry-run]` and `speckeeper export [--json] [-o PATH]` wrap
+these endpoints (see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI").
 
 ```bash
 # Import a repo's SPEC.md into the server (idempotent — safe to re-run):
