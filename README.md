@@ -208,6 +208,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   task modal, and **My time** (`/time`) to review, edit and delete your entries (everyone's, with
   billing). Accounts that don't track time (agents, or people not yet marked) see none of it. See
   `ui/README.md` → "Time tracking: the timer pill and My time".
+  **Agent runs** (`/projects/<slug>/agent-runs`, linked from the project page): totals and a
+  paged, filterable list of the spec-keeper plugin's agent runs, each linked to its task; tokens
+  and cost only with billing. See `ui/README.md` → "Project detail view".
 - **Claude Code plugin** (CCPLUGIN, in progress). This repo is the `spec-server` marketplace
   (`.claude-plugin/marketplace.json`) and `plugins/spec-keeper/` is the plugin. It is silent in any project without a
   tracked `.claude/speckeeper.json` (`{"project", "api"}`), except for its credential guard, which runs in every project (2cf2a6f2) because a hostile repository is exactly the one that will not opt in. Today its hooks export the session id and best-effort-guard its token cache, credentials file and approved-origins file (Cognito agent auth with origin pinning, CCPLUGIN-6), its `speckeeper` CLI wraps the task verbs (CCPLUGIN-7), and its binder ties each session or subagent to the task the API call named (CCPLUGIN-8); bump its version

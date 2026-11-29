@@ -1,0 +1,364 @@
+/* Agent runs. No inline styles (CSP). Follows ReportsPage.css: below 640px a
+   table becomes a list of labelled cards, so nothing scrolls sideways at 375px. */
+
+.agent-runs {
+  min-width: 0;
+  max-width: 80rem;
+}
+
+.agent-runs > * + * {
+  margin-top: var(--space-4);
+}
+
+.agent-runs__back {
+  font-size: var(--font-size-sm);
+}
+
+.agent-runs__title {
+  font-size: var(--font-size-2xl);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.agent-runs__controls > * + * {
+  margin-top: var(--space-3);
+}
+
+.agent-runs__fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.agent-runs__fieldset > * + * {
+  margin-top: var(--space-2);
+}
+
+.agent-runs__legend {
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+
+.agent-runs__row,
+.agent-runs__paging {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2) var(--space-3);
+}
+
+.agent-runs__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  font-size: var(--font-size-sm);
+}
+
+.agent-runs__field label {
+  font-weight: 600;
+}
+
+.agent-runs__field input {
+  min-height: 2.75rem;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-md);
+}
+
+.agent-runs__field input[aria-invalid="true"] {
+  border-color: var(--color-status-blocked);
+}
+
+.agent-runs__hint,
+.agent-runs__muted {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  max-width: 70ch;
+}
+
+.agent-runs__message {
+  min-height: 1.5em;
+  font-size: var(--font-size-sm);
+}
+
+.agent-runs__message--error {
+  color: var(--color-status-blocked);
+}
+
+.agent-runs__button {
+  min-height: 2.75rem;
+  padding: var(--space-1) var(--space-4);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+/* Presets: shorter, but still a 36px target. */
+.agent-runs__button--small {
+  min-height: 2.25rem;
+  padding: 0 var(--space-3);
+}
+
+.agent-runs__button--primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-text-inverse);
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .agent-runs__button:hover {
+    border-color: var(--color-accent);
+  }
+
+  .agent-runs__button--primary:hover {
+    background: var(--color-accent-strong);
+    border-color: var(--color-accent-strong);
+  }
+}
+
+.agent-runs__button:focus-visible,
+.agent-runs__field input:focus-visible,
+.agent-runs__heading:focus-visible,
+.agent-runs__table-wrap:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.agent-runs__section > * + * {
+  margin-top: var(--space-2);
+}
+
+.agent-runs__heading {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.agent-runs__notice {
+  max-width: 65ch;
+}
+
+.agent-runs__notice > * + * {
+  margin-top: var(--space-2);
+}
+
+.agent-runs__notice-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.agent-runs__output--stale {
+  opacity: 0.55;
+}
+
+.agent-runs__summary > * + * {
+  margin-top: var(--space-3);
+}
+
+.agent-runs__stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.agent-runs__stat {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+}
+
+.agent-runs__stat dt {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.agent-runs__stat dd {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* position: relative keeps the sr-only cell text inside the scroll region. */
+.agent-runs__table-wrap {
+  position: relative;
+  overflow-x: auto;
+}
+
+.agent-runs__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+}
+
+.agent-runs__caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: var(--space-1);
+}
+
+.agent-runs__table th,
+.agent-runs__table td {
+  text-align: left;
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+}
+
+.agent-runs__table thead th {
+  color: var(--color-text-muted);
+  font-weight: 600;
+}
+
+.agent-runs__table tbody th {
+  font-weight: 400;
+}
+
+.agent-runs__table .agent-runs__num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.agent-runs__table .agent-runs__name {
+  min-width: 9rem;
+  overflow-wrap: break-word;
+}
+
+.agent-runs__sub {
+  display: block;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.agent-runs__status {
+  display: inline-block;
+  white-space: nowrap;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  color: var(--color-status-todo);
+  background: var(--color-status-todo-bg);
+}
+
+.agent-runs__status--running {
+  color: var(--color-status-in_progress);
+  background: var(--color-status-in_progress-bg);
+}
+
+.agent-runs__status--blocked {
+  color: var(--color-status-blocked);
+  background: var(--color-status-blocked-bg);
+}
+
+.agent-runs__status--completed {
+  color: var(--color-status-done);
+  background: var(--color-status-done-bg);
+}
+
+.agent-runs__status--aborted {
+  color: var(--color-status-cancelled);
+  background: var(--color-status-cancelled-bg);
+}
+
+.agent-runs__status--released {
+  color: var(--color-status-deferred);
+  background: var(--color-status-deferred-bg);
+}
+
+.agent-runs__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .agent-runs__table-wrap {
+    overflow: visible;
+  }
+
+  .agent-runs__table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .agent-runs__table,
+  .agent-runs__table tbody,
+  .agent-runs__table tr,
+  .agent-runs__table th,
+  .agent-runs__table td {
+    display: block;
+    width: 100%;
+  }
+
+  .agent-runs__table caption {
+    display: block;
+  }
+
+  .agent-runs__table tr {
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .agent-runs__table th,
+  .agent-runs__table td {
+    display: flex;
+    align-items: baseline;
+    column-gap: var(--space-2);
+    padding: var(--space-1) 0;
+    border: 0;
+  }
+
+  .agent-runs__table .agent-runs__name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .agent-runs__table .agent-runs__num {
+    text-align: left;
+    white-space: normal;
+  }
+
+  .agent-runs__table td::before,
+  .agent-runs__table th[scope="row"]::before {
+    content: attr(data-label);
+    /* Visual only: the header already names the cell for a screen reader. */
+    content: attr(data-label) / "";
+    flex: 0 0 6.5rem;
+    font-weight: 600;
+    color: var(--color-text-muted);
+  }
+
+  .agent-runs__table tbody th[scope="row"] {
+    font-weight: 600;
+  }
+
+  .agent-runs__cell {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}

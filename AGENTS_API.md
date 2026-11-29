@@ -1120,6 +1120,8 @@ curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN"
 
 Four read routes. The list, detail and summary are for **people**, not agents. An agent reads only its
 own run's `seq` and `status`, through `ack`.
+People can also read them in the dashboard at `/projects/<slug>/agent-runs` ("Agent runs" on the
+project page), which shows the summary totals (grouped by agent) and pages the list.
 
 ```bash
 # list, newest first (started_at, then run_id, both descending)

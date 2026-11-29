@@ -566,6 +566,13 @@ export function ProjectDetailPage() {
               Reports
             </Link>
           )}
+          {/* Agent-run telemetry: any human member reads it; the page explains a 403 to anyone else. */}
+          <Link
+            to={`/projects/${encodeURIComponent(slug)}/agent-runs`}
+            className="project-detail-page__activity-link"
+          >
+            Agent runs
+          </Link>
           {rateAccess === "billing" && (
             <Link
               to={`/projects/${encodeURIComponent(slug)}/rates`}

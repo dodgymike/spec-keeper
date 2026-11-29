@@ -172,6 +172,35 @@ URL so it survives reload and can be shared:
   `/projects/:slug/reports` for every signed-in person, with or without billing
   (without it the report is your own tracked time), and none with sign-in off.
   See "Reports" below.
+- **Agent runs**: the header's "Agent runs" link opens
+  `/projects/:slug/agent-runs` (`src/pages/AgentRunsPage.tsx`, calls in
+  `src/api/agentRuns.ts`, filters in `src/lib/agentRuns.ts`), the spec-keeper
+  plugin's run telemetry over `GET .../agent-runs/summary` and `GET .../agent-runs`
+  (`AGENTS_API.md` → "Read runs and the summary (CCPLUGIN-12/13)"). It is its own
+  page, not part of Reports: Reports needs a `spec-humans` person and has its own
+  422, while run reads are for any human member and answer 422 `too_many_runs`.
+  - **Totals** for the date range (UTC days, To included, sent as the half-open
+    `[from, next midnight)`): runs, active and wall time, human prompts, marked
+    corrections, interrupts, tool denials, errors and models, plus a "By agent"
+    table whose labels link to that agent's runs. Tokens, cost and time waiting on
+    a person appear only when the server sends them (billing on the project);
+    otherwise the page says they need billing access. The summary takes only a
+    date range, so the agent and model filters narrow the list, not the totals,
+    and the page says so.
+  - **Runs**, newest first, 50 a page: started, agent, task (linked with `?task=`;
+    "No task", or "(not found)" when the task did not exist), status, active,
+    wall, prompts, errors, models, and tokens and cost with billing. "Older runs"
+    follows the server's `Link` offset (never offset + limit); "Newer runs" steps
+    back. Filters and offset live in the URL (`?from&to&agent&model&offset`).
+    Agent and model are checked with the server's own patterns before sending.
+  - **States.** Loading (the last result stays dimmed under `aria-busy`), one
+    "No agent runs in this range" notice when the range has none, "No runs match
+    these filters", 403 "Agent runs are for people on the project" (an agent
+    account or API_KEYS mode) and 404 "No agent runs for <slug>" with no form,
+    signed out with Sign in, 422 `too_many_runs` ("Too many runs to total" /
+    "to list": choose a shorter date range), other 422s, 503, network and server
+    failures with Try again. Server messages are never shown; requests are
+    `no-store` and nothing is stored outside component state.
 - **Milestones** (SPRINT-19): the header's "Milestones" link opens
   `/projects/:slug/milestones[?milestone=<key>]` (`src/pages/MilestonesPage.tsx`,
   counting in `src/lib/milestoneProgress.ts`). One card per milestone, open ones
