@@ -3,6 +3,7 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { ActivityPage } from "./pages/ActivityPage";
 import { AdminPage } from "./pages/AdminPage";
+import { AgentRunsPage } from "./pages/AgentRunsPage";
 import { BoardsIndexPage, BoardsPage } from "./pages/BoardsPage";
 import { CoordinationPage } from "./pages/CoordinationPage";
 import { EnrollPage } from "./pages/EnrollPage";
@@ -159,6 +160,7 @@ export default function App() {
           <Route path="/projects/:slug/milestones" element={<MilestonesPage />} />
           <Route path="/projects/:slug/rates" element={<RatesPage />} />
           <Route path="/projects/:slug/reports" element={<ProjectReportsPage />} />
+          <Route path="/projects/:slug/agent-runs" element={<AgentRunsPage />} />
           <Route path="/boards" element={<BoardsIndexPage />} />
           <Route path="/boards/:slug" element={<BoardsPage />} />
           <Route path="/time" element={<MyTimePage />} />
