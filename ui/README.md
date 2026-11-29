@@ -196,7 +196,7 @@ URL so it survives reload and can be shared:
     Agent and model are checked with the server's own patterns before sending.
   - **States.** Loading (the last result stays dimmed under `aria-busy`), one
     "No agent runs in this range" notice when the range has none, "No runs match
-    these filters", 403 "You can't read agent runs here" (an agent account,
+    these filters", 403 "You can’t read agent runs here" (an agent account,
     API_KEYS mode, or no read access) and 404 "No agent runs for <slug>" with no
     form, signed out with Sign in, 422 `too_many_runs` ("Too many runs to total" /
     "to list": choose a shorter date range, with "Back to the newest runs" past
