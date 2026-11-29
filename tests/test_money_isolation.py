@@ -851,7 +851,7 @@ _MONEY_FIELD_WORDS = helpers.MONEY_PATH_SEGMENTS | {
 #: field in a response is marked instead (``schemas.money_field``, see below).
 _FIELD_ALLOW_LIST = {
     # The ACCESS-4 grant flag itself: membership metadata, not an amount.
-    "MemberIn.billing", "MemberOut.billing",
+    "MemberIn.billing", "MemberOut.billing", "MemberSelfOut.billing",
     # Advisory-lease / enrollment-token lifetimes: a server TTL, not per-person time.
     "LockAcquireIn.ttl_seconds", "LockRenewIn.ttl_seconds", "LockOut.ttl_seconds",
     "EnrollmentIn.ttl_seconds",

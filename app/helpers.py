@@ -141,6 +141,11 @@ def _verify_cognito_caller(cfg, issuer: str) -> frozenset[str]:
     # verifies here, so no route off the allow-list can serve a client even if
     # the early app-level hook (``client_confinement_hook``) was skipped.
     _confine_client(claims, cfg, throttle=False)
+    return _global_permissions(claims, cfg)
+
+
+def _global_permissions(claims: dict, cfg) -> frozenset[str]:
+    """The GLOBAL permission set of verified ``claims`` (pure; no I/O)."""
     if _token_is_client(claims, cfg):
         # A client holds NO global permission, whatever other groups its token
         # carries: every permission-based check (client manager, admin routes,
@@ -825,6 +830,23 @@ def require_project_perm(slug: str, perm: str) -> None:
     membership = current_app.storage.get_membership(slug, sub)
     if membership is None or perm not in _ROLE_PERMISSIONS.get(membership.role, frozenset()):
         _deny_project_access(slug, perm)
+
+
+def effective_project_permissions(membership) -> frozenset[str]:
+    """The caller's effective permissions on a project, given their ``membership``.
+
+    Call AFTER ``require_project_perm`` (it relies on the claims that stashes).
+    Same rules as that gate: the verified token's global permission set (empty for
+    a client token, as in ``_verify_cognito_caller``), intersected with the role's
+    permissions when ``PROJECT_ISOLATION_ENFORCED`` is on and the caller is not a
+    global admin. Route-specific extra gates are NOT reflected. Read-only."""
+    cfg = current_app.config
+    claims = getattr(g, "cognito_claims", None) or {}
+    perms = _global_permissions(claims, cfg)
+    if cfg.get("PROJECT_ISOLATION_ENFORCED") and not caller_is_global_admin():
+        role = getattr(membership, "role", None)
+        perms = perms & _ROLE_PERMISSIONS.get(role, frozenset())
+    return perms
 
 
 def _deny_project_access(slug: str, perm: str) -> NoReturn:

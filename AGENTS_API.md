@@ -229,6 +229,18 @@ curl -s -X POST $B/projects/lookhere/members -H 'Content-Type: application/json'
 #   {"principal_sub":"<sub3>","billing":false}             -> 200 {..., "billing":false}
 ```
 
+**Ask what the verified caller itself is: `GET /projects/{slug}/members/me`** (read-only; any
+caller whose token grants read). It returns your own membership (`role`, `billing`, `created_at`)
+plus `global_admin`, `isolation_enforced` and `effective_permissions` (sorted `read`/`write`/`admin`:
+the token's global-group permissions, intersected with the role's when isolation is on and you are
+not a global admin). The caller is the verified token's `sub` only. **No membership is a 404
+byte-identical to a missing project**, so a global admin who is not a member gets 404 here even
+though `GET /projects/{slug}` is 200 for them, and open local mode and `API_KEYS` mode (no
+identity) are always 404. A client-group token gets the unknown-URL 404 (the route is not on
+the client allow-list). `billing` is the stored grant only; effective billing also needs the human
+marker, so it is not reported. `DELETE /projects/{slug}/members/me` is unchanged: it removes a
+member whose sub is literally `me`.
+
 Server code that serves money calls `app.helpers.require_project_billing(slug, perm)` instead
 of `require_project_perm`. Serializers that must drop amount, rate or per-person-duration fields
 use `app.helpers.caller_has_project_billing(slug)`, which returns a boolean.
@@ -783,7 +795,9 @@ epic names a client (403 otherwise), and for a JSON import that changes them, pr
 `sprint_policy`/`sprint_enforce_after`, project admin for any other setting, and project admin for the
 project header (without it the header is a `failed` row, 207, and the rest imports); see "Migrate a SPEC.md
 in and out" and "Clients and project attachments"). An agent's Cognito
-user is placed in whichever group(s) match the work it does.
+user is placed in whichever group(s) match the work it does. To check what your own token can do
+in one project (role, `global_admin`, `effective_permissions`), call `GET /projects/{slug}/members/me`
+(read; 404 if you hold no membership) — see "Project membership roles and the billing permission".
 
 **Mint a token by hand** — *reference only; not a fallback if the helper fails or is blocked (see below)*
 (the raw flow — `USER_PASSWORD_AUTH` against the `agents` app client, no client secret involved):

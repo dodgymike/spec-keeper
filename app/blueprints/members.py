@@ -9,7 +9,12 @@ Wires up the storage membership methods added (dormant) in ISO-1
   * ``DELETE /api/v1/projects/<slug>/members/<principal_sub>``  — remove
     (idempotent) -> 204.
 
-All three routes are gated on the GLOBAL admin permission (``spec-admins``) via
+A fourth, read-only route reports the caller's OWN membership:
+``GET /api/v1/projects/<slug>/members/me`` (any caller with read on the project;
+404 exactly like a missing project when the verified caller holds no membership,
+global admins included, and in open / API_KEYS mode where no identity exists).
+
+The three routes above are gated on the GLOBAL admin permission (``spec-admins``) via
 ``require_api_key(required="admin")`` — the SAME mechanism the admin surface
 (``app/blueprints/admin.py``) uses. Per-project authorization is a later task
 (ISO-4); this task adds only global-admin-gated management of the records.
@@ -67,11 +72,17 @@ from ..helpers import (
     ROLE_STAFF,
     authorize_members_route,
     caller_is_billing_grantor,
+    caller_is_client,
+    caller_is_global_admin,
+    effective_project_permissions,
     current_identity,
     member_has_billing,
+    require_project_perm,
 )
-from ..schemas import MemberIn, MemberOut
+from ..storage.errors import NotFound as _NotFound
+from ..schemas import MemberIn, MemberOut, MemberSelfOut
 from ..storage import MemberChanged
+from ..storage.locks import as_utc
 
 _MANAGER_SCOPE_MSG = (
     "Project managers may only add, update or remove staff members without "
@@ -195,6 +206,43 @@ class MembersCollection(MethodView):
             raise
         _audit("upsert", slug, scope, data["principal_sub"], existing, role, billing)
         return (member, 200) if existing is not None else member
+
+
+@blp.route("/me")
+class MemberSelf(MethodView):
+    @blp.response(200, MemberSelfOut)
+    @blp.alt_response(404, description=(
+        "The project does not exist, OR the verified caller holds no membership "
+        "of it (global admins without one included; open and API_KEYS modes have "
+        "no identity). The body is identical in every case."))
+    def get(self, slug):
+        """The verified caller's own membership of ``slug``, read-only.
+
+        Identity is the verified token's ``sub`` only. Unlike ``GET /projects/<slug>``
+        this is 404 for ANY caller holding no membership (a global admin included,
+        whether or not isolation is enforced), and for a client token."""
+        require_project_perm(slug, "read")
+        if caller_is_client():
+            raise _NotFound(f"Project '{slug}' not found.")
+        sub = (current_identity() or {}).get("sub")
+        membership = current_app.storage.get_membership(slug, sub) if sub else None
+        if membership is None:
+            raise _NotFound(f"Project '{slug}' not found.")
+        cfg = current_app.config
+        perms = effective_project_permissions(membership)
+        is_admin = caller_is_global_admin()
+        enforced = bool(cfg.get("PROJECT_ISOLATION_ENFORCED"))
+        return {
+            "project_slug": membership.project_slug,
+            "principal_sub": membership.principal_sub,
+            "principal_name": membership.principal_name,
+            "role": membership.role,
+            "billing": bool(getattr(membership, "billing", False)),
+            "created_at": as_utc(membership.created_at),
+            "global_admin": is_admin,
+            "isolation_enforced": enforced,
+            "effective_permissions": sorted(perms),
+        }
 
 
 @blp.route("/<principal_sub>")
