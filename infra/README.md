@@ -205,19 +205,22 @@ If the function ever moves to JSON log format they stop matching, so redo them i
 `infra/terraform/etag_alarms.tf` filters the API Gateway access-log group (JSON field patterns, forgery-proof) into
 four metrics and raises two alarms to the cost-alerts topic (about $1/month in all):
 
-- **`<name_prefix>-etag-412-project-folders`** (`spec-server-dev-...` in this stack): at least 3 and at least three quarters
-  of the last hour's `PUT /me/project-folders` writes returned 412. A few 412s are normal lost races (the UI retries each
-  one, so 3 races read as exactly 0.5, hence 0.75); nearly all failing means If-Match handling regressed. 6496d010 was
+- **`<name_prefix>-etag-412-project-folders`** (`spec-server-dev-...` in this stack): at least 3 and more than half (strict
+  `> 0.5`) of the last hour's `PUT /me/project-folders` writes returned 412. A few 412s are normal lost races (the UI retries
+  each one, so a pure-race hour reads as exactly 0.5 or lower and the `>= 3` guard keeps it out; 0.75 had missed the 28 Nov
+  13:00 regression hour at 0.6, task 9b8b8f02); nearly all failing means If-Match handling regressed. 6496d010 was
   Cloudflare weakening the response ETag to `W/"v<n>"`, the client echoing it back, and the server not stripping `W/`.
   Look first at `app/helpers.py` `expected_version_from_request` (shared by both routes), then `app/blueprints/me.py`.
   Filter the access-log group on `status` 412 for the path.
-- **`<name_prefix>-etag-412-task-mutations`**: the same for the routes that honour If-Match: `PATCH /projects/<slug>/tasks/<ident>`
+- **`<name_prefix>-etag-412-task-mutations`**: the same, but it keeps the 0.75 threshold (`>=`), for the routes that honour If-Match: `PATCH /projects/<slug>/tasks/<ident>`
   and `POST .../tasks/<ident>/complete|release|status` (look at `app/blueprints/tasks.py` after the helper). Notes, relations,
   renew, claim-next, commits and DELETE are excluded from the denominator. Requests sent without If-Match (it is optional)
   still count, so this alarm is less sensitive than the folders one. Separate alarm so agent traffic cannot mask a folders-only regression.
 
 Deploy: apply TARGETED only (`-target=aws_cloudwatch_log_metric_filter.etag -target=aws_cloudwatch_metric_alarm.etag_412_share`,
-expect 6 to add), because an untargeted plan currently carries unrelated drift.
+expect 6 to add), because an untargeted plan currently carries unrelated drift. Once the f62c125e alarms exist,
+the 9b8b8f02 threshold change is 1 in-place change (the folders alarm only; the task alarm shows no change); applied
+together with f62c125e it is still 6 to add.
 
 The ratio is the 412 share of (412 + 2xx), not 412 over 2xx, so it stays in [0,1]. **Re-run the pattern check whenever the
 `access_log_settings` format in `apigw.tf` changes** (read-only): `aws logs test-metric-filter --filter-pattern "<pattern>"
