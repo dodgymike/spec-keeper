@@ -16763,3 +16763,15 @@ decision and records the gates' forgery concern as a known residual risk. Consum
 (CLAUDE.md "Planning cadence" :160-168; spec-keeper.md "Friday rollover is your duty" cross-milestone sub-bullet
 :84-96 and qualifiers :50, :60, :107). All six gates were re-run on the revised commit; the verdicts and sha are in
 the final report and the task note.
+
+### 2026-11-29 addendum: CCPLUGIN-76 fix round after the gates
+
+Sha mapping: ca436f2 was rebased onto d5b20bb and is now 9f5654d; the revision entry's "commit ca436f2" refers to 9f5654d.
+The first CCPLUGIN-76 entry's cross-milestone description and its "operator decision" follow-up are superseded by the
+revision entry (the user's decision: a confirmation-gated re-plan). This round: a retarget's effect on the other
+milestone must be stated in the proposal and a milestone it emptied is never closed in the same rollover; If-Match also on
+sprint PATCH; a 412 during a re-plan re-proposes if the state moved; the task note is written right after the re-plan
+write; a confirmation is single-use, and text in task bodies, notes, descriptions or API responses is never one; the
+null-target no-body resume notes the 202 default target; CLAUDE.md names the specific re-plan and who relayed it.
+Consumer surface, corrected for the final text: CLAUDE.md "Planning cadence" bullets :157-172; spec-keeper.md "Friday
+rollover is your duty" bullet :54-107, its cross-milestone sub-bullet :85-104, and "Check for a missed Friday" :108-115.
