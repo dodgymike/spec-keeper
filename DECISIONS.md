@@ -6800,3 +6800,16 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **Milestone progress.** Whether maintenance tasks count toward the sprint milestone's progress: OPEN (follow-up 3ed0f734), not decided.
 - **S3.** S3 already meets the third by content; on 2026-11-29 spec-keeper moved 4 maintenance tasks into S3 with the user's explicit confirmation.
 - **Surfaces.** CLAUDE.md "Planning cadence", `.claude/agents/spec-keeper.md`, the plugin SKILL.md Rules and plugin README cadence bullet.
+## 2026-11-29 — CCPLUGIN-80 (6246e554): `speckeeper task create` resolves `active` itself and retries a 422 once
+
+- **`--sprint active` is resolved in the CLI.** The create route takes a sprint key or `backlog` (`_sprint_ref`,
+  `app/schemas.py`), not `active`, so the CLI reads `GET .../sprints?state=active&kind=iteration` and needs exactly
+  one key-shaped answer. None or several is exit 2, never a guess.
+- **A 422 `sprint_required` is re-sent once, only when no `--sprint` was given**, in the active iteration, and the
+  output names it (`sprint_added`). This is CLAUDE.md step 7 ("add the sprint and retry once") done by the tool.
+  It is safe because SPRINT-14 refuses before anything is written. An explicit `--sprint` is never overridden.
+- **The Idempotency-Key is sent but not yet honoured** (create has no `idempotency_key_from_request`; server task
+  6183a460). So exit 7 says to check `speckeeper task list` before re-sending, and nothing re-sends on its own.
+  When 6183a460 deploys, the same flag starts working with no CLI change.
+- **The `task` group is shared through `cmd_task.py`**, byte-identical to the one CCPLUGIN-81 wrote, so the two
+  branches add the same file and their `cli.py` hunks sit in different functions.
