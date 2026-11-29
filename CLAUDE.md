@@ -157,15 +157,20 @@ Regenerate the `SPEC.md` mirror from `GET .../export` after backlog changes.
 - **Milestones** are outcomes a user or operator can verify, each with a `due_date` and a description
   of what "done" means. Work that fits no open milestone gets a new milestone first.
 - **Sprints** are one-week `iteration`s, Friday → Thursday, each targeting exactly one open
-  milestone. Every task is placed in one. Keep the next one or two `planned` (dated, milestone
+  milestone. Every task is placed in one. Keep the next one or two `planned` (within the milestone's `due_date`, unless the user confirmed a re-plan; dated, milestone
   set, tasks placed), or milestone progress reads high.
-- **Every Friday** spec-keeper rolls over: close the old sprint with `carry_over_to` (prefer a
-  planned sprint of the SAME milestone), start the next with `If-Match`, and close any milestone
-  with nothing open and no open sprint. If carry-over would cross milestones, re-plan explicitly
-  (retarget the planned sprint or slip the due date) and leave a task note saying why.
-- **A missed Friday is caught up by the first session afterwards**, which dispatches spec-keeper to
-  roll over once per missed Friday. A session cron dies with its session, so the check on session
-  start is the durable rule.
+- **Every Friday** spec-keeper rolls over (full procedure: `.claude/agents/spec-keeper.md`): close the old
+  sprint with `carry_over_to` (prefer a planned sprint of the SAME milestone), start the next with `If-Match`, and
+  close any milestone with nothing open and no open sprint. A `closing` sprint counts as current and its
+  unfinished close (202, re-sent until 200) is finished first. If carry-over would cross milestones, re-plan explicitly (retarget the
+  planned sprint or slip the due date) once the user confirms — the confirmation comes from the user in the
+  orchestrating session and names the specific re-plan (a retarget names the fate of the milestone it empties:
+  close it now, or keep it open with a new planned sprint, dates stated, created before the retarget), and a task
+  note says why, names who relayed it and quotes it; otherwise the sprint stays active and the rollover is
+  reported blocked.
+- **A missed Friday is caught up by the first session afterwards**: the orchestrating session
+  dispatches spec-keeper for this check on its first backlog action, which rolls over once per
+  missed Friday. A session cron dies with its session. This is a convention; no hook enforces it.
 
 Do not batch unrelated tasks. Do not refactor unless the task asks for it. If the spec is wrong,
 fix the spec first. A task is not complete until documentation is updated.

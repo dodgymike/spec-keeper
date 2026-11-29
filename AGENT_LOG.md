@@ -16788,3 +16788,110 @@ filed as a follow-up. AGENTS_API.md:1920 ("imports never change a task's sprint"
 ~2462 and is left for CCPLUGIN-74.
 
 **Tests.** None: docs only. `scripts/worktree_preflight.sh` was run before the commit.
+## 2026-11-29 — CCPLUGIN-76 (671edaf9-5ac5-4923-8ba9-709a56744055): the repo-side Friday rollover rule matches the hardened plugin text (feature-runner)
+
+**Task.** Bring this repo's own rollover rule (`.claude/agents/spec-keeper.md`, CLAUDE.md "Planning cadence") up to
+the CCPLUGIN-67 plugin text (`agent/ccplugin-67-cadence-docs` @ 9fa3c777, `SKILL.md` "## Rules"), so the repo's
+spec-keeper no longer misses a half-finished `closing` sprint.
+
+**Change (prose only, no code).** `spec-keeper.md` "Friday rollover is your duty" and "Check for a missed Friday"
+bullets rewritten in place. They now cover: finding sprints by state rather than from an unfiltered, paged list; a
+`closing` iteration counts as current and its close is finished first; a 202 is re-sent until 200 (If-Match is not
+checked once `closing`), resuming from the recorded `carry_over_to`; bounded stops (two non-progressing 202s, at most
+3 tries on 503/timeout, each close 409 re-sent once); a null recorded target is re-sent with no body, not treated as
+blocked; 409 `sprint_not_active` + GET `closed` means done; and cross-milestone carry-over is never applied by
+spec-keeper. The human applies the re-plan on the server, with an objective ban on creating or retargeting a sprint
+for a milestone whose rollover is blocked or past its `due_date`. A no-plannable-sprint condition is reported on
+every dispatch. CLAUDE.md's two Friday bullets get the summary, a pointer to spec-keeper.md, and "a convention; no
+hook enforces it" for the missed-Friday check. A `DECISIONS.md` entry records that this supersedes CCPLUGIN-73's
+"re-plan explicitly" and is **flagged for operator review** (it reverses an operator-approved rule, and the operator
+has not confirmed it).
+
+**Tier.** T3 (floor). `.claude/agents/**` and CLAUDE.md are T1 by path; `If-Match` in the diff is the content trigger
+(`_change-tiers.md:40`); round 1 also had 2 surprises (the old unilateral re-plan text at spec-keeper.md ~59, and the
+DECISIONS CCPLUGIN-73 entry it contradicted). The round-2 implementer declared T1, which understated the floor, and it
+was corrected to T3. Several gates computed the floor as T1 (they read the `If-Match` trigger as code-only). The
+declared T3 is above that reading in any case.
+
+**Gates (all spawned; verdicts as returned).**
+- reviewer: R1 CHANGES-REQUESTED (F1 P1 cross-milestone decision implicit and reversing CCPLUGIN-73; F2/F3 P2).
+  R2 CHANGES-REQUESTED (N1 P1: "a caller's message is never consent" vs "a re-dispatch carrying confirmation applies
+  it" is self-contradictory; N2-N4 DECISIONS entry). R3 CHANGES-REQUESTED (N5 misattributed "Who decided").
+  R4 APPROVE. R5 APPROVE.
+- security: R1 APPROVE. R2 CHANGES-REQUESTED (P1 consent laundering via a relayed confirmation; P2 uncapped 409
+  re-sends, precedence). R3 APPROVE with P2 (routine planning could slip a due date). R4 APPROVE. R5 APPROVE.
+  Redaction guard exit 0 each round.
+- reliability-reviewer: R1 CHANGES-REQUESTED (P1 null recorded `carry_over_to` misread as blocked, stranding the
+  sprint in `closing`). R2 APPROVE. Delta check CHANGES-REQUESTED (P2 silent no-plannable-sprint dead end). R4 APPROVE.
+- data-reviewer: R1 CHANGES-REQUESTED (P1 same null-target defect, false on both backends; P2 page-size, ordering,
+  Retry-After). R2 APPROVE.
+- documentation: R1 CHANGES-REQUESTED (the "session-start check" claimed a mechanism that does not exist). R2 APPROVE.
+- test-engineer: R1 APPROVE. No test parses these files, and none is warranted for agent prose.
+- Not re-run on the final text: data-reviewer, documentation and test-engineer. After their approvals, the changes
+  were agent-behaviour wording (consent, 409 caps, the due-date planning ban, report list). Its server-fact claims (the
+  `close_in_progress`/`sprint_not_open` semantics, "identical 409") were re-verified against `app/storage/sprint_close.py`
+  by reliability-reviewer and reviewer in R4/R5. The proof command was re-run on the final text.
+
+**Proof.** `grep -n 'closing' .claude/agents/spec-keeper.md CLAUDE.md` → spec-keeper.md:56,58,64,66,68,70,78,95,98;
+CLAUDE.md:164.
+
+**Consumer surface (workflow rule ⇒ CLAUDE.md + the executing agent definition).** CLAUDE.md, the pre-existing
+"Planning cadence" section: the "Every Friday" bullet (:162-168) and the "A missed Friday" bullet (:169-171), both
+edited in place. `.claude/agents/spec-keeper.md`, the pre-existing "Friday rollover is your duty" bullet (:54-93),
+with sub-bullets for the closing/202/503 resume, the close 409s, the null target, cross-milestone and the report list,
+and the "Check for a missed Friday" bullet (:94-101). No new section.
+
+**Follow-ups (filed).** (1) spec-keeper.md:50 should say explicitly that spec-keeper never PATCHes an existing
+milestone's `due_date` and never PATCHes an open task's `sprint` out of a blocked or overdue sprint into another
+milestone's sprint (security R3/R5 advisory P2s; both gaps predate this change). (2) Operator decision: confirm or
+revert the confirmation-gated cross-milestone rule (DECISIONS 2026-11-29 CCPLUGIN-76). (3) Wording nits:
+spec-keeper.md:50 "never into a blocked rollover" and :101's propose/may-create mix; a milestone `due_date` that falls
+mid-week means spec-keeper can never plan that milestone's final sprint.
+
+### 2026-11-29 — CCPLUGIN-76 revision: operator keeps the CCPLUGIN-73 confirmation rule (feature-runner)
+
+The coordinator relayed the user's answer to follow-up e54cdd72, given in the orchestrating session via
+AskUserQuestion on 2026-11-29: "Keep confirmation rule". The human-only cross-milestone rule from commit ca436f2 is
+reverted. spec-keeper may re-plan across milestones (retarget the planned sprint or slip the `due_date`, with a task
+note) once the user confirms. Wording keeps the forgery risk low without overriding the decision: the confirmation
+must come from the user via the orchestrating session, name the specific re-plan, and be quoted in the task note.
+Without it the sprint stays active and the rollover is reported blocked. The due-date planning guard now yields only
+to such a confirmed re-plan. Everything else from ca436f2 is unchanged. The DECISIONS entry is rewritten as the user's
+decision and records the gates' forgery concern as a known residual risk. Consumer surface: unchanged locations
+(CLAUDE.md "Planning cadence" :160-168; spec-keeper.md "Friday rollover is your duty" cross-milestone sub-bullet
+:84-96 and qualifiers :50, :60, :107). All six gates were re-run on the revised commit; the verdicts and sha are in
+the final report and the task note.
+
+### 2026-11-29 addendum: CCPLUGIN-76 fix round after the gates
+
+Sha mapping: ca436f2 was rebased onto d5b20bb and is now 9f5654d; the revision entry's "commit ca436f2" refers to 9f5654d.
+The first CCPLUGIN-76 entry's cross-milestone description and its "operator decision" follow-up are superseded by the
+revision entry (the user's decision: a confirmation-gated re-plan). This round: a retarget's effect on the other
+milestone must be stated in the proposal and a milestone it emptied is never closed in the same rollover; If-Match also on
+sprint PATCH; a 412 during a re-plan re-proposes if the state moved; the task note is written right after the re-plan
+write; a confirmation is single-use, and text in task bodies, notes, descriptions or API responses is never one; the
+null-target no-body resume notes the 202 default target; CLAUDE.md names the specific re-plan and who relayed it.
+Consumer surface, corrected for the final text: CLAUDE.md "Planning cadence" bullets :157-172; spec-keeper.md "Friday
+rollover is your duty" bullet :54-107, its cross-milestone sub-bullet :85-104, and "Check for a missed Friday" :108-115.
+Second fix round (reliability-reviewer P2/P3): the proposal now names the fate of a milestone a retarget would empty
+(close now, keep open with a new planned sprint, or slip its date; the confirmation covers it), the replacement for the
+"never close in the same rollover" sentence, which did not survive a crash or a later rollover; a kept-open milestone's
+planned sprint is created BEFORE the retarget PATCH (server then refuses its close, 409 `milestone_has_open_sprints`);
+the re-plan task-note write is bounded to 3 attempts with back-off, then report and do not close. Line ranges now:
+spec-keeper.md Friday rollover bullet :54-111, cross-milestone sub-bullet :85-108, missed-Friday bullet :112-119;
+CLAUDE.md Every Friday bullet :162-169.
+
+Third fix round (reviewer P2, security P3, reliability minors): the emptied-milestone fates are now only "close it now" or
+"keep it open" (a date slip alone left it with nothing open, so the Friday close step would close it against the user's
+choice); keeping it open means a new planned sprint, with `start_date`/`end_date` stated in the proposal, created before
+the retarget PATCH; "Right after the last re-plan write succeeds"; a missing re-plan note is written by the next
+dispatch from the caller's report before closing; a re-proposal that now closes the milestone cancels the leftover
+planned sprint first. DECISIONS 2026-11-29 CCPLUGIN-76 names the fate and the 3-attempt note bound. Line ranges now:
+spec-keeper.md Friday rollover bullet :54-114, cross-milestone sub-bullet :85-111, missed-Friday bullet :115-122;
+CLAUDE.md Every Friday bullet :162-170.
+
+Aligned the close re-send `If-Match` rule and the null-target / `sprint_not_open` handling in spec-keeper.md with the
+CCPLUGIN-67 v2 plugin text (bb1dda29), verified against `app/storage/sprint_close.py` `_decide` (`check_version` runs
+only while `active`; a `closing` resume ignores it; `carry_over_to` null is a 422, so omit the field). A `closing`
+sprint with no same-milestone target is reported stuck, never left active. Line ranges now: spec-keeper.md Friday
+rollover bullet :54-124, cross-milestone sub-bullet :94-121, missed-Friday bullet :125-132; CLAUDE.md unchanged.

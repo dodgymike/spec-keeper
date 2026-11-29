@@ -6751,3 +6751,19 @@ project. Existing settings migrate so nothing visible changes.
   board with no params shows all tasks without `sprint` in the URL. Both are documented in `ui/README.md`.
 - **Who decided.** The operator asked for the default; the feature-runner chose `*`, and ui-reviewer approved it over
   `all` and empty.
+
+## 2026-11-29 — CCPLUGIN-76 (671edaf9): cross-milestone re-plan stays confirmation-gated (operator keeps the CCPLUGIN-73 rule)
+
+- **Decision.** The user's decision of 2026-11-29 (answered in the orchestrating session via AskUserQuestion, relayed
+  to the feature-runner by the coordinator; resolves follow-up e54cdd72): keep the CCPLUGIN-73 rule. spec-keeper may
+  re-plan across milestones (retarget the planned sprint, or slip the `due_date`) once the user confirms, leaving a
+  task note saying why. What CCPLUGIN-76 adds around it: the confirmation must come from the user via the
+  orchestrating session, name the specific re-plan, and be quoted in the task note; a milestone a retarget empties is closed now or kept open with a planned sprint created
+  before the retarget; the re-plan note write is bounded to 3 attempts; without it the sprint stays active
+  and the rollover is reported blocked; the due-date planning guard yields only to such a confirmed re-plan.
+- **Known residual risk.** The gates (reviewer round 2 N1, security round 2 P1) found that spec-keeper only ever
+  receives the confirmation as its caller's message, so it cannot verify it came from the user; a caller that
+  misreports consent could unlock a milestone slip. The mitigation (source restriction, specificity, quoted words in
+  the task note) makes such a slip traceable after the fact, not impossible. A stronger fix would be a
+  server-recorded confirmation by a human (non-agent) identity; not adopted.
+- **History.** An earlier revision of this branch made re-planning human-only; superseded by the operator's decision.
