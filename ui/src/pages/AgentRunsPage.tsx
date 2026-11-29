@@ -39,6 +39,7 @@ import {
   filterProblemMessage,
   filtersFromSearch,
   formatCount,
+  summaryProblem,
   problemField,
   rangeInstants,
   runQuery,
@@ -62,7 +63,9 @@ type Load<T> =
   /** `previous`: the last result of THIS view, shown dimmed while the next one loads. */
   | { status: "loading"; previous: T | null }
   | { status: "ready"; value: T }
-  | { status: "error"; error: unknown };
+  | { status: "error"; error: unknown }
+  /** Not asked: the filters in the URL cannot be sent. Shows nothing, never a stale result. */
+  | { status: "idle" };
 
 /** Answers no filter can change: the page shows only the notice. */
 const FATAL_KINDS = ["forbidden", "denied", "signed_out"] as const;
@@ -119,7 +122,10 @@ function AgentRunsView({ slug }: { slug: string }) {
   // The totals depend on the range only: paging or an agent/model filter does not refetch them.
   useEffect(() => {
     const f = filtersFromSearch(new URLSearchParams(appliedKey), now);
-    if (filterProblem(f)) return;
+    if (summaryProblem(f)) {
+      setSummary({ status: "idle" });
+      return;
+    }
     const controller = new AbortController();
     setSummary(loadingFrom);
     fetchAgentRunSummary(slug, rangeInstants(f.from, f.to), controller.signal)
@@ -127,7 +133,9 @@ function AgentRunsView({ slug }: { slug: string }) {
         if (!controller.signal.aborted) setSummary({ status: "ready", value });
       })
       .catch((error) => {
-        if (!controller.signal.aborted) setSummary({ status: "error", error });
+        if (controller.signal.aborted) return;
+        setSummary({ status: "error", error });
+        setAnnouncement(runErrorCopy(error, "summary", slug).title);
       });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -135,7 +143,12 @@ function AgentRunsView({ slug }: { slug: string }) {
 
   useEffect(() => {
     const f = filtersFromSearch(new URLSearchParams(appliedKey), now);
-    if (filterProblem(f)) return;
+    const bad = filterProblem(f);
+    if (bad) {
+      setPage({ status: "idle" });
+      setAnnouncement(filterProblemMessage(bad));
+      return;
+    }
     const controller = new AbortController();
     setPage(loadingFrom);
     setAnnouncement("Loading agent runs…");
@@ -169,6 +182,8 @@ function AgentRunsView({ slug }: { slug: string }) {
     const bad = filterProblem(cleaned);
     setProblem(bad);
     if (bad) {
+      // Announced too: focus alone says nothing when the field already has it (Enter to submit).
+      setAnnouncement(filterProblemMessage(bad));
       refs[problemField(bad)].current?.focus();
       return;
     }
@@ -193,6 +208,9 @@ function AgentRunsView({ slug }: { slug: string }) {
   const filtered = Boolean(applied.agent || applied.model);
   // No runs at all in the range (not just none matching a filter): one empty state for the page.
   const emptyRange = summary.status === "ready" && summary.value.totals.runs === 0;
+  // Filters in the URL that cannot be sent: the section shows nothing (the form says why), never stale data.
+  const totalsBlocked = summaryProblem(applied) !== null;
+  const listBlocked = filterProblem(applied) !== null;
   const midnight = utcMidnightLocalTime(now);
   const rangeText = `${formatUtcDay(applied.from)} to ${formatUtcDay(applied.to)} (UTC)`;
 
@@ -313,12 +331,13 @@ function AgentRunsView({ slug }: { slug: string }) {
             <EmptyRuns rangeText={rangeText} />
           ) : (
             <>
+              {!totalsBlocked && (
               <section className="agent-runs__section" aria-labelledby={`${ids}-totals`}>
                 <h2 className="agent-runs__heading" id={`${ids}-totals`}>
                   Totals, {rangeText}
                 </h2>
                 {filtered && (
-                  <p className="agent-runs__hint">The totals cover every run in the date range; the agent and model filters narrow the list below.</p>
+                  <p className="agent-runs__hint">Totals include all agents and models. The agent and model filters apply to the run list only.</p>
                 )}
                 <div
                   className={summary.status === "loading" && summaryShown ? "agent-runs__output agent-runs__output--stale" : "agent-runs__output"}
@@ -331,7 +350,9 @@ function AgentRunsView({ slug }: { slug: string }) {
                   {summaryShown && <SummaryPanel summary={summaryShown} slug={slug} filters={applied} />}
                 </div>
               </section>
+              )}
 
+              {!listBlocked && (
               <section className="agent-runs__section" aria-labelledby={`${ids}-runs`}>
                 <h2 className="agent-runs__heading" id={`${ids}-runs`} ref={runsHeadingRef} tabIndex={-1}>
                   Runs, newest first
@@ -342,7 +363,13 @@ function AgentRunsView({ slug }: { slug: string }) {
                 >
                   {page.status === "loading" && !pageShown && <p className="agent-runs__muted">Loading runs&hellip;</p>}
                   {page.status === "error" && (
-                    <RunErrorNotice error={page.error} part="list" slug={slug} onRetry={() => setRun((n) => n + 1)} />
+                    <RunErrorNotice
+                      error={page.error}
+                      part="list"
+                      slug={slug}
+                      onRetry={() => setRun((n) => n + 1)}
+                      onBack={applied.offset > 0 ? () => goToOffset(0) : undefined}
+                    />
                   )}
                   {pageShown && (
                     <RunList
@@ -355,6 +382,7 @@ function AgentRunsView({ slug }: { slug: string }) {
                   )}
                 </div>
               </section>
+              )}
             </>
           )}
         </>
@@ -370,14 +398,16 @@ export interface RunErrorCopy {
   body?: string;
   retry?: boolean;
   signIn?: boolean;
+  /** Offer "Back to the newest runs" (a deep page of a list that is too large). */
+  back?: boolean;
 }
 
 /** Fixed copy for a failed read; `part` is which read failed. Exported for tests. */
 export function runErrorCopy(error: unknown, part: "summary" | "list", slug: string): RunErrorCopy {
   if (isAgentRunError(error, "forbidden")) {
     return {
-      title: "Agent runs are for people on the project",
-      body: "This account is an agent, or the server is in shared API-key mode. Sign in with your own account as a member of the project.",
+      title: "You can’t read agent runs here",
+      body: "Run telemetry is readable by people on the project with read access. Agent accounts and shared API-key mode can’t read it.",
     };
   }
   if (isAgentRunError(error, "denied")) {
@@ -391,14 +421,15 @@ export function runErrorCopy(error: unknown, part: "summary" | "list", slug: str
     return part === "summary"
       ? {
           title: "Too many runs to total",
-          body: "The server totals at most 5,000 runs and returns all of them or none. Choose a shorter date range.",
+          body: "Totals cover at most 5,000 runs; there are no partial totals. Choose a shorter date range.",
         }
       : {
           title: "Too many runs to list",
-          body: "A page can only reach the newest 5,000 runs that match. Choose a shorter date range, or go back to the newest runs.",
+          body: "A page reads at most 5,000 runs, including the ones a filter skips. Choose a shorter date range.",
+          back: true,
         };
   }
-  if (isAgentRunError(error, "invalid")) return { title: "The server refused these filters", body: "Check the dates, agent and model, then apply them again." };
+  if (isAgentRunError(error, "invalid")) return { title: "The server rejected these filters", body: "Check the dates, agent and model." };
   if (isAgentRunError(error, "blocked")) {
     return { title: "Blocked before reaching the server", body: "Try again. If it repeats, tell an administrator.", retry: true };
   }
@@ -418,6 +449,7 @@ export function RunErrorNotice({
   level = 3,
   onRetry,
   onSignIn,
+  onBack,
 }: {
   error: unknown;
   part: "summary" | "list";
@@ -426,6 +458,8 @@ export function RunErrorNotice({
   level?: 2 | 3;
   onRetry?: () => void;
   onSignIn?: () => void;
+  /** Only passed past the first page. */
+  onBack?: () => void;
 }) {
   const copy = runErrorCopy(error, part, slug);
   const Heading = level === 2 ? "h2" : "h3";
@@ -436,6 +470,11 @@ export function RunErrorNotice({
       {copy.signIn && onSignIn && (
         <button type="button" className="agent-runs__button" onClick={onSignIn}>
           Sign in
+        </button>
+      )}
+      {copy.back && onBack && (
+        <button type="button" className="agent-runs__button" onClick={onBack}>
+          Back to the newest runs
         </button>
       )}
       {copy.retry && onRetry && (
@@ -454,8 +493,8 @@ export function EmptyRuns({ rangeText }: { rangeText: string }) {
     <Card className="agent-runs__notice">
       <h2 className="agent-runs__notice-title">No agent runs in this range</h2>
       <p>
-        No runs started {rangeText}. Runs appear here once agents working on this project report telemetry with the
-        spec-keeper Claude Code plugin. Try a longer date range.
+        No runs started {rangeText}. Runs are reported by the spec-keeper Claude Code plugin. Try a longer date
+        range.
       </p>
     </Card>
   );
@@ -708,6 +747,9 @@ export function RunList({
             </button>
           )}
         </nav>
+      )}
+      {page.hasMore && page.nextOffset === null && (
+        <p className="agent-runs__muted">Paging stops at 5,000 runs. Choose a shorter date range to see older runs.</p>
       )}
     </>
   );

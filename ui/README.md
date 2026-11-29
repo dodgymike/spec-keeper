@@ -172,7 +172,8 @@ URL so it survives reload and can be shared:
   `/projects/:slug/reports` for every signed-in person, with or without billing
   (without it the report is your own tracked time), and none with sign-in off.
   See "Reports" below.
-- **Agent runs**: the header's "Agent runs" link opens
+- **Agent runs**: the header's "Agent runs" link (shown to everyone; the page
+  explains a 403 or 404) opens
   `/projects/:slug/agent-runs` (`src/pages/AgentRunsPage.tsx`, calls in
   `src/api/agentRuns.ts`, filters in `src/lib/agentRuns.ts`), the spec-keeper
   plugin's run telemetry over `GET .../agent-runs/summary` and `GET .../agent-runs`
@@ -195,11 +196,16 @@ URL so it survives reload and can be shared:
     Agent and model are checked with the server's own patterns before sending.
   - **States.** Loading (the last result stays dimmed under `aria-busy`), one
     "No agent runs in this range" notice when the range has none, "No runs match
-    these filters", 403 "Agent runs are for people on the project" (an agent
-    account or API_KEYS mode) and 404 "No agent runs for <slug>" with no form,
-    signed out with Sign in, 422 `too_many_runs` ("Too many runs to total" /
-    "to list": choose a shorter date range), other 422s, 503, network and server
-    failures with Try again. Server messages are never shown; requests are
+    these filters", 403 "You can't read agent runs here" (an agent account,
+    API_KEYS mode, or no read access) and 404 "No agent runs for <slug>" with no
+    form, signed out with Sign in, 422 `too_many_runs` ("Too many runs to total" /
+    "to list": choose a shorter date range, with "Back to the newest runs" past
+    the first page), and other 422s ("The server rejected these filters", no retry
+    button), and 503, edge-blocked, network and server failures with Try again.
+    Filters in the URL that cannot be sent (a reversed range, a malformed agent or
+    model) show only the form's message and no stale results; a bad agent or model
+    still loads the totals, which take only the range. Paging stops at 5,000 runs,
+    and the page says so. Server messages are never shown; requests are
     `no-store` and nothing is stored outside component state.
 - **Milestones** (SPRINT-19): the header's "Milestones" link opens
   `/projects/:slug/milestones[?milestone=<key>]` (`src/pages/MilestonesPage.tsx`,

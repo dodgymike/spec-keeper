@@ -342,8 +342,9 @@ async function send(url: string, signal?: AbortSignal, retried = false): Promise
     parsed = false;
   }
   const obj = isObject(data) ? data : {};
-  const message = typeof obj.message === "string" ? obj.message : `Request failed with status ${response.status}`;
   const status = response.status;
+  // A fixed message, never the server's: nothing that renders an error by accident can show server text.
+  const message = `Agent-run read failed with status ${status}`;
   if (status === 401) throw new AgentRunRequestError(status, message, "signed_out");
   if (status === 403) throw new AgentRunRequestError(status, message, parsed && text ? "forbidden" : "blocked");
   if (status === 404) throw new AgentRunRequestError(status, message, "denied");

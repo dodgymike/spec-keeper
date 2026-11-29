@@ -3,7 +3,7 @@
  * token, money copied only when the server sent it, paging from `Link`, and
  * every failure mapped to a kind. Fake fetch.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../auth/session", () => ({
   isCognitoConfigured: vi.fn(() => true),
@@ -11,6 +11,7 @@ vi.mock("../auth/session", () => ({
   recoverFromUnauthorized: vi.fn(() => Promise.resolve(undefined)),
 }));
 
+import { isCognitoConfigured, recoverFromUnauthorized } from "../auth/session";
 import {
   AgentRunRequestError,
   fetchAgentRunSummary,
@@ -223,4 +224,143 @@ describe("runsUrl", () => {
     expect(() => runsUrl("a/b", "/summary", {})).toThrow(AgentRunRequestError);
     expect(() => runsUrl("", "", {})).toThrow(AgentRunRequestError);
   });
+});
+
+describe("gap coverage: 401 recovery", () => {
+  const OPTS = { from: "a", to: "b" };
+  beforeEach(() => {
+    vi.mocked(recoverFromUnauthorized).mockClear();
+  });
+  afterEach(() => {
+    vi.mocked(recoverFromUnauthorized).mockReset().mockResolvedValue(undefined);
+    vi.mocked(isCognitoConfigured).mockReset().mockReturnValue(true);
+  });
+
+  it("a 401 that recovers retries once and returns the second answer", async () => {
+    vi.mocked(recoverFromUnauthorized).mockResolvedValueOnce("fresh" as never);
+    const f = stubFetch([401, "{}"], [200, JSON.stringify([RUN]), { "X-Has-More": "false" }]);
+    const page = await fetchAgentRuns("p", OPTS);
+    expect(page.runs).toHaveLength(1);
+    expect(f).toHaveBeenCalledTimes(2);
+    expect(recoverFromUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("a 401 after the one retry is signed_out, with no third request", async () => {
+    vi.mocked(recoverFromUnauthorized).mockResolvedValue("fresh" as never);
+    const f = stubFetch([401, "{}"], [401, JSON.stringify({ message: "server words" })]);
+    const err = await fetchAgentRuns("p", OPTS).catch((e) => e);
+    expect(err).toBeInstanceOf(AgentRunRequestError);
+    expect(err.kind).toBe("signed_out");
+    expect(f).toHaveBeenCalledTimes(2);
+    expect(recoverFromUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("a 401 that cannot be recovered is signed_out after one request", async () => {
+    const f = stubFetch([401, "{}"]);
+    await expect(fetchAgentRunSummary("p", OPTS)).rejects.toMatchObject({ kind: "signed_out" });
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(recoverFromUnauthorized).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("gap coverage: 403 and 422 discrimination", () => {
+  const kindOf = async (resp: Resp) => {
+    stubFetch(resp);
+    return (await fetchAgentRuns("p", { from: "a", to: "b" }).catch((e) => e)).kind;
+  };
+  it("a 403 with an empty body is the WAF, not a forbidden", async () => {
+    expect(await kindOf([403, ""])).toBe("blocked");
+  });
+  it("a 403 whose body is JSON without a message is still forbidden", async () => {
+    expect(await kindOf([403, "{}"])).toBe("forbidden");
+  });
+  it("a 403 whose body is a JSON scalar or non-JSON text is not trusted as the server's", async () => {
+    expect(await kindOf([403, "Forbidden"])).toBe("blocked");
+  });
+  it("a 422 with a non-JSON body is invalid, not too_many_runs", async () => {
+    expect(await kindOf([422, "too_many_runs"])).toBe("invalid");
+  });
+  it("only the exact code too_many_runs is the narrow-the-range 422", async () => {
+    expect(await kindOf([422, JSON.stringify({ code: "too_many_runs_x" })])).toBe("invalid");
+    expect(await kindOf([422, JSON.stringify({ code: "TOO_MANY_RUNS" })])).toBe("invalid");
+    expect(await kindOf([422, JSON.stringify({ errors: { code: "too_many_runs" } })])).toBe("invalid");
+    expect(await kindOf([422, JSON.stringify({ code: "too_many_runs" })])).toBe("too_many_runs");
+  });
+  it("a too_many_runs 422 on the summary route is the same kind", async () => {
+    stubFetch([422, JSON.stringify({ code: "too_many_runs", message: "x" })]);
+    await expect(fetchAgentRunSummary("p", { from: "a", to: "b" })).rejects.toMatchObject({ kind: "too_many_runs" });
+  });
+});
+
+describe("gap coverage: money is never invented", () => {
+  it("a summary with no billing has no money key on the totals or on any row", async () => {
+    stubFetch([200, JSON.stringify(SUMMARY)]);
+    const s = await fetchAgentRunSummary("p", { from: "a", to: "b" });
+    for (const r of [s.totals, ...s.rows]) {
+      expect(r).not.toHaveProperty("tokens");
+      expect(r).not.toHaveProperty("cost");
+      expect(r).not.toHaveProperty("human_wait_seconds");
+    }
+  });
+  it("a run list with no billing has no money key on any run", async () => {
+    stubFetch([200, JSON.stringify([RUN, { ...RUN, run_id: "r-2" }])]);
+    const page = await fetchAgentRuns("p", { from: "a", to: "b" });
+    expect(page.runs).toHaveLength(2);
+    for (const r of page.runs) {
+      expect(Object.keys(r)).not.toContain("tokens");
+      expect(Object.keys(r)).not.toContain("cost");
+    }
+  });
+  it("a junk usage or cost (wrong type) yields no money key", () => {
+    for (const bad of ["x", 5, null, [], true]) {
+      const r = parseRun({ ...RUN, usage: bad, cost: bad })!;
+      expect(r).not.toHaveProperty("tokens");
+      expect(r).not.toHaveProperty("cost");
+    }
+    expect(parseRun({ ...RUN, cost: { costs: [] } })).not.toHaveProperty("cost");
+  });
+  it("summary: human_wait_seconds is copied only when a count", () => {
+    const t = (v: unknown) => parseSummary({ rows: [], totals: { ...ROW, human_wait_seconds: v } })!.totals;
+    expect(t(0).human_wait_seconds).toBe(0);
+    expect(t(-1)).not.toHaveProperty("human_wait_seconds");
+    expect(t("5")).not.toHaveProperty("human_wait_seconds");
+    expect(t(null)).not.toHaveProperty("human_wait_seconds");
+  });
+});
+
+describe("gap coverage: paging is followed, never computed", () => {
+  it("nextOffset is the Link's value even when it is not offset + limit", async () => {
+    stubFetch([200, JSON.stringify([RUN]), { "X-Has-More": "true", Link: '</x?limit=50&offset=120>; rel="next"' }]);
+    const page = await fetchAgentRuns("p", { from: "a", to: "b", offset: 50 });
+    expect(page.nextOffset).toBe(120);
+  });
+  it("X-Has-More true with no Link gives no next offset (nothing is guessed)", async () => {
+    stubFetch([200, JSON.stringify([RUN]), { "X-Has-More": "true" }]);
+    const page = await fetchAgentRuns("p", { from: "a", to: "b", offset: 50 });
+    expect(page).toMatchObject({ hasMore: true, nextOffset: null });
+  });
+  it("a Link without X-Has-More true is ignored", async () => {
+    stubFetch([200, JSON.stringify([RUN]), { Link: '</x?offset=50>; rel="next"' }]);
+    const page = await fetchAgentRuns("p", { from: "a", to: "b" });
+    expect(page).toMatchObject({ hasMore: false, nextOffset: null });
+  });
+  it("the cap: 5000 is followed, 5001 and 5050 are not", () => {
+    expect(nextOffsetFromLink('</x?offset=5000>; rel="next"')).toBe(5000);
+    expect(nextOffsetFromLink('</x?offset=5050>; rel="next"')).toBeNull();
+    expect(nextOffsetFromLink('</x?offset=999999>; rel="next"')).toBeNull();
+    expect(nextOffsetFromLink('</x?offset=1e3>; rel="next"')).toBeNull();
+    expect(nextOffsetFromLink('</x?offset=>; rel="next"')).toBeNull();
+    expect(nextOffsetFromLink('</x?limit=50>; rel="next"')).toBeNull();
+  });
+  it("a next link with an absolute URL or an extra param still reads the offset", () => {
+    expect(nextOffsetFromLink('<https://api.example/api/v1/p/agent-runs?offset=250&limit=50>; rel="next"; title="n"')).toBe(250);
+  });
+});
+
+it("never keeps the server's message on the error (security P2)", async () => {
+  stubFetch([403, JSON.stringify({ message: "<b>server text</b>" })]);
+  const e = await fetchAgentRuns("p", { from: "a", to: "b" }).catch((x) => x);
+  expect(e.kind).toBe("forbidden");
+  expect(e.message).not.toContain("server text");
+  expect(e.message).toBe("Agent-run read failed with status 403");
 });

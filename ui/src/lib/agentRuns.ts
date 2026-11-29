@@ -58,6 +58,15 @@ export function filterProblem(f: RunFilters): FilterProblem | null {
   return null;
 }
 
+/**
+ * Whether the TOTALS can be asked for: the summary takes only the date range,
+ * so a bad agent or model blocks the list but never the totals.
+ */
+export function summaryProblem(f: RunFilters): FilterProblem | null {
+  const range = rangeProblem(f.from, f.to);
+  return range && range !== "too_long" ? range : null;
+}
+
 /** The field a problem belongs to. */
 export function problemField(p: FilterProblem): "from" | "to" | "agent" | "model" {
   if (p === "agent_invalid") return "agent";
