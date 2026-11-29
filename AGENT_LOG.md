@@ -16690,3 +16690,24 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+
+## 2026-11-29 — feature-runner: CCPLUGIN-77 (b436a615) current-sprint guidance names `active` OR `closing`
+
+**Change (docs-only, in app code).** The "current sprint" guidance said `?state=active&kind=iteration`, which returns `[]`
+while the current iteration is `closing` (H-S4 allows at most one `active`/`closing` iteration per project:
+`app/models.py:1017,1040`). Reworded in three places to "the iteration in state `active` or `closing`; `state` takes one
+value, so query `active`, then `closing`": the `GET /sprints` docstring (`app/blueprints/sprints.py`), the
+`SprintQuery.state` description (`app/schemas.py`), and `AGENTS_API.md` (the sprint recipe block and the `GET /sprints`
+bullet). No behaviour change; `AGENTS_API.md` sprint-join guidance (~line 1558) deliberately untouched.
+
+**Tier.** Floor T1 by path (`app/**` outside docs-only paths); measured **T2** because the text lands in the OpenAPI
+document (route description and a query-param description). No T3 path in the diff, 0 surprises. Gates: reviewer,
+security, test-engineer, documentation — verdicts are reported against the final sha in the task's completion note.
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing sprints section: the `GET /sprints` bullet now reads "**The current
+sprint is the iteration in state `active` or `closing`**…", and the recipe block gains the
+`?state=closing&kind=iteration` line under the existing `?state=active&kind=iteration` line. Also the OpenAPI
+`GET /sprints` description and the `state` param description.
+
+**Follow-up.** A multi-state server filter (e.g. `?state=active,closing` or `?current=true`) so one query suffices — filed
+as a separate task, not done here.
