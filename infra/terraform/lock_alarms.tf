@@ -109,7 +109,7 @@ resource "aws_cloudwatch_log_metric_filter" "lock_anomalies" {
 # ADVISORY and does not stop it) is not one you want to learn about on the
 # second occurrence.
 resource "aws_cloudwatch_metric_alarm" "lock_anomalies" {
-  alarm_name  = "${local.name_prefix}-lock-anomalies"
+  alarm_name = "${local.name_prefix}-lock-anomalies"
   alarm_description = join(" ", [
     "One or more anomalous resource-lease transitions (lock_stolen / lock_broken / lock_expired)",
     "were logged by the Spec Server API Lambda. lock_stolen means two agents were candidates for the",
