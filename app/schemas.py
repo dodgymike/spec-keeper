@@ -340,9 +340,10 @@ class MemberSelfOut(MemberOut):
     )})
     effective_permissions = fields.List(fields.Str(), dump_only=True, metadata={"description": (
         "Sorted subset of read/write/admin the caller holds on THIS project, by the "
-        "same rules as the project gate: the token's global-group permissions, "
+        "same rules as the `require_project_perm` project gate: the token's global-group permissions, "
         "intersected with the role's permissions when isolation is enforced and the "
-        "caller is not a global admin. Billing is NOT reported here: it also needs "
+        "caller is not a global admin. Route-specific extra gates (agent-writer group, "
+        "billing/human marker, manager scope) are NOT reflected. Billing is NOT reported here: it also needs "
         "the human marker, so use the stored `billing` grant only as a grant."
     )})
 

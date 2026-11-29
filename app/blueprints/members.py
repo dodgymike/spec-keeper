@@ -63,20 +63,18 @@ from __future__ import annotations
 import json
 import logging
 
-from flask import current_app, g
+from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
 from ..helpers import (
     ROLE_MANAGER,
     ROLE_STAFF,
-    _ROLE_PERMISSIONS,
-    _effective_permissions,
-    _group_permissions,
-    _token_groups,
     authorize_members_route,
     caller_is_billing_grantor,
+    caller_is_client,
     caller_is_global_admin,
+    effective_project_permissions,
     current_identity,
     member_has_billing,
     require_project_perm,
@@ -84,6 +82,7 @@ from ..helpers import (
 from ..storage.errors import NotFound as _NotFound
 from ..schemas import MemberIn, MemberOut, MemberSelfOut
 from ..storage import MemberChanged
+from ..storage.locks import as_utc
 
 _MANAGER_SCOPE_MSG = (
     "Project managers may only add, update or remove staff members without "
@@ -220,26 +219,26 @@ class MemberSelf(MethodView):
         """The verified caller's own membership of ``slug``, read-only.
 
         Identity is the verified token's ``sub`` only. Unlike ``GET /projects/<slug>``
-        this is 404 for a global admin who is not a member, and with isolation off."""
+        this is 404 for ANY caller holding no membership (a global admin included,
+        whether or not isolation is enforced), and for a client token."""
         require_project_perm(slug, "read")
+        if caller_is_client():
+            raise _NotFound(f"Project '{slug}' not found.")
         sub = (current_identity() or {}).get("sub")
         membership = current_app.storage.get_membership(slug, sub) if sub else None
         if membership is None:
             raise _NotFound(f"Project '{slug}' not found.")
         cfg = current_app.config
-        claims = getattr(g, "cognito_claims", None) or {}
-        perms = _effective_permissions(_token_groups(claims, cfg), _group_permissions(cfg))
+        perms = effective_project_permissions(membership)
         is_admin = caller_is_global_admin()
         enforced = bool(cfg.get("PROJECT_ISOLATION_ENFORCED"))
-        if enforced and not is_admin:
-            perms &= _ROLE_PERMISSIONS.get(membership.role, frozenset())
         return {
             "project_slug": membership.project_slug,
             "principal_sub": membership.principal_sub,
             "principal_name": membership.principal_name,
             "role": membership.role,
             "billing": bool(getattr(membership, "billing", False)),
-            "created_at": membership.created_at,
+            "created_at": as_utc(membership.created_at),
             "global_admin": is_admin,
             "isolation_enforced": enforced,
             "effective_permissions": sorted(perms),

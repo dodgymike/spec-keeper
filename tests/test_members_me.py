@@ -5,6 +5,7 @@ Runs on every backend in ``TEST_BACKENDS``; reuses the Cognito/isolation fakes o
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 import pytest
 
@@ -49,6 +50,7 @@ def test_member_gets_role_and_effective_permissions(app_on, h, who, role, perms,
     assert (b["role"], b["effective_permissions"], b["billing"]) == (role, perms, billing)
     assert b["project_slug"] == slug and b["global_admin"] is False
     assert b["isolation_enforced"] is True and b["created_at"]
+    assert datetime.fromisoformat(b["created_at"]).tzinfo is not None
 
 
 def test_reader_and_admin_roles(app_on, h, rsa_key):
@@ -81,6 +83,37 @@ def test_non_member_404_is_byte_identical_to_missing_project(app_on, h):
     assert denied.status_code == missing.status_code == proj.status_code == 404
     norm = lambda r, s: r.data.replace(s.encode(), b"S")  # noqa: E731
     assert norm(denied, slug) == norm(missing, ghost) == norm(proj, slug) == norm(proj_missing, ghost)
+
+
+def test_byte_identity_isolation_off_and_global_admin(app_off, h):
+    c = app_off.test_client()
+    slug = _setup(c, h)
+    ghost = "roles-" + "1" * 8
+    norm = lambda r, s: r.data.replace(s.encode(), b"S")  # noqa: E731
+    for who in ("stranger", "admin"):
+        denied, missing = _me(c, slug, h[who]), _me(c, ghost, h[who])
+        assert denied.status_code == missing.status_code == 404
+        assert norm(denied, slug) == norm(missing, ghost)
+
+
+def test_global_admin_missing_project_byte_identical(app_on, h):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    ghost = "roles-" + "2" * 8
+    denied, missing = _me(c, slug, h["admin"]), _me(c, ghost, h["admin"])
+    assert denied.status_code == missing.status_code == 404
+    assert denied.data.replace(slug.encode(), b"S") == missing.data.replace(ghost.encode(), b"S")
+
+
+def test_effective_project_permissions_client_is_empty(app_on, rsa_key):
+    import types
+    from flask import g
+    from app.helpers import effective_project_permissions
+    with app_on.test_request_context():
+        g.cognito_claims = {"sub": "x", "cognito:groups": [G_WRITE, ISSUER_CLIENT_GROUP]}
+        assert effective_project_permissions(types.SimpleNamespace(role="staff")) == frozenset()
+        g.cognito_claims = {"sub": "x", "cognito:groups": [G_WRITE]}
+        assert effective_project_permissions(types.SimpleNamespace(role="reader")) == {"read"}
 
 
 def test_member_of_other_project_only_is_404_with_isolation_on(app_on, h):
@@ -174,3 +207,22 @@ def test_openapi_lists_route_and_schema(app_on):
     props = spec["components"]["schemas"]["MemberSelfOut"]["properties"]
     assert {"role", "global_admin", "isolation_enforced", "effective_permissions"} <= set(props)
     assert "404" in op["responses"]
+
+
+def test_member_token_without_read_group_is_403(app_on, h, rsa_key):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    c.post(f"/api/v1/projects/{slug}/members",
+           json={"principal_sub": "nogrp", "role": "staff"}, headers=h["grantor"])
+    assert _me(c, slug, _tok(rsa_key, "nogrp", [])).status_code == 403
+
+
+def test_read_only_writes_no_event(app_on, h):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    ev = lambda: c.get(f"/api/v1/projects/{slug}/events", headers=h["grantor"])  # noqa: E731
+    before = ev()
+    assert before.status_code == 200, before.data
+    for who in ("staff", "stranger"):
+        _me(c, slug, h[who])
+    assert ev().get_json() == before.get_json()

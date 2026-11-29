@@ -795,7 +795,9 @@ epic names a client (403 otherwise), and for a JSON import that changes them, pr
 `sprint_policy`/`sprint_enforce_after`, project admin for any other setting, and project admin for the
 project header (without it the header is a `failed` row, 207, and the rest imports); see "Migrate a SPEC.md
 in and out" and "Clients and project attachments"). An agent's Cognito
-user is placed in whichever group(s) match the work it does.
+user is placed in whichever group(s) match the work it does. To check what your own token can do
+in one project (role, `global_admin`, `effective_permissions`), call `GET /projects/{slug}/members/me`
+(read; 404 if you hold no membership) — see "Project membership roles and the billing permission".
 
 **Mint a token by hand** — *reference only; not a fallback if the helper fails or is blocked (see below)*
 (the raw flow — `USER_PASSWORD_AUTH` against the `agents` app client, no client secret involved):
