@@ -973,7 +973,8 @@ curl -s -H 'Content-Type: application/json' -H 'If-Match: "v1"' \
   someone else, or a task claimed by `PATCH owner` with no lease (never reclaimed automatically). You
   also get it if you already hold the task yourself: a retry of a claim that landed answers this, naming
   you: the body's `owner` is the holder's slug, so `owner` equal to your own `agent` means your earlier
-  claim landed and the task is yours. Otherwise do not work the task. No `Retry-After`.
+  claim landed and the task is yours. `owner: null` means the task kept changing while you claimed it:
+  re-read it and claim again. Otherwise do not work the task. No `Retry-After`.
 - **409 `{"code":"not_claimable"}`**: the status is not `todo` (`blocked`, `deferred`, `done`,
   `superseded`, `cancelled`, or `in_progress` with no owner). It stays unclaimable until someone
   changes its status.

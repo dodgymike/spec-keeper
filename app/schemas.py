@@ -2243,6 +2243,18 @@ class LockOut(Schema):
     note = fields.Str(allow_none=True)
 
 
+class TaskClaimConflictOut(Schema):
+    """The 409 body of ``POST /tasks/{ident}/claim`` (9e44bf07)."""
+    code = fields.Str(metadata={"description": "'task_held' or 'not_claimable'."})
+    status = fields.Str()
+    message = fields.Str()
+    resource = fields.Str()
+    owner = fields.Str(allow_none=True, metadata={"description": (
+        "task_held only: the holder's slug. Equal to your own `agent`: your "
+        "earlier claim landed and the task is yours. null: the task kept "
+        "changing while you claimed it; re-read it and claim again.")})
+
+
 class LockConflictOut(Schema):
     """The 409 body shared by both lease conflicts (never a 412 — that stays
     reserved for ``If-Match`` optimistic locking).

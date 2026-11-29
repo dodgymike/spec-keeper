@@ -49,6 +49,7 @@ from ..schemas import (
     StatusIn,
     StatusIntervalClientOut,
     StatusIntervalOut,
+    TaskClaimConflictOut,
     TaskClaimIn,
     TaskIn,
     TaskListOut,
@@ -217,7 +218,7 @@ class ClaimNext(MethodView):
 class TaskClaim(MethodView):
     @blp.arguments(TaskClaimIn)
     @blp.response(200, TaskOut)
-    @blp.alt_response(409, description=(
+    @blp.alt_response(409, schema=TaskClaimConflictOut, description=(
         "code=task_held — another owner holds it (a live lease, a todo task "
         "owned by someone else, or a task claimed with no lease), or you "
         "already do; the body's `owner` names the holder. code=not_claimable — its status is not todo (blocked, "

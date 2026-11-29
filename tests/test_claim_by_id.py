@@ -376,3 +376,111 @@ def test_claim_by_id_dynamo_transient_after_lost_race_is_409_not_503(
     assert resp.status_code == 409, resp.get_json()
     assert resp.get_json()["code"] == "task_held"
     assert resp.get_json()["owner"] == "alice"
+
+
+def test_claim_by_id_dynamo_exhausted_passes_never_report_you_as_owner(
+        app, client, project, monkeypatch):
+    """reviewer P1 on a01662a: every pass loses its write on a task that is
+    still claimable — here the caller re-claiming its OWN expired lease. The
+    409 must not carry ``owner == agent`` (documented as "your claim
+    landed"): it is null, and the task is untouched."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB exhausted-passes path")
+    client.post(BASE, json={"title": "t", "key": "EXH-1"})
+    client.post(f"{BASE}/EXH-1/claim", json={"agent": "alice", "lease_ttl": 1})
+    time.sleep(1.5)
+    before = client.get(f"{BASE}/EXH-1").get_json()
+    storage = app.storage
+    calls = []
+
+    def always_lose(*args, **kwargs):
+        calls.append(1)
+        return None   # lost the condition, no transient cause
+
+    monkeypatch.setattr(storage, "_try_claim_partition", always_lose)
+    resp = client.post(f"{BASE}/EXH-1/claim", json={"agent": "alice"})
+    assert resp.status_code == 409, resp.get_json()
+    body = resp.get_json()
+    assert body["code"] == "task_held"
+    assert body["owner"] is None
+    assert len(calls) == 3
+    assert client.get(f"{BASE}/EXH-1").get_json()["version"] == before["version"]
+
+
+def test_claim_by_id_concurrent_bump_with_if_match_is_412(
+        app, client, project, monkeypatch):
+    """reliability P3 test gap: If-Match sent, a version bump lands between
+    the read and the write. The answer is 412 and the task is not claimed
+    (never re-pinned to the new version). On Postgres the bump cannot land
+    inside the row lock, so the hook runs only on DynamoDB."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB read-then-conditional-write window")
+    client.post(BASE, json={"title": "t", "key": "BMP-1"})
+    storage = app.storage
+    original = storage._try_claim_partition
+    bumped = []
+
+    def bump_then_write(*args, **kwargs):
+        if not bumped:
+            bumped.append(1)
+            storage.update_task("demo", "BMP-1", {"title": "moved"}, None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "_try_claim_partition", bump_then_write)
+    resp = client.post(f"{BASE}/BMP-1/claim", json={"agent": "bob"},
+                       headers={"If-Match": '"v1"'})
+    assert resp.status_code == 412, resp.get_json()
+    after = client.get(f"{BASE}/BMP-1").get_json()
+    assert after["owner"] is None and after["status"] == "todo"
+    assert after["title"] == "moved"
+
+
+def test_claim_by_id_writes_one_change_entry_with_post_claim_state(client, project):
+    """data-reviewer P2-2: the UI delta feed gets the claim, at its version."""
+    created = client.post(BASE, json={"title": "t", "key": "CH-1"}).get_json()
+    won = client.post(f"{BASE}/CH-1/claim", json={"agent": "alice"}).get_json()
+    client.post(f"{BASE}/CH-1/claim", json={"agent": "bob"})      # refused: no entry
+    rows = client.get("/api/v1/projects/demo/changes").get_json()
+    items = rows["changes"] if isinstance(rows, dict) else rows
+    mine = [c for c in items if c.get("entity_type") == "task"
+            and c.get("entity_pubid") == created["public_id"]]
+    claims = [c for c in mine if (c.get("snapshot") or {}).get("owner") == "alice"]
+    assert len(claims) == 1, mine
+    assert claims[0]["snapshot"]["status"] == "in_progress"
+    assert claims[0]["version"] == won["version"]
+
+
+@pytest.mark.postgres_only
+def test_claim_by_id_reclaim_leaves_one_active_lease_row(app, client, project):
+    """data-reviewer P2-2: stamp_claim retires the expired lease row first."""
+    from app.extensions import db
+    from app.models import Lease, LeaseState, Task
+    client.post(BASE, json={"title": "t", "key": "LR-1"})
+    client.post(f"{BASE}/LR-1/claim", json={"agent": "alice", "lease_ttl": 1})
+    time.sleep(1.5)
+    assert client.post(f"{BASE}/LR-1/claim",
+                       json={"agent": "bob"}).status_code == 200
+    with app.app_context():
+        tid = db.session.execute(
+            db.select(Task.id).where(Task.key == "LR-1")).scalar_one()
+        rows = db.session.execute(
+            db.select(Lease.agent, Lease.state).where(Lease.task_id == tid)
+        ).all()
+    assert sorted((a, s) for a, s in rows) == [
+        ("alice", LeaseState.expired), ("bob", LeaseState.active)]
+
+
+def test_claim_by_id_dynamo_explicit_null_owner_is_unowned(app, client, project):
+    """data-reviewer P2-1: an owner stored as an explicit NULL is unowned on
+    DynamoDB too, as ``owner IS NULL`` is on Postgres."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB attribute-type case")
+    from app.storage import keys as K
+    created = client.post(BASE, json={"title": "t", "key": "NUL-1"}).get_json()
+    app._dynamo_table.update_item(
+        Key={"PK": K.pk("demo"), "SK": K.task_sk(created["public_id"])},
+        UpdateExpression="SET #o = :n", ExpressionAttributeNames={"#o": "owner"},
+        ExpressionAttributeValues={":n": None})
+    resp = client.post(f"{BASE}/NUL-1/claim", json={"agent": "alice"})
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["owner"] == "alice"

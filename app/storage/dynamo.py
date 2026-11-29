@@ -6063,14 +6063,24 @@ class DynamoBackend:
                 raise BackendUnavailable(
                     f"claim cancelled for a transient reason "
                     f"({transient[-1]!r})")
-        # Every pass re-read a claimable task and still lost its condition:
-        # the task kept moving. Never a second winner; tell the caller to
-        # re-read.
-        display = base.get("key") or pubid
+        # Every pass lost its write. Classify what is there now, as Postgres
+        # would after its row lock (reviewer P1 / reliability P3-A on
+        # a01662a): 412 for a stale If-Match, 409 with the REAL holder.
+        fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        if fresh is None:
+            raise NotFound(f"Task '{ident}' not found.")
+        _check_version(int(_pyify(fresh["version"])), expected_version)
+        self._raise_claim_refusal(fresh, agent)
+        # Still claimable: the task kept moving. ``owner`` is deliberately
+        # None — the stored owner here is unowned, the caller, or an expired
+        # holder, never a winner, and "owner == you" would tell the caller a
+        # claim landed that did not.
+        _log.warning("claim-by-id: lost every pass on %r", pubid)
+        display = fresh.get("key") or pubid
         raise TaskHeld(f"task:{display}", (
             f"The claim on task '{display}' changed while claiming it — "
             f"re-read the task and claim it again if it is still todo."),
-            owner=base.get("owner"))
+            owner=None)
 
     @staticmethod
     def _raise_claim_refusal(base: dict, agent: str) -> None:
