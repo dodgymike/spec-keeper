@@ -475,7 +475,8 @@ def guard_reason(payload: dict, deadline: float = DEADLINE_SECONDS) -> str | Non
 
 def main(argv: list[str]) -> int:
     """Always 0, with ONE exception: a PreToolUse guard deny exits 2 with its reason on the ORIGINAL stderr, as
-    agent-bus store-guard.sh does (Claude Code blocks the call and shows the reason to the model)."""
+    agent-bus store-guard.sh does (Claude Code blocks the call and shows the reason to the model). The exit 2 does
+    not depend on that write: a deny whose reason cannot be written (EPIPE, ENOSPC, closed fd) still exits 2."""
     start = time.monotonic()
     err_fd = None
     try:
@@ -495,7 +496,12 @@ def main(argv: list[str]) -> int:
                 reason = guard_reason(payload, deadline=min(DEADLINE_SECONDS, left))
                 if reason:
                     if err_fd is not None:
-                        os.write(err_fd, reason.encode("utf-8", "replace") + b"\n")
+                        # the exit code IS the deny: a failed write (EPIPE, ENOSPC, EBADF...) must not reach the
+                        # fail-open handler below and turn it into an allow (95c1c84e)
+                        try:
+                            os.write(err_fd, reason.encode("utf-8", "replace") + b"\n")
+                        except OSError:
+                            pass
                     return 2
             elif left > 0.05:
                 run(event, payload, deadline=min(DEADLINE_SECONDS, left))

@@ -16938,3 +16938,21 @@ data-reviewer and reliability-reviewer are not required at T1. No pytest slice a
 
 **Consumer surface.** None. A formatting-only change alters no resource, route, parameter, env var or runbook, so no
 consumer-facing doc changes.
+
+## 2026-11-29 — feature-runner: 95c1c84e guard deny exits 2 even when the stderr write fails
+
+**Change.** `plugins/spec-keeper/lib/speckeeper/hooks.py` `main()`: the PreToolUse deny's `os.write` of the reason to
+the original stderr is now wrapped in `try/except OSError`, so EPIPE/ENOSPC/EBADF/EIO no longer fall through to the
+fail-open handler and turn the deny into exit 0. Every non-deny path keeps its fail-open exit 0. Plugin version not
+bumped. Tests appended at the end of `tests/plugin/test_guard.py` (all named `*stderr*` for the proof_cmd): deny via the
+shim with a closed-pipe stderr and with `/dev/full`; in-process `os.write` raising four errnos; non-deny PreToolUse and
+SessionStart with a broken stderr still exit 0. The new deny tests failed on the unfixed code (6 failed) and pass with it.
+
+**Tier.** Floor T1 (plugin lib + tests; no route/param/env/CLI change, no T3 path or primitive), measured T1,
+0 surprises. Gates: reviewer, security. test-engineer/documentation/data-reviewer/reliability-reviewer not required at T1.
+
+**Consumer surface.** `plugins/spec-keeper/lib/speckeeper/hooks.py`, the pre-existing `main()` docstring that states
+the exit-2 deny contract: added "The exit 2 does not depend on that write: a deny whose reason cannot be written
+(EPIPE, ENOSPC, closed fd) still exits 2." The README line "A deny exits 2 with the reason on stderr" was left alone:
+CCPLUGIN-65 (in the merge queue) inserts a line directly below it, so an edit there would conflict, and the documented
+contract (deny = exit 2) is unchanged; this change makes the code meet it.
