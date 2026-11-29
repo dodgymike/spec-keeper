@@ -211,13 +211,15 @@ four metrics and raises two alarms to the cost-alerts topic (about $1/month in a
   13:00 regression hour at 0.6, task 9b8b8f02); nearly all failing means If-Match handling regressed. 3+ simultaneous
   writers (e.g. three stale tabs), a rebase-conflict give-up, or a retry crossing the hour boundary can also read above
   0.5 and page. To tell a race from a regression, make one round trip through the public hostname (Cloudflare is in the
-  path, where 6496d010 broke). GET `/api/v1/me/project-folders` with `curl --compressed` (Cloudflare only weakens the ETag
-  to `W/"v<n>"` when it compresses, so the client must send `Accept-Encoding`). PUT `{"folders": <the GET's folders>}`
-  (not the whole GET body: that is a 422) with `If-Match` set verbatim to the ETag header, `W/` included. Pass the bearer
-  token from an environment variable (AGENTS_API.md, "Authenticating to the deployed server"), never pasted into a shared
-  shell, log or ticket. A 412 on two fresh round trips (your own open tab may have saved between the GET and the PUT) means If-Match handling
-  regressed. A 200 means the hour was contention, which shows in the access log as 412s followed within seconds by a 200 on
-  the same path. The no-op PUT bumps your own folder version, so it may cost one of your own open tabs one extra 412.
+  path, where 6496d010 broke). GET `/api/v1/me/project-folders` with `curl --compressed`, then PUT `{"folders": <the GET's
+  folders>}` (not the whole GET body: that is a 422) with `If-Match: W/"v<n>"`, where `<n>` is from the GET's ETag. Send
+  the weak form yourself even if the ETag came back strong: Cloudflare weakens it only when it compresses, and it may not
+  compress a small body, so echoing a strong tag would not exercise the 6496d010 path. Keep the bearer token out of the
+  command line, shell history, logs and tickets (e.g. `curl -H @<0600 file>`; AGENTS_API.md, "Authenticating to the
+  deployed server"). A 412 on two fresh GET-then-PUT round trips (your own open tab may save in between) means If-Match
+  handling regressed. A 200 means the hour was contention, which shows in the access log as 412s followed within seconds
+  by a 200 on the same path. The no-op PUT bumps your own folder version, so it may cost one of your own open tabs one
+  extra 412.
   6496d010 was Cloudflare weakening the response ETag to `W/"v<n>"`, the client echoing it back, and the server not stripping `W/`.
   Look first at `app/helpers.py` `expected_version_from_request` (shared by both routes), then `app/blueprints/me.py`.
   Filter the access-log group on `status` 412 for the path.
