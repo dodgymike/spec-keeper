@@ -6751,3 +6751,17 @@ project. Existing settings migrate so nothing visible changes.
   board with no params shows all tasks without `sprint` in the URL. Both are documented in `ui/README.md`.
 - **Who decided.** The operator asked for the default; the feature-runner chose `*`, and ui-reviewer approved it over
   `all` and empty.
+
+## 2026-11-29 — CCPLUGIN-61 (52a5657e): unrecognised SPEC.md headings are warnings, not failures
+
+- **A `### ` heading that is not `### EPIC <KEY> — <title>` is reported in a new `warnings` list** on
+  `POST .../import` (markdown) and `POST .../export/diff`, with the corrected heading suggested where it looks like
+  `KEY — desc`. It is not a `failed` row and does not make the import 207: nothing was rejected, the tasks under it
+  were imported (epic-less). The `message` names the count, so a caller that prints only the message still sees it.
+- **Capped at 50 entries plus `warnings_total`.** Uncapped, a 4 MiB body of `### x` lines produced ~90 MB of JSON,
+  past the 6 MB Lambda response cap, i.e. a 5xx after the import had already written (security + reviewer P1).
+  The diff message's epic lists are cut at 20 keys x 200 chars for the same reason.
+- **The epic diff compares titles only**; section moves/reorders (which an import applies) are documented as not
+  reported rather than added here (data-reviewer P3, follow-up filed).
+- **Who decided.** The feature-runner proposed warnings-at-200; reviewer and reliability-reviewer agreed; the caps
+  came from the security and reviewer P1s.

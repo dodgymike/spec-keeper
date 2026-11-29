@@ -18,7 +18,7 @@ from ..sprint_policy import POLICY_FIELDS
 from ..storage import clients as CL
 from ..storage import sprint_port as SPP
 from ..storage.errors import InvalidInput
-from ..schemas import ExportDocOut, ImportResultOut, MessageOut
+from ..schemas import ExportDocOut, ExportDiffOut, ImportResultOut, MessageOut
 from ..specmd import normalize, parse_spec
 
 blp = Blueprint(
@@ -95,7 +95,8 @@ def _project_fields_allowed(slug: str, doc: dict) -> bool:
     return True
 
 
-def _import_result(counts: dict) -> dict:
+def _import_result(counts: dict, warnings: list | None = None,
+                   warnings_total: int = 0) -> dict:
     """Shape the storage adapter's counts into the structured ``ImportResultOut``
     body (shared by the SPEC.md and full-fidelity JSON import paths)."""
     failed = counts.get("failed") or []
@@ -117,13 +118,16 @@ def _import_result(counts: dict) -> dict:
              "assignment(s) to unknown sprints placed in backlog"),
             (sprint_counts["tasks_placed_in_backlog"],
              "unscheduled open task(s) placed in backlog")) if n)
+    warnings = list(warnings or [])
+    warn_msg = (f" {warnings_total} heading(s) not recognised (see warnings)."
+                if warnings_total else "")
     return {
         "message": (
             f"imported: {created} task(s) created, {updated} updated, "
             f"{unchanged} unchanged"
             + (f", {len(failed)} failed" if failed else "")
             + f"; {counts['epics_created']} epic(s) created, "
-            f"{counts['epics_updated']} updated" + sprint_msg + "."
+            f"{counts['epics_updated']} updated" + sprint_msg + "." + warn_msg
         ),
         "total": created + updated + unchanged + task_failed,
         "created": created, "updated": updated, "unchanged": unchanged,
@@ -133,6 +137,8 @@ def _import_result(counts: dict) -> dict:
         **sprint_counts,
         "project_settings_updated": list(counts.get("project_settings_updated") or []),
         "plan_failed": plan_failed,
+        "warnings": warnings,
+        "warnings_total": warnings_total,
     }
 
 
@@ -197,10 +203,12 @@ class ImportSpec(MethodView):
         ctype = (request.content_type or "").split(";", 1)[0].strip().lower()
         if ctype == "application/json":
             counts = _import_json(slug)
+            warnings, warnings_total = [], 0
         else:
             parsed = parse_spec(request.get_data(as_text=True))
             counts = current_app.storage.import_spec(slug, parsed)
-        result = _import_result(counts)
+            warnings, warnings_total = parsed.warnings, parsed.warnings_total
+        result = _import_result(counts, warnings, warnings_total)
         return (result, 207) if result["failed"] or result["plan_failed"] else result
 
 
@@ -225,15 +233,36 @@ class ExportSpec(MethodView):
                         mimetype="text/markdown")
 
 
+def _keys_str(keys: list, limit: int = 20, width: int = 200) -> str:
+    """Render epic keys for the diff message: at most ``limit`` keys, each cut
+    to ``width`` chars, ``, +N more`` when the list was cut (epic keys have no
+    length limit, so the message must not grow with them)."""
+    shown = [k if len(k) <= width else k[:width - 1] + "…" for k in keys[:limit]]
+    out = "[" + ", ".join(repr(k) for k in shown) + "]"
+    if len(keys) > limit:
+        out = out[:-1] + f", +{len(keys) - limit} more]"
+    return out
+
+
 @blp.route("/export/diff")
 class ExportDiff(MethodView):
-    @blp.response(200, MessageOut)
+    @blp.response(200, ExportDiffOut)
     def post(self, slug):
         """Dry-run: compare a posted SPEC.md against what export would produce.
         Reports tasks that differ, so adoption is safe."""
         require_project_perm(slug, "write")
-        posted = normalize(parse_spec(request.get_data(as_text=True)))
-        current = normalize(parse_spec(current_app.storage.render_spec_text(slug)))
+        posted_spec = parse_spec(request.get_data(as_text=True))
+        current_spec = parse_spec(current_app.storage.render_spec_text(slug))
+        posted = normalize(posted_spec)
+        current = normalize(current_spec)
+        # CCPLUGIN-61: epics, by key (a title change is "changed").
+        p_ep = {k: e.title for k, e in posted_spec.epics.items()}
+        c_ep = {k: e.title for k, e in current_spec.epics.items()}
+        ep_new = sorted(set(p_ep) - set(c_ep))
+        ep_gone = sorted(set(c_ep) - set(p_ep))
+        ep_changed = sorted(k for k in set(p_ep) & set(c_ep) if p_ep[k] != c_ep[k])
+        warnings = posted_spec.warnings
+        warnings_total = posted_spec.warnings_total
 
         posted_by = {r["key"]: r for r in posted}
         current_by = {r["key"]: r for r in current}
@@ -246,5 +275,10 @@ class ExportDiff(MethodView):
         return {"message": (
             f"diff vs posted: {len(added)} new ({added}), "
             f"{len(removed)} only-in-server ({removed}), "
-            f"{len(changed)} changed ({changed})."
-        )}
+            f"{len(changed)} changed ({changed}); "
+            f"epics: {len(ep_new)} new ({_keys_str(ep_new)}), "
+            f"{len(ep_gone)} only-in-server ({_keys_str(ep_gone)}), "
+            f"{len(ep_changed)} changed ({_keys_str(ep_changed)})"
+            + (f"; {warnings_total} heading(s) not recognised (see warnings)"
+               if warnings_total else "") + "."
+        ), "warnings": warnings, "warnings_total": warnings_total}

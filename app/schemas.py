@@ -2245,6 +2245,23 @@ class MessageOut(Schema):
     message = fields.Str()
 
 
+class ExportDiffOut(Schema):
+    """Dry-run diff of a posted SPEC.md against the server's rendering."""
+    message = fields.Str(metadata={"description": (
+        "`diff vs posted: N new (...), N only-in-server (...), N changed (...)` "
+        "for tasks, then `; epics: N new (...), N only-in-server (...), "
+        "N changed (...)` for epics (by key; a title change is `changed`; each "
+        "epic list is cut at 20 keys), then, if any, `; N heading(s) not "
+        "recognised (see warnings)`.")})
+    warnings = fields.List(fields.Nested(lambda: ImportWarningOut()), metadata={
+        "description": "CCPLUGIN-61: `### ` headings in the POSTED SPEC.md not "
+                       "recognised as epics (an import would leave their tasks epic-less). "
+                       "At most the first 50; see `warnings_total`."})
+    warnings_total = fields.Int(metadata={
+        "description": "How many headings were not recognised; `warnings` holds "
+                       "at most the first 50."})
+
+
 class ImportFailureOut(Schema):
     """One task that could not be imported (validation error). The rest of the
     import still succeeds — this is reported, not fatal."""
@@ -2254,6 +2271,18 @@ class ImportFailureOut(Schema):
             "import (CLIENT-6), 'project' or 'epic <KEY>' when a project or epic "
             "field could not be applied; the rest of that row is still imported.")})
     error = fields.Str(metadata={"description": "Why the task was skipped."})
+
+
+class ImportWarningOut(Schema):
+    """CCPLUGIN-61: a SPEC.md ``### `` heading the parser did not recognise as an
+    epic. Nothing was rejected: on import its tasks are imported with no epic (on
+    export/diff, an import would do so)."""
+    heading = fields.Str(metadata={"description": (
+        "The heading text (without the leading `### `), flattened and truncated "
+        "to 200 characters.")})
+    message = fields.Str(metadata={"description": (
+        "Why it was not recognised, quoting the expected form and, when the "
+        "heading looks like `KEY — desc`, the corrected heading.")})
 
 
 class ImportResultOut(Schema):
@@ -2292,6 +2321,15 @@ class ImportResultOut(Schema):
         "description": "SPRINT-15: milestones and sprints that could not be imported "
                        "(e.g. an active sprint while the project already has one); "
                        "their assignments land in `backlog`. Makes the response 207."})
+    warnings = fields.List(fields.Nested(ImportWarningOut), metadata={
+        "description": "CCPLUGIN-61: SPEC.md `### ` headings not recognised as epics "
+                       "(e.g. `### BOOT — x` without the `EPIC` keyword); their tasks "
+                       "were imported with no epic. Always `[]` for a JSON import. "
+                       "Does not change the status (200). At most the first 50; see "
+                       "`warnings_total`."})
+    warnings_total = fields.Int(metadata={
+        "description": "How many headings were not recognised; `warnings` holds "
+                       "at most the first 50. 0 for a JSON import."})
 
 
 class ImportPlanFailureOut(Schema):

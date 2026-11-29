@@ -16623,3 +16623,39 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Still open:** the wave 29/30/31 items are unchanged (the two reconcile runs, `scripts/backfill_client_markers.py`, the
 `spec-agents` rollout 9e76b046, the reaper decision, the wave 24 items, CCPLUGIN-44..53). The manual dashboard check is
 now possible on the live stack: move a project into a folder, reload, and confirm it stays filed.
+
+## 2026-11-29 — feature-runner — CCPLUGIN-61 (52a5657e) import and diff report unrecognised headings
+
+**Task.** `### BOOT — desc` (no `EPIC` keyword) imported with 200, `epics_created: 0`, and every task epic-less, with
+no trace. Now `POST /projects/{slug}/import` (markdown) and `POST .../export/diff` return `warnings: [{heading,
+message}]` (first 50) and `warnings_total`; the diff message gains `; epics: N new, N only-in-server, N changed`; the
+full SPEC.md grammar is documented. Branch `agent/ccplugin-61-import-warnings`, worktree under `/mnt/sdb4/claude-tmp/`.
+
+**Tier.** Estimated T2. Floor T2 (new response fields `warnings`/`warnings_total`, `/export/diff` schema `MessageOut` →
+`ExportDiffOut`), recomputed from `git diff`; no storage/models/services/migration path. Raised to **T3** by the
+escalator after round-1 CHANGES-REQUESTED, so data-reviewer and reliability-reviewer ran. Surprises: 1 (a new test's
+description assertion relaxed because the parser already strips continuation-line indentation; reviewer and
+test-engineer verified it matches main's parser).
+
+**Gates.** Round 1: reviewer, security, test-engineer, documentation, all CHANGES-REQUESTED (P1 unbounded `warnings`
+→ >6 MB response after a written import; P2 unbounded epic lists in the diff message; missing tests; doc inaccuracies).
+Round 2 (re-verify): reviewer APPROVE, security APPROVE (worst case re-measured at ~126 KB), test-engineer APPROVE,
+data-reviewer APPROVE (parity: warnings come only from the shared parser; both adapters render via `specmd.render_spec`),
+reliability-reviewer APPROVE, documentation CHANGES-REQUESTED on one line → fixed in `AGENTS_API.md` only → a fresh
+documentation gate APPROVE.
+
+**Tests.** Own Postgres (:55761, `specserver_test_feature_runner_cc61`) + own DynamoDB Local (:8761, `-inMemory
+-sharedDb`), `TEST_BACKENDS=postgres,dynamodb`: `tests/test_ports.py` 98 passed (23 `[dynamodb]` collected);
+`tests/test_import_public_id.py tests/test_client_import_export.py tests/test_sprint_port.py` 111 passed, 11 skipped.
+
+**Consumer surface.** `AGENTS_API.md`, existing section "Migrate a SPEC.md in and out (round-trip)": the import/diff
+example responses now show `warnings`/`warnings_total`; the dialect paragraph is replaced by the full grammar (EPIC
+keyword, key separators, `(component, priority, status)` parens, `_Proof_`, checkbox states); added under the existing
+"Import is robust" bullets: "- `warnings` (`[{"heading","message"}]`) lists SPEC.md `### ` headings that are not
+`### EPIC <KEY> — <title>` ...". `INTEGRATION_GUIDE.md`, existing "Verify before you trust it": the diff zeros now
+include the `epics:` clause and a non-empty `warnings`. Schema descriptions on `ImportWarningOut`/`ExportDiffOut`/
+`ImportResultOut.warnings` feed OpenAPI.
+
+**Out of scope / follow-ups.** Example SPEC.md in the plugin (CCPLUGIN-60/66); cap the diff's task-key lists and
+import `failed` (pre-existing, unbounded); validate epic keys against the parser grammar; report epic section moves in
+the diff.

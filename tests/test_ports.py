@@ -1055,3 +1055,196 @@ def test_export_diff_detects_change(client, project):
                       headers={"Content-Type": "text/markdown"}).get_json()
     assert "API-2" in diff["message"]
     assert "1 changed" in diff["message"]
+
+
+# --------------------------------------------------------------------------- #
+# CCPLUGIN-61: unrecognised ``### `` headings are reported, not silent
+# --------------------------------------------------------------------------- #
+_BOOT_SPEC = """# Demo
+
+## Backlog
+
+### BOOT — bootstrap things
+
+- [ ] BOOT-1 · First thing
+
+### EPIC API — REST surface
+
+- [ ] API-1 · Second thing
+"""
+
+
+def test_parse_unrecognised_heading_warns_with_suggestion():
+    spec = parse_spec(_BOOT_SPEC)
+    assert [e for e in spec.epics] == ["API"]
+    assert len(spec.warnings) == 1
+    w = spec.warnings[0]
+    assert w["heading"] == "BOOT — bootstrap things"
+    assert "### EPIC <KEY> — <title>" in w["message"]
+    assert "`### EPIC BOOT — bootstrap things`" in w["message"]
+    assert [t.epic_key for t in spec.tasks] == [None, "API"]
+
+
+def test_parse_epic_cased_heading_and_plain_heading():
+    spec = parse_spec("## Backlog\n\n### Epic Foo - Bar\n\n### Notes\n")
+    assert [w["heading"] for w in spec.warnings] == ["Epic Foo - Bar", "Notes"]
+    assert "`### EPIC FOO — Bar`" in spec.warnings[0]["message"]
+    assert "did you mean" not in spec.warnings[1]["message"]
+
+
+def test_parse_epic_headings_do_not_warn():
+    spec = parse_spec("## Backlog\n\n### EPIC A — x\n\n### EPIC: B - y\n")
+    assert spec.warnings == [] and set(spec.epics) == {"A", "B"}
+
+
+def test_parse_long_heading_is_truncated():
+    spec = parse_spec("### " + "x" * 500 + "\n")
+    assert len(spec.warnings[0]["heading"]) <= 200
+
+
+def test_rendered_doc_yields_zero_warnings():
+    """For epic keys matching the parser's key grammar (keys are otherwise
+    unconstrained, and e.g. ``A B`` already failed to round-trip)."""
+    assert parse_spec(SAMPLE).warnings == []
+    parsed = parse_spec(_BOOT_SPEC)
+    epics = list(parsed.epics.values())
+    assert parse_spec(render_spec("T", epics, parsed.tasks)).warnings == []
+
+
+def test_heading_inside_fenced_proof_does_not_warn():
+    text = ("## Backlog\n\n- [ ] K-1 · t\n  _Proof:_\n  ```\n  ### BOOT — nope\n  ```\n")
+    spec = parse_spec(text)
+    assert spec.warnings == []
+    assert "### BOOT" in spec.tasks[0].proof_cmd
+
+
+def test_import_reports_unrecognised_heading(client, project):
+    B = "/api/v1/projects/demo"
+    r = client.post(f"{B}/import", data=_BOOT_SPEC,
+                    headers={"Content-Type": "text/markdown"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["epics_created"] == 1 and body["created"] == 2
+    assert [w["heading"] for w in body["warnings"]] == ["BOOT — bootstrap things"]
+    assert "1 heading(s) not recognised (see warnings)" in body["message"]
+    # a clean import has no warnings and no mention
+    ok = client.post(f"{B}/import", data=SAMPLE,
+                     headers={"Content-Type": "text/markdown"}).get_json()
+    assert ok["warnings"] == [] and "not recognised" not in ok["message"]
+
+
+def test_json_import_warnings_empty(client, project):
+    B = "/api/v1/projects/demo"
+    client.post(f"{B}/import", data=SAMPLE, headers={"Content-Type": "text/markdown"})
+    doc = client.get(f"{B}/export?format=json").get_json()
+    r = client.post(f"{B}/import", json=doc)
+    assert r.status_code == 200 and r.get_json()["warnings"] == []
+
+
+def test_export_diff_lists_epics_and_warnings(client, project):
+    B = "/api/v1/projects/demo"
+    client.post(f"{B}/import", data=SAMPLE, headers={"Content-Type": "text/markdown"})
+    posted = SAMPLE.replace("### EPIC API — REST surface", "### EPIC API — Renamed") \
+        + "\n### EPIC NEW — fresh\n\n### BOOT — desc\n"
+    r = client.post(f"{B}/export/diff", data=posted,
+                    headers={"Content-Type": "text/markdown"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["message"].startswith("diff vs posted: 0 new ([]), 0 only-in-server ([]), 0 changed ([])")
+    assert "epics: 1 new (['NEW']), 0 only-in-server ([]), 1 changed (['API'])" in body["message"]
+    assert "1 heading(s) not recognised (see warnings)" in body["message"]
+    assert [w["heading"] for w in body["warnings"]] == ["BOOT — desc"]
+
+
+def test_parse_warnings_are_capped_but_counted():
+    spec = parse_spec("## Backlog\n" + "".join(f"### x{i}\n" for i in range(1000)))
+    assert len(spec.warnings) == 50 and spec.warnings_total == 1000
+
+
+def test_import_warnings_capped_via_api(client, project):
+    B = "/api/v1/projects/demo"
+    doc = "## Backlog\n" + "".join(f"### x{i}\n- [ ] K{i} · t\n" for i in range(1000))
+    body = client.post(f"{B}/import", data=doc,
+                       headers={"Content-Type": "text/markdown"}).get_json()
+    assert len(body["warnings"]) == 50 and body["warnings_total"] == 1000
+    assert "1000 heading(s) not recognised" in body["message"]
+    d = client.post(f"{B}/export/diff", data=doc,
+                    headers={"Content-Type": "text/markdown"}).get_json()
+    assert len(d["warnings"]) == 50 and d["warnings_total"] == 1000
+    assert "1000 heading(s) not recognised" in d["message"]
+
+
+def test_import_207_still_carries_warnings(client, project):
+    B = "/api/v1/projects/demo"
+    doc = "## Backlog\n\n### BOOT — x\n\n- [ ] GOOD-1 · fine\n- [ ]\n"
+    r = client.post(f"{B}/import", data=doc, headers={"Content-Type": "text/markdown"})
+    assert r.status_code == 207
+    body = r.get_json()
+    assert body["failed"]
+    assert [w["heading"] for w in body["warnings"]] == ["BOOT — x"]
+    assert "failed" in body["message"] and "1 heading(s) not recognised" in body["message"]
+
+
+def test_diff_epic_only_in_server(client, project):
+    B = "/api/v1/projects/demo"
+    client.post(f"{B}/import", data=SAMPLE, headers={"Content-Type": "text/markdown"})
+    posted = SAMPLE.replace("### EPIC API — REST surface\n", "")
+    body = client.post(f"{B}/export/diff", data=posted,
+                       headers={"Content-Type": "text/markdown"}).get_json()
+    assert "1 only-in-server (['API'])" in body["message"].split("epics:")[1]
+
+
+def test_diff_clean_doc_has_no_warnings(client, project):
+    B = "/api/v1/projects/demo"
+    client.post(f"{B}/import", data=SAMPLE, headers={"Content-Type": "text/markdown"})
+    body = client.post(f"{B}/export/diff", data=SAMPLE,
+                       headers={"Content-Type": "text/markdown"}).get_json()
+    assert body["warnings"] == [] and body["warnings_total"] == 0
+    assert "not recognised" not in body["message"]
+
+
+def test_diff_epic_lists_are_cut():
+    from app.blueprints.ports import _keys_str
+    keys = [f"E{i}" for i in range(25)]
+    out = _keys_str(keys)
+    assert out.count("'E") == 20 and out.endswith(", +5 more]")
+    assert len(_keys_str(["x" * 500])) < 220
+
+
+@pytest.mark.parametrize("heading", [
+    "BOOT — bootstrap things", "Epic: Foo - bar", "Foo — a", "x - y",
+    "MY_KEY — t", "boot-1 — t",
+])
+def test_suggestion_is_a_valid_epic_heading(heading):
+    import re
+    w = parse_spec(f"## Backlog\n### {heading}\n").warnings
+    assert len(w) == 1
+    m = re.search(r"did you mean `(.*)`\?", w[0]["message"])
+    assert m, w[0]["message"]
+    fixed = parse_spec(f"## Backlog\n{m.group(1)}\n")
+    assert fixed.warnings == [] and len(fixed.epics) == 1
+
+
+@pytest.mark.parametrize("heading", ["EPIC — title", "epic — title", "BOOT `x` — t"])
+def test_no_suggestion_for_bare_epic_or_backtick(heading):
+    w = parse_spec(f"## Backlog\n### {heading}\n").warnings
+    assert len(w) == 1 and "did you mean" not in w[0]["message"]
+
+
+def test_description_heading_lines_round_trip():
+    desc = "intro\n### BOOT — x\n  ### BOOT\nend"
+    t = ParsedTask(key="K-1", title="t", description=desc, section="backlog",
+                   position=1.0)
+    text = render_spec("T", [], [t])
+    spec = parse_spec(text)
+    assert spec.warnings == [] and spec.warnings_total == 0
+    # the parser strips each description line's own indentation (pre-existing)
+    assert spec.tasks[0].description == "\n".join(l.strip() for l in desc.split("\n"))
+
+
+def test_task_under_unrecognised_heading_has_no_epic(client, project):
+    B = "/api/v1/projects/demo"
+    doc = "## Backlog\n\n### BOOT — x\n\n- [ ] BT-1 · under boot\n"
+    client.post(f"{B}/import", data=doc, headers={"Content-Type": "text/markdown"})
+    tasks = {t["key"]: t for t in client.get(f"{B}/tasks").get_json()}
+    assert not tasks["BT-1"].get("epic_key")

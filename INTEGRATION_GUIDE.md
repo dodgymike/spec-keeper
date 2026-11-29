@@ -85,7 +85,9 @@ curl -s -X POST $B/projects/<slug>/export/diff \
   --data-binary @SPEC.md -H 'Content-Type: text/markdown'
 ```
 
-`0 new / 0 only-in-server / 0 changed` means the server is a faithful copy. A few "changed" entries
+`0 new / 0 only-in-server / 0 changed` (the same three zeros after `epics:` too) means the server is
+a faithful copy. A non-empty `warnings` means some `### ` headings are not epic headings, so their tasks
+have no epic on the server (see AGENTS_API.md "Migrate a SPEC.md in and out"). A few "changed" entries
 are normal for very rich, multi-line task descriptions — the round-trip preserves the **normalized**
 fields (id, title, status, priority, component, epic, proof), not byte-for-byte prose.
 
