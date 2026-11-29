@@ -1212,6 +1212,14 @@ curl -s "$B/projects/$SLUG/agent-runs/summary?group_by=epic&from=2026-11-01T00:0
   - With `group_by=model` a run counts in each model it used, so those rows do not add up to `totals`.
     Every other grouping partitions the runs, and its rows do.
   - `runs_read` is how many runs were read for the answer.
+  - **Filters (ff17a4e8).** The summary takes the list's `task`, `epic`, `agent` and `model` filters, with
+    the same names, validation (a bad value is 422) and meaning, so its rows and `totals` follow the list's
+    filter: `?group_by=day&task=<public_id>` is one task's totals. A filter chooses runs, and a chosen run
+    counts whole: with `model=X`, a run that also used model Y still adds its Y tokens and cost, and with
+    `group_by=model` it still has a Y row. An unknown `epic` gives an empty summary. Only `from`/`to` and
+    `task` narrow the 5,000-run bound. `agent`, `model` and `epic` are applied after the read, so a range
+    over 5,000 runs is still 422 `too_many_runs` however few runs match, and `runs_read` counts the runs
+    read before those three filters (the matching count is `totals.runs`).
 - **Who can read (H-P3).** Human project members only. The gate is `helpers.require_run_reader`.
   - An agent, or shared `API_KEYS` mode, gets **403** with a fixed message:
     `Agent-run reads are for people on the project. An agent reads its own run with GET .../agent-runs/{run_id}/ack.`
