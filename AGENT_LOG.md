@@ -16730,3 +16730,27 @@ itself is the other consumer surface: the model reads it on every deny.
 
 **Follow-up (reliability-reviewer, P3).** If the stderr write in `hooks.py` raises (EPIPE), the deny becomes an
 allow. Filed as a separate task.
+
+## 2026-11-29 — CCPLUGIN-65 (fe761104-c026-4e67-bca6-2d4ee06aabf7): gate verdicts by sha, after the integrator's refusal
+
+The integrator refused `f12e8da` on two grounds. First, the T3 escalation makes the gate set cumulative, and
+test-engineer and documentation had not run. Second, no verdict named the sha it was given on. All six gates were then
+run against the committed **`f12e8da1ff779c605296b40d501533abbc380cb0`** (base `c14011c`):
+
+- reviewer: APPROVED at f12e8da.
+- security: APPROVED at f12e8da. Its earlier P2 was closed by its own re-verify.
+- test-engineer: APPROVED at f12e8da. It independently confirmed that the source pins equal `f12e8da~1`'s matchers.
+- documentation: APPROVED at f12e8da. No other consumer surface needs the line.
+- data-reviewer: APPROVED at f12e8da.
+- reliability-reviewer: APPROVED at f12e8da.
+
+Several gates found that `main` had moved to `d5b20bb` (CCPLUGIN-74, CCPLUGIN-66, f62c125e), so the branch was STALE.
+It was rebased onto `d5b20bb` with no conflicts, giving **`c94f9aa69f174b8621f2bdf6ea1f4e5dd9d5deb5`**:
+
+- Per-file `git patch-id --stable` for `guard.py`, `tests/plugin/test_guard.py` and `plugins/spec-keeper/README.md`
+  is identical to f12e8da.
+- `AGENT_LOG.md` differs only in diff context. Its added lines are byte-identical.
+- Pre-flight: exit 0.
+- `tests/plugin` on the rebased tree (own Postgres): `2570 passed, 44 warnings in 179.93s`.
+
+This entry is a follow-up prose commit on top of c94f9aa. Security re-checked the final head (see the report).
