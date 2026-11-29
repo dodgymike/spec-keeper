@@ -16690,3 +16690,68 @@ currently also carries unrelated drift (the app Lambda zip, the reaper schedule 
 **Follow-ups filed (P2s from reliability-reviewer / data-reviewer, not done here):** lower the folders threshold to just
 above 0.5 (0.75 misses the 28 Nov 0.6 regression hour); a plan-time precondition tying the filters to the access-log
 format in `apigw.tf`; an app-side structured `version_conflict` log line so every If-Match route family is alarmable.
+## 2026-11-29 — feature-runner: 9b8b8f02 folders 412-share alarm fires on a strict > 0.5 (code only, not applied)
+
+**Change.** `infra/terraform/etag_alarms.tf`: `local.etag_alarms` now carries per-alarm `threshold`,
+`comparison_operator` and `share_text`. `project_folders` is `0.5` / `GreaterThanThreshold` ("More than half of the
+writes"). `task_mutations` keeps `0.75` / `GreaterThanOrEqualToThreshold`, and its rendered description is
+byte-identical to f62c125e. The `>= 3` 412s/hour guard and the metric filters are unchanged. Header comment records the
+backtest; `infra/README.md` runbook updated in place.
+
+**Backtest (read-only Logs Insights, API Gateway access-log group, 15 days to 2026-11-29, UTC clock-hour bins, PUT
+/api/v1/me/project-folders, every hour with a 412).**
+- 21 Nov 12:00: 8 412 / 1 2xx (0.889). FIRES.
+- 23 Nov 19:00: 2/0. No: under the guard.
+- 23 Nov 20:00: 4/0 (1.0). FIRES.
+- 28 Nov 13:00: 3/2 (0.6). FIRES; the old 0.75 threshold missed it.
+- 28 Nov 16:00: 2/1. No: under the guard. The last 412 was just after the ~16:24 wave-32 fix.
+
+Every folders PUT after that returned 200, so no hour after the fix fires. Acceptance met.
+
+**Validate / plan (aws-infra, on 5b8aaa2; every later commit is comments or README only).**
+- `terraform validate`: success.
+- Targeted plan (`-target=aws_cloudwatch_log_metric_filter.etag -target=aws_cloudwatch_metric_alarm.etag_412_share`):
+  6 to add / 0 to change / 0 to destroy. The f62c125e alarms do not exist yet; `describe-alarms` with the
+  `spec-server-dev-etag-412` prefix returned nothing.
+- Once f62c125e is applied, this change is an in-place change to the folders alarm only (threshold, operator,
+  description).
+- `terraform fmt -check -recursive` flags only the pre-existing drift in `lock_alarms.tf` (filed as a231c570).
+
+**Tier.** The path floor is T1 (`infra/**` + docs). It was measured **T3** by the escalator, because reviewer returned
+CHANGES-REQUESTED on a branch with an executing `.tf`. Surprises: 0. Review rounds, all text-only after 5b8aaa2:
+- 5b8aaa2: reviewer found "a pure-race hour is at most 0.5" true only for two writers. Three stale tabs read 0.6.
+- 5fae7a3: reliability-reviewer found that "check the access log for one caller vs many" cannot be done. The log has no
+  caller field and `sourceIp` is the Cloudflare edge. I had introduced that line from the reviewer's suggestion.
+- d2150c3: reviewer and reliability-reviewer found two defects in the probe.
+  - Echoing the GET body is a 422 (`ProjectFoldersIn` keeps `unknown=RAISE`).
+  - Without Accept-Encoding, Cloudflare does not weaken the ETag, so the probe cannot see the 6496d010 class.
+- 0f4ab33: reliability-reviewer found that a small body may not be compressed, so the ETag can come back strong. The
+  probe now always sends `If-Match: W/"v<n>"`.
+- 154b300: final. feature-runner wrote this wording directly; all other edits came from implementer.
+
+**Gates, final, with sha.**
+- reviewer: APPROVE 154b300 (CHANGES-REQUESTED on 5b8aaa2 and d2150c3, each re-verified).
+- security: APPROVE 154b300.
+- reliability-reviewer: APPROVE 154b300 (CHANGES-REQUESTED on 5fae7a3 and 0f4ab33, each re-verified).
+- data-reviewer: APPROVE 5fae7a3. Every later delta is README prose; no data surface.
+- documentation: APPROVE d2150c3. Later deltas are probe wording, re-reviewed by reviewer, reliability-reviewer and
+  security.
+- aws-infra: PASS 5b8aaa2. Later deltas are comments or README, with no Terraform value changed.
+
+**Skipped gate.** test-engineer, T3: there is no Terraform test harness. The checks are the read-only backtest and
+aws-infra's validate and plan, and no app code or test changed.
+
+**Consumer surface.** `infra/README.md`, the pre-existing subsection "412 alarms on the ETag-guarded routes
+(f62c125e)".
+- Folders bullet: it now reads "at least 3 and more than half (strict `> 0.5`) of the last hour's `PUT
+  /me/project-folders` writes returned 412". Added the two-writer bound, the 3+ writers caveat, and the race vs
+  regression probe.
+- Task bullet: "keeps the 0.75 threshold (`>=`)".
+- Deploy line: "the 9b8b8f02 threshold change is 1 in-place change".
+
+**Follow-ups filed (S1, P3).**
+- aa6a3bf7: sustained low-volume 412 sibling alarm.
+- 9c2c8afa: caller identity in the API Gateway access log.
+- a231c570: `lock_alarms.tf` fmt drift.
+- c90520b0: AGENTS_API.md recipe to get a token into a shell variable without printing it or putting it in argv.
+
