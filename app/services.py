@@ -658,7 +658,7 @@ def import_spec(project_id: int, parsed: ParsedSpec, sprints=None) -> dict:
         epic_id = epics_by_key[pt.epic_key].id if pt.epic_key in epics_by_key else None
         status = TaskStatus(pt.status)
         priority = Priority(pt.priority) if pt.priority else None
-        desired_tags = list(dict.fromkeys(pt.tags or []))
+        desired_tags = sorted(dict.fromkeys(pt.tags or []))  # d0aacd6f: sorted
         task = existing_tasks.get(key)
         if task is not None and task.id in vanished:
             sp.forget(f"key:{key}")
@@ -893,7 +893,7 @@ def import_doc(project_id: int, doc: dict, sprints=None, *, client_pk=_no_client
         priority = Priority(t["priority"]) if t.get("priority") else None
         section = t.get("section") or "backlog"
         position = t.get("position", 1000.0) if t.get("position") is not None else 1000.0
-        desired_tags = list(dict.fromkeys(t.get("tags") or []))
+        desired_tags = sorted(dict.fromkeys(t.get("tags") or []))  # d0aacd6f: sorted
         want = t["_client_pk"]
 
         task = existing_tasks.get(pubid)

@@ -1599,7 +1599,7 @@ curl -s -H 'Content-Type: application/json' \
     "priority":"P1",              // P0..P3 or omit
     "component":"BE",             // FE/BE/ML/AWS/... free text
     "proof_cmd":"pytest -k preview_cache",
-    "tags":["needs-approval"],
+    "tags":["needs-approval"],   // replaceable later with PATCH {"tags":[...]} (see "Optimistic locking")
     "client_id":"<uuid>",         // optional override; any value needs billing (see "Clients")
     "sprint":"S12"                // the delivered milestone's sprint, or "backlog" if unplanned (SPRINT-5)
   }'
@@ -1684,16 +1684,17 @@ Every task PATCH bumps `version`, a `client_id` change included (CLIENT-4). The 
 
 **Change a task's tags** with `PATCH .../tasks/{id} {"tags": [...]}` (d0aacd6f, both backends; a server
 deployed before it 422s the field as unknown). The list **replaces** the whole tag set, the same as
-import: `[]` clears it, omitting `tags` keeps it, and duplicates are dropped (first occurrence kept). It
+import's tag handling: `[]` clears it, omitting `tags` keeps it, and duplicates are dropped. Tags are
+stored and returned **sorted** on both backends (create and import too), so order carries no meaning. It
 is validated like create (a list of strings; `null` or a non-string is 422, nothing written) and bumps
 `version` like any PATCH. To add one tag, read the task, append, and send the whole list with `If-Match`,
 so a concurrent tag edit gets 412 instead of being overwritten. `GET .../tasks?tag=<t>` filters on the
-stored set, so it lists the task under its new tags (on DynamoDB a list read is eventually consistent, so
-allow about a second after the PATCH, as for any field; the PATCH response itself carries the new set):
+stored set, so it lists the task under its new tags (on DynamoDB list and plain GET reads are eventually
+consistent, so a read right after the PATCH can show the old tags; the PATCH response itself carries the new set):
 ```bash
 curl -s -X PATCH $B/projects/spec-server/tasks/<id> -H 'Content-Type: application/json' \
   -H 'If-Match: "v3"' -d '{"tags":["tech-debt","docs"]}'
-# -> 200 {..., "version":4, "tags":["tech-debt","docs"]}
+# -> 200 {..., "version":4, "tags":["docs","tech-debt"]}
 ```
 
 `PATCH` is ownership-guarded: changing a task held by another owner is **409** `lease_not_held`, nothing written. Send

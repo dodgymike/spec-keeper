@@ -1,9 +1,11 @@
 """d0aacd6f: PATCH a task's ``tags`` (TaskPatch.tags), on both backends.
 
-Semantics: REPLACE the tag set (as import does), de-duplicated order-preserving;
+Semantics: REPLACE the tag set (as import does), de-duplicated and stored SORTED
+on both backends (create and import too), so every read returns one order;
 ``[]`` clears; omitted keeps. Validated like create (a list of strings). Every
 tags PATCH bumps ``version`` and honours ``If-Match`` (412). The ``?tag=``
-list filter sees the new set at once.
+list filter sees the new set (DynamoDB Local is consistent; the deployed
+DynamoDB list read is eventually consistent).
 """
 from __future__ import annotations
 
@@ -42,7 +44,7 @@ def _race(app, fns):
             with lock:
                 errors.append(exc)
 
-    threads = [threading.Thread(target=run, args=(f,)) for f in fns]
+    threads = [threading.Thread(target=run, args=(f,), daemon=True) for f in fns]
     for t in threads:
         t.start()
     for t in threads:
@@ -63,7 +65,7 @@ def test_patch_tags_replaces_dedups_and_bumps_version(client, project):
     assert body["version"] == 2
     assert r.headers["ETag"] == '"v2"'
     got = client.get(f"{BASE}/TG-1").get_json()
-    assert sorted(got["tags"]) == ["b", "c"]
+    assert got["tags"] == ["b", "c"]
     assert got["version"] == 2
 
 
@@ -82,7 +84,7 @@ def test_patch_tags_then_tag_filtered_listing(client, project):
     assert _keys(client, "tag=keep") == ["TF-2", "TF-3"]
     # ANDed with another filter (on DynamoDB, a GSI-served listing).
     assert _keys(client, "tag=new&status=todo") == ["TF-1", "TF-3"]
-    # A paged listing reports the filtered total.
+    # A paged listing returns one page of the filtered set.
     r = client.get(f"{BASE}?tag=new&limit=1")
     assert r.status_code == 200
     assert len(r.get_json()) == 1
@@ -92,7 +94,7 @@ def test_patch_tags_empty_clears_and_omitted_keeps(client, project):
     _mk(client, "TC-1", tags=["x", "y"])
     r = client.patch(f"{BASE}/TC-1", json={"title": "renamed"})
     assert r.status_code == 200, r.get_json()
-    assert sorted(r.get_json()["tags"]) == ["x", "y"]
+    assert r.get_json()["tags"] == ["x", "y"]
     assert _keys(client, "tag=x") == ["TC-1"]
     r = client.patch(f"{BASE}/TC-1", json={"tags": []},
                      headers={"If-Match": '"v2"'})
@@ -156,3 +158,106 @@ def test_patch_tags_concurrent_new_tags_never_5xx(app, client, project):
         want = [f"TN-{i}" for i in range(6)]
         assert _keys(client, f"tag={a}") == want
         assert _keys(client, f"tag={b}") == want
+
+
+# ---- proposed additions (test-engineer gate) ------------------------------
+CHANGES = "/api/v1/projects/demo/changes"
+
+
+def test_patch_tags_change_feed_snapshot_carries_new_tags(client, project):
+    _mk(client, "CF-1", tags=["a"])
+    head = client.get(f"{CHANGES}/head").get_json()["cursor"]
+    r = client.patch(f"{BASE}/CF-1", json={"tags": ["x", "y"]})
+    assert r.status_code == 200, r.get_json()
+    ch = [c for c in client.get(f"{CHANGES}?since={head}").get_json()["changes"]
+          if c["entity_type"] == "task" and c["op"] == "upsert"]
+    assert ch, "tags PATCH emitted no change-feed entry"
+    assert sorted(ch[-1]["snapshot"]["tags"]) == ["x", "y"]
+    assert ch[-1]["version"] == 2
+
+
+def test_patch_tags_on_held_task_is_lease_guarded(client, project):
+    _mk(client, "OG-1", tags=["a"])
+    c = client.post(f"{BASE}/claim-next", json={"agent": "alice", "lease_ttl": 600})
+    assert c.status_code == 200, c.get_json()
+    r = client.patch(f"{BASE}/OG-1", json={"tags": ["z"], "agent": "bob"})
+    assert r.status_code == 409, r.get_json()
+    assert r.get_json().get("code") == "lease_not_held", r.get_json()
+    assert client.get(f"{BASE}/OG-1").get_json()["tags"] == ["a"]
+    r = client.patch(f"{BASE}/OG-1", json={"tags": ["z"], "agent": "alice"})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["tags"] == ["z"]
+
+
+def test_patch_tags_owner_and_status_gsi_listing(client, project):
+    _mk(client, "GS-1", tags=["a"])
+    _mk(client, "GS-2", tags=["a"])
+    assert client.post(f"{BASE}/claim-next",
+                       json={"agent": "alice", "lease_ttl": 600}).status_code == 200
+    owned = client.get(f"{BASE}?owner=alice").get_json()
+    assert len(owned) == 1
+    k = owned[0]["key"]
+    r = client.patch(f"{BASE}/{k}", json={"tags": ["b"], "agent": "alice"})
+    assert r.status_code == 200, r.get_json()
+    assert _keys(client, "owner=alice&tag=b") == [k]
+    assert _keys(client, "owner=alice&tag=a") == []
+    assert _keys(client, "status=in_progress&tag=b") == [k]
+
+
+def test_patch_tags_export_and_total_count(client, project):
+    _mk(client, "EX-1", tags=["a"])
+    _mk(client, "EX-2", tags=["a"])
+    _mk(client, "EX-3")
+    for k in ("EX-1", "EX-3"):
+        assert client.patch(f"{BASE}/{k}", json={"tags": ["n", "m"]}).status_code == 200
+    doc = client.get("/api/v1/projects/demo/export?format=json").get_json()
+    by = {t["key"]: t for t in doc["tasks"] if t.get("key")}
+    assert sorted(by["EX-1"]["tags"]) == ["m", "n"]
+    assert by["EX-2"]["tags"] == ["a"]
+    r = client.get(f"{BASE}?tag=n&limit=1")
+    assert len(r.get_json()) == 1
+    assert r.headers.get("X-Total-Count") == "2", dict(r.headers)
+
+
+def test_patch_tags_order_is_sorted_on_every_read_both_backends(app, client, project):
+    """data-reviewer P1 (d0aacd6f): one order on both backends. A reorder-only
+    PATCH, the PATCH response, GET, the list, the change-feed snapshot and
+    export all show the tags sorted; create de-dups and sorts too."""
+    t = _mk(client, "TO-1", tags=["b", "a", "b"])
+    assert t["tags"] == ["a", "b"]
+    assert client.get(f"{BASE}/TO-1").get_json()["tags"] == ["a", "b"]
+    r = client.patch(f"{BASE}/TO-1", json={"tags": ["z", "b", "m"]},
+                     headers={"If-Match": '"v1"'})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["tags"] == ["b", "m", "z"]
+    assert client.get(f"{BASE}/TO-1").get_json()["tags"] == ["b", "m", "z"]
+    rows = client.get(f"{BASE}?tag=m").get_json()
+    assert [x["tags"] for x in rows] == [["b", "m", "z"]]
+    with app.app_context():
+        snaps = [c.snapshot for c in app.storage.list_changes("demo", 0, 10000)
+                 if c.entity_pubid == t["public_id"] and c.op == "upsert"]
+    assert snaps[-1]["tags"] == ["b", "m", "z"]
+    # A reorder-only PATCH reads back the same, sorted, set.
+    r = client.patch(f"{BASE}/TO-1", json={"tags": ["z", "m", "b"]})
+    assert r.status_code == 200 and r.get_json()["tags"] == ["b", "m", "z"]
+    assert client.get(f"{BASE}/TO-1").get_json()["tags"] == ["b", "m", "z"]
+    doc = client.get("/api/v1/projects/demo/export?format=json").get_json()
+    [exp] = [x for x in doc["tasks"] if x.get("key") == "TO-1"]
+    assert exp["tags"] == ["b", "m", "z"]
+
+
+def test_create_and_patch_racing_on_new_tags_never_5xx(app, client, project):
+    """reliability-reviewer P2-1 (d0aacd6f): a PATCH and a create introducing
+    the same new tags in opposite orders take their tag locks in one (sorted)
+    order on Postgres, so neither deadlocks into a 503."""
+    for i in range(4):
+        _mk(client, f"TX-{i}")
+    for rnd in range(8):
+        a, b = f"x{rnd}a", f"x{rnd}b"
+        fns = [(lambda c, i=i: c.patch(f"{BASE}/TX-{i}", json={"tags": [a, b]}))
+               for i in range(4)]
+        fns += [(lambda c, i=i: c.post(BASE, json={"title": f"n{rnd}-{i}",
+                                                   "tags": [b, a]}))
+                for i in range(4)]
+        codes = _race(app, fns)
+        assert sorted(codes) == [200] * 4 + [201] * 4, codes

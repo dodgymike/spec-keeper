@@ -6806,11 +6806,16 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   create (the list is the set) and import (`desired_tags`, `dict.fromkeys` de-dup) already do, so all three writers
   agree and a PATCH round-trips a GET. Add/remove verbs would be a second tag grammar only PATCH spoke; a read-append-
   write under `If-Match` gives the same result with a 412 instead of a lost concurrent edit.
-- **Validation is create's** (`fields.List(fields.Str())`, not nullable). Duplicates are dropped order-preserving on both
-  backends, as import does (create does not de-dup today; on Postgres a duplicate at create is a separate pre-existing
-  issue, not changed here).
+- **Validation is create's** (`fields.List(fields.Str())`, not nullable).
+- **Tags are de-duplicated and stored SORTED by every writer on both backends** (create, PATCH, both import paths), and
+  Postgres reads them back with `order_by=Tag.key`. data-reviewer (P1, round 1) found that caller order diverged:
+  Postgres had no read order, so a GET differed from the PATCH response, the change-feed snapshot and DynamoDB. Sorted
+  needs no migration; keeping caller order would need a `task_tags.position` column. Side effect: a duplicate tag at
+  create no longer 500s on Postgres (the `task_tags` PK), and DynamoDB no longer stores it twice.
 - **Postgres tag rows are created race-safely**: `_get_or_create_tag` now does `INSERT ... ON CONFLICT DO NOTHING` on
-  `uq_tag_project_key` and reads the row back, and a PATCH creates its tags in sorted order, so concurrent PATCHes
-  introducing the same new tags neither 500 on the unique key nor deadlock. Create shares the helper and gains the same.
+  `uq_tag_project_key` and reads the row back. Create and PATCH both create in sorted key order (one lock order), so
+  concurrent creates/PATCHes introducing the same new tags neither 500 on the unique key nor deadlock
+  (reliability-reviewer P2-1, round 1, measured 53/120 503s with create unsorted). Import's own `_tag` helpers in
+  `app/services.py` still use a plain ORM insert (a pre-existing 500 on collision; follow-up filed).
 - **DynamoDB** stores tags only as a list on the task item; `?tag=` filters it in memory and every task GSI projects
   `ALL`, so the existing version-guarded Put is the whole write. No index or marker item carries tags.

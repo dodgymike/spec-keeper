@@ -2199,7 +2199,10 @@ class PostgresBackend:
         task.status_entered_at = clock.status_entered_at
         task.status_entered_status = clock.status_entered_status
         task.status_seconds = clock.status_seconds
-        for key in tags:
+        # d0aacd6f: de-duplicated and SORTED: the order tags read back in, and
+        # the one lock order every tag-creating writer takes (no deadlock
+        # against a concurrent PATCH or create introducing the same tags).
+        for key in sorted(dict.fromkeys(tags or [])):
             task.tags.append(self._get_or_create_tag(project.id, key))
         db.session.add(task)
         with self._override_write():
@@ -2312,13 +2315,11 @@ class PostgresBackend:
                 sprint_row.key if sprint_row is not None else None))
         if "tags" in data:
             # d0aacd6f: REPLACE the tag set (import's semantics), de-duplicated
-            # order-preserving; under the row lock and the version bump below.
-            # Tags are created in SORTED order so two PATCHes introducing the
-            # same new tags take their unique-key locks in one order (no
-            # deadlock); the list keeps the order the caller sent.
-            want = list(dict.fromkeys(data.pop("tags") or []))
-            rows = {k: self._get_or_create_tag(project.id, k) for k in sorted(want)}
-            task.tags = [rows[k] for k in want]
+            # and SORTED, under the row lock and the version bump below. Sorted
+            # is the order tags read back in (``Task.tags`` order_by) and the
+            # one lock order every tag-creating writer takes (no deadlock).
+            task.tags = [self._get_or_create_tag(project.id, k)
+                         for k in sorted(dict.fromkeys(data.pop("tags") or []))]
         for k, v in data.items():
             setattr(task, k, v)
         task.version += 1
