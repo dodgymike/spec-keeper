@@ -795,7 +795,7 @@ aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH \
 # Reference only: --auth-parameters puts the password in the aws CLI's argv, and the output prints the AccessToken.
 # -> {"AuthenticationResult": {"AccessToken": "...", "RefreshToken": "...", "ExpiresIn": 3600, ...}}
 # Keep the token out of argv: pass the header from a 0600 file (see "Capture a token into a shell variable").
-curl -s -H @"$HDR" "$B/projects/spec-server/tasks?status=todo"
+curl -s -H @"$SPEC_HDR" "$B/projects/spec-server/tasks?status=todo"
 ```
 
 **Use the helper** (recommended): `scripts/agent_token.py` runs the `USER_PASSWORD_AUTH` flow
@@ -833,11 +833,13 @@ ACCESS_TOKEN="$(python3 -c 'from scripts.agent_token import get_token; print(get
 # One call: the header on stdin, never on disk (printf is a builtin, so no argv carries the token).
 printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" | curl -s -H @- "$B/projects/spec-server/tasks?status=todo"
 # Several calls, or a body on stdin (`-d @-` also reads stdin): a 0600 file, created once and reused.
-[ -f "${HDR:-}" ] || HDR="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/spec-hdr.XXXXXX")"   # mktemp creates it 0600
-printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" > "$HDR"
+{ [ -f "${SPEC_HDR:-}" ] && [ -O "$SPEC_HDR" ] && [ ! -L "$SPEC_HDR" ]; } \
+  || SPEC_HDR="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/spec-hdr.XXXXXX")"   # mktemp creates it 0600
+chmod 600 "$SPEC_HDR"
+printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" >| "$SPEC_HDR"   # >| works under set -o noclobber too
 unset ACCESS_TOKEN
-curl -s -H @"$HDR" "$B/projects/spec-server/tasks?status=todo"
-rm -f "$HDR"; unset HDR   # when done; the file stays (in your per-user XDG_RUNTIME_DIR if set) until you do
+curl -s -H @"$SPEC_HDR" "$B/projects/spec-server/tasks?status=todo"
+rm -f "$SPEC_HDR"; unset SPEC_HDR   # when done; the file stays (in your per-user XDG_RUNTIME_DIR if set) until you do
 ```
 
 `-H @file` (curl 7.55.0+) adds one header per line of the file, and `-H @-` reads them from stdin, so
@@ -847,7 +849,7 @@ the process table. Under `set -x` the shell echoes the token on the assignment a
 `curl -v`, `--trace` and `--trace-ascii` print the `Authorization` header: do not use them with this recipe.
 Run it in bash, zsh or sh (in a shell without a `printf` builtin, such as csh, `/usr/bin/printf` would carry
 the token in argv). The token expires (about an hour, `ExpiresIn` 3600) and the file does not refresh:
-re-run the block on a 401; it reuses the same file.
+re-run the capture lines on a 401; they reuse the file until you remove it.
 
 **Which identity a human operator uses for runbook probes.** Humans sign in to the dashboard with passkeys or
 email OTP and have no password credential, so they cannot run the helper as themselves, and must not copy a
@@ -855,8 +857,10 @@ token out of the browser. There is no dedicated operator identity yet. Until the
 credentials can read the `agent-credentials` secret runs the helper as an agent identity, and that has costs:
 reading the secret exposes every agent's password, the `spec-admins` ones (`spec-keeper`, `aws-infra` by
 default in `scripts/enrol_agents.py`) included, so least privilege here is your discipline, not a control; the
-server records every request as that agent; and because it takes a task's `owner` and a lease's `holder` from
-the caller, a probe can renew or release that agent's task leases and resource locks. So: keep probes
+server records every request as that agent; and the server takes a resource lock's `holder` from the verified
+caller, so a probe can renew or release that agent's locks; and task leases are not bound to identity at all
+(`owner` is an agent slug asserted in the request body), so any caller who sends `agent: <slug>` can renew,
+release or complete that agent's tasks: never send `agent` on a probe. So: keep probes
 read-only where you can; use a `spec-writers` agent identity that is a member of the project and is not
 running at the time, never a `spec-admins` one unless the probe needs admin; and record any write made this
 way as operator-made, in a task note or `AGENT_LOG.md`.
