@@ -416,6 +416,7 @@
 .reports__agent {
   margin-top: var(--space-4);
   border-style: dashed;
+  border-color: var(--color-border-strong);
 }
 
 .reports__agent > * + * {

@@ -597,8 +597,7 @@ function EmptyReport({ report, scope }: { report: Report; scope: ReportScope }) 
           <>
             Time you track with a task timer, or add on <Link to="/time">My time</Link>, appears here.
           </>
-        )}{" "}
-        Agent board moves never start timers, by design.
+        )}
       </p>
     </Card>
   );
@@ -614,9 +613,10 @@ type AgentTimeState =
 /** Fixed copy for a failed agent-runs read; never the server's message. Exported for tests. */
 export function agentTimeErrorCopy(error: unknown): { text: string; retry: boolean } {
   if (isAgentRunError(error, "forbidden")) {
-    return { text: "Agent runs are readable by people on the project, not by agent accounts or shared API-key mode.", retry: false };
+    return { text: "Agent runs are readable by people only, not agent accounts or API-key mode.", retry: false };
   }
   if (isAgentRunError(error, "denied")) return { text: "You’re not a member of this project, so its agent runs aren’t shown.", retry: false };
+  if (isAgentRunError(error, "invalid")) return { text: "The agent runs summary refused this range.", retry: false };
   if (isAgentRunError(error, "too_many_runs")) return { text: "Too many agent runs to total in this range. Choose a shorter date range.", retry: false };
   return { text: "Agent time couldn’t be loaded. Try again.", retry: true };
 }
@@ -628,17 +628,30 @@ export function agentTimeErrorCopy(error: unknown): { text: string; retry: boole
  * board moves do not start them. Agent runs are per project, so the cross-project
  * report does not fan out; it points at each project's report instead.
  */
-export function AgentTimeSection({ report, scope }: { report: Report; scope: ReportScope }) {
-  const slug = scope.kind === "project" ? scope.slug : null;
+export function agentTimeRequest(
+  report: Report,
+  scope: ReportScope,
+): { slug: string; from: string; to: string; groupBy: "task" } | null {
+  if (scope.kind !== "project") return null;
   const { start, end } = report.range;
+  if (!start || !end) return null;
+  if (!(new Date(start).getTime() < new Date(end).getTime())) return null;
+  return { slug: scope.slug, from: start, to: end, groupBy: "task" };
+}
+
+export function AgentTimeSection({ report, scope }: { report: Report; scope: ReportScope }) {
+  const req = agentTimeRequest(report, scope);
+  const slug = req?.slug ?? null;
+  const from = req?.from ?? null;
+  const to = req?.to ?? null;
   const [state, setState] = useState<AgentTimeState>({ status: "loading" });
   const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    if (!slug || !start || !end) return;
+    if (!req) return;
     const controller = new AbortController();
     setState({ status: "loading" });
-    fetchAgentRunSummary(slug, { from: start, to: end }, controller.signal, "task")
+    fetchAgentRunSummary(req.slug, { from: req.from, to: req.to }, controller.signal, req.groupBy)
       .then((summary) => {
         if (!controller.signal.aborted) setState({ status: "ready", summary });
       })
@@ -646,26 +659,29 @@ export function AgentTimeSection({ report, scope }: { report: Report; scope: Rep
         if (!controller.signal.aborted) setState({ status: "error", error });
       });
     return () => controller.abort();
-  }, [slug, start, end, report, retry]);
+  }, [slug, from, to, report, retry]);
 
   if (scope.kind === "all") {
     if (report.projects.length === 0) return null;
     return (
       <AgentTimeCard>
         <p className="reports__muted">
-          Agent time is per project. Open a project&rsquo;s report (listed below) to see it, or its agent runs page.
+          Agent time is per project. Open a project&rsquo;s report from the list above.
         </p>
       </AgentTimeCard>
     );
   }
-  if (!start || !end) return null;
+  if (!report.range.start || !report.range.end) return null;
   return (
     <AgentTimeCard>
-      {state.status === "loading" && <p className="reports__muted">Loading agent time&hellip;</p>}
-      {state.status === "error" && (
-        <AgentTimeError error={state.error} onRetry={() => setRetry((n) => n + 1)} />
-      )}
-      {state.status === "ready" && <AgentTimeTable summary={state.summary} slug={scope.slug} />}
+      <div role="status" aria-live="polite">
+        {!req && <p>No agent runs in this range.</p>}
+        {req && state.status === "loading" && <p className="reports__muted">Loading agent time&hellip;</p>}
+        {req && state.status === "error" && (
+          <AgentTimeError error={state.error} onRetry={() => setRetry((n) => n + 1)} />
+        )}
+        {req && state.status === "ready" && <AgentTimeTable summary={state.summary} slug={scope.slug} />}
+      </div>
       <p className="reports__muted">
         <Link to={`/projects/${encodeURIComponent(scope.slug)}/agent-runs`}>Agent runs for {scope.slug}</Link>
       </p>
@@ -678,9 +694,12 @@ function AgentTimeCard({ children }: { children: ReactNode }) {
     <Card className="reports__agent">
       <h2 className="reports__notice-title">Agent time</h2>
       <p className="reports__muted">
-        Shown on its own and never added to staff hours, totals or the CSV. Agent board moves do not start timers, by
-        design (H10); agent time is shown here instead. Any person who is a member of the project can read agent
-        runs; agent accounts can&rsquo;t.
+        Agent runs on this project that started in this range, by task. Not part of staff hours, totals, invoices or
+        the CSV.
+      </p>
+      <p className="reports__muted">
+        Agent board moves never start a timer. Every person who is a project member sees these runs; agent accounts
+        don&rsquo;t. Cost needs billing.
       </p>
       {children}
     </Card>
@@ -690,7 +709,7 @@ function AgentTimeCard({ children }: { children: ReactNode }) {
 function AgentTimeError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   const copy = agentTimeErrorCopy(error);
   return (
-    <div role="status">
+    <div>
       <p>{copy.text}</p>
       {copy.retry && (
         <button type="button" className="reports__button" onClick={onRetry}>
@@ -718,6 +737,7 @@ function AgentCost({ cost }: { cost: AgentRunCost | undefined }): ReactNode {
 
 /** The agent-run rows and the summary's own totals. Exported for render tests. */
 export function AgentTimeTable({ summary, slug }: { summary: AgentRunSummary; slug: string }) {
+  const captionId = useId();
   if (summary.rows.length === 0) return <p>No agent runs in this range.</p>;
   // Cost is only shown when the server sent it: no billing, no column.
   const showCost = summary.totals.cost !== undefined || summary.rows.some((r) => r.cost !== undefined);
@@ -742,8 +762,11 @@ export function AgentTimeTable({ summary, slug }: { summary: AgentRunSummary; sl
     </>
   );
   return (
-    <div className="reports__table-wrap" role="region" aria-label="Agent time by task" tabIndex={0}>
+    <div className="reports__table-wrap" role="region" aria-labelledby={captionId} tabIndex={0}>
       <table className="reports__table" role="table">
+        <caption className="reports__sr-only" id={captionId}>
+          Agent time by task
+        </caption>
         <thead role="rowgroup">
           <tr role="row">
             <th scope="col" role="columnheader">Task</th>

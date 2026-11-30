@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentRunRequestError, parseSummary } from "../api/agentRuns";
 import { ReportRequestError, fetchReportCsv, parseReport, type Report } from "../api/reports";
-import { AgentTimeSection, AgentTimeTable, ReportErrorNotice, ReportResult, ReportTable, agentTimeErrorCopy, reportErrorCopy } from "./ReportsPage";
+import { AgentTimeSection, AgentTimeTable, ReportErrorNotice, ReportResult, ReportTable, agentTimeErrorCopy, agentTimeRequest, reportErrorCopy } from "./ReportsPage";
 
 const RANGE = { from: "2026-11-01", to: "2026-11-30", start: "2026-11-01T00:00:00+00:00", end: "2026-11-21T12:00:00+00:00" };
 const base = { range: RANGE, generated_at: "2026-11-21T12:00:00+00:00", include: ["tracked"], projects: ["lookhere"], rounding: "half_even_per_row", truncated: false };
@@ -268,26 +268,58 @@ describe("agent time", () => {
     expect(noIds(result)).toContain(noIds(staffOnly));
     expect(result).not.toContain("Agent time");
     expect(section).toContain("Agent time");
-    expect(section).toContain("never added to staff hours");
-    expect(section).toContain("Agent board moves do not start timers, by design");
+    expect(section).toContain("Not part of staff hours, totals, invoices or the CSV");
+    expect(section).toContain("Agent board moves never start a timer");
+    expect(section).not.toContain("H10");
+    expect(section).toContain('role="status" aria-live="polite"');
+    const table = render(<AgentTimeTable summary={agentSummary()} slug="lookhere" />);
+    expect(table).toMatch(/aria-labelledby="([^"]+)"/);
+    const id = /aria-labelledby="([^"]+)"/.exec(table)![1];
+    expect(table).toContain(`<caption class="reports__sr-only" id="${id}">Agent time by task</caption>`);
+    expect(table).not.toContain("role=\"status\"");
     expect(section).toContain('href="/projects/lookhere/agent-runs"');
     // The staff totals row (11400 s = 3 h 10 min) is the report's own, not summed with agent time.
     expect(staffOnly).toContain("3 h 10 min");
     expect(staffOnly).not.toMatch(/Agent|agent/);
   });
 
-  it("across projects it makes no request and points at each project", () => {
-    const f = vi.fn();
-    vi.stubGlobal("fetch", f);
+  it("across projects it points at each project", () => {
     const html = render(<AgentTimeSection report={billing()} scope={{ kind: "all" }} />);
-    expect(html).toContain("Agent time is per project");
-    expect(f).not.toHaveBeenCalled();
+    expect(html).toContain("Agent time is per project. Open a project\u2019s report from the list above.");
     expect(render(<ReportResult report={billing()} scope={{ kind: "all" }} />)).toContain('href="/projects/lookhere/reports"');
+  });
+
+  it("agentTimeRequest: project scope gives the instants and task, never the date-only range", () => {
+    expect(agentTimeRequest(billing(), PROJECT)).toEqual({
+      slug: "lookhere",
+      from: RANGE.start,
+      to: RANGE.end,
+      groupBy: "task",
+    });
+  });
+
+  it("agentTimeRequest: null for all scope, empty start/end, and start == end", () => {
+    const withRange = (r: Record<string, string>) => billing({ range: { ...RANGE, ...r } });
+    expect(agentTimeRequest(billing(), { kind: "all" })).toBeNull();
+    expect(agentTimeRequest(withRange({ start: "" }), PROJECT)).toBeNull();
+    expect(agentTimeRequest(withRange({ end: "" }), PROJECT)).toBeNull();
+    expect(agentTimeRequest(withRange({ end: RANGE.start }), PROJECT)).toBeNull();
+    expect(agentTimeRequest(withRange({ start: RANGE.end, end: RANGE.start }), PROJECT)).toBeNull();
+  });
+
+  it("a future range (start == end) says there are no runs and offers no retry", () => {
+    const r = billing({ range: { ...RANGE, end: RANGE.start } });
+    const html = render(<AgentTimeSection report={r} scope={PROJECT} />);
+    expect(html).toContain("No agent runs in this range.");
+    expect(html).not.toContain("Try again");
   });
 
   it("maps each failure to fixed copy, never the server message", () => {
     const e = (kind: ConstructorParameters<typeof AgentRunRequestError>[2]) => new AgentRunRequestError(500, "server text", kind);
-    expect(agentTimeErrorCopy(e("forbidden")).text).toContain("not by agent accounts");
+    expect(agentTimeErrorCopy(e("forbidden")).text).toBe("Agent runs are readable by people only, not agent accounts or API-key mode.");
+    const inv = agentTimeErrorCopy(e("invalid"));
+    expect(inv.text).toBe("The agent runs summary refused this range.");
+    expect(inv.retry).toBe(false);
     expect(agentTimeErrorCopy(e("denied")).text).toContain("not a member");
     expect(agentTimeErrorCopy(e("too_many_runs")).text).toContain("shorter date range");
     for (const k of ["unavailable", "network", "server", "blocked"] as const) {

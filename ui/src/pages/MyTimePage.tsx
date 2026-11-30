@@ -218,8 +218,8 @@ function MyTimeBrowser({ headingRef }: { headingRef: React.RefObject<HTMLHeading
     <>
       <p className="my-time__intro">
         Your timer starts when you move a task to In progress and stops when the task leaves In progress. You can
-        also start or stop it on the task&rsquo;s board. Agent board moves never start timers, by design; agent
-        time is shown on each project&rsquo;s Reports page and its agent runs page.
+        also start or stop it on the task&rsquo;s board. Agent board moves never start a timer. Agent time is on
+        each project&rsquo;s Reports and Agent runs pages.
       </p>
 
       <div className="my-time__filters">

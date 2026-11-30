@@ -17858,3 +17858,31 @@ storage/models/services path and no concurrency token in the diff.
 - `AGENTS_API.md` → the existing **Reports (BILLING-5, people only).** Query bullet: the `agent` 422 sentence now
   says the report is people only and points to where agent run time is shown.
 - UI: the My time intro (`MyTimePage.tsx`) and the Reports empty state.
+
+**Round 2 (fix commit after the gates on 77eebb3).** Verdicts on 77eebb3: security APPROVE; reviewer, ui-reviewer,
+test-engineer and documentation CHANGES-REQUESTED. The fixes:
+- reviewer P1 + test-engineer: the effect was untested (SSR never runs `useEffect`; mutations passing
+  `range.from/to` or dropping `group_by=task` survived). There is now a pure `agentTimeRequest(report, scope)` that the
+  effect uses exclusively. It has unit tests, and test-engineer's inline-effect test is added as
+  `ui/src/pages/AgentTimeEffect.test.tsx`. Both mutations now fail 2 tests each. The vacuous "no request" test is
+  removed.
+- reviewer P2: a future-dated report (start == end) no longer fetches into a 422 with an endless "Try again". It shows
+  "No agent runs in this range.", and the `invalid` kind has its own non-retry copy.
+- ui-reviewer:
+  - The all-projects copy now says "list above".
+  - No "H10" in user copy.
+  - The card intro is two lines that state who sees runs and that cost needs billing.
+  - The duplicate sentence in the empty state is removed, and the My time line is tightened.
+  - The dashed border now uses a stronger token.
+  - The table is named by a caption, and one persistent polite live region wraps the card.
+- documentation:
+  - The AGENTS_API.md Timers and Reports bullets now state who can read agent time and that runs are counted by start
+    time.
+  - README.md → the existing Reports bullet and My time bullet each gained the H10 / where-agent-time-is note.
+
+**Tier, re-profiled.** The paths floor is still T1, and the fix implementer measured T1. It is raised to **T3** by
+the escalator: a gate returned CHANGES-REQUESTED on a branch with executing code. Every gate is re-run on the fix
+head: reviewer, security, ui-reviewer, test-engineer, documentation, data-reviewer and reliability-reviewer.
+
+**Test (fix head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1409 tests passed. `npx tsc --noEmit`
+exited 0, and `npm run build` built.
