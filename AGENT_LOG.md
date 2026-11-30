@@ -17830,3 +17830,32 @@ aws-infra's validate and plan, and no app code or test changed.
 - a231c570: `lock_alarms.tf` fmt drift.
 - c90520b0: AGENTS_API.md recipe to get a token into a shell variable without printing it or putting it in argv.
 
+## 2026-11-30 — feature-runner: 90b23525 re-applied as v2 (task If-Match numeric compare) on main efd60e2
+
+**Why v2.** The integrator refused `agent/if-match-canonical` @aa20ec2 (all six gates approving) on a real trial-merge
+conflict: main's claim-by-id (9e44bf07) added `claim_refusal,` to the same `from .errors import (...)` lists in
+`app/storage/postgres.py` and `app/storage/dynamo.py` where the branch added `version_token_matches,`, and main's
+timers weak-ETag change (01e16826) rewrote the same AGENTS_API.md sentence. `agent/if-match-canonical-v2` cherry-picks
+6f3b4ce and a05d84b onto efd60e2 as ONE commit; both import lists keep both names.
+
+**Semantic delta over v1.** Main's `claim_task` (`POST .../tasks/{id}/claim`) calls `_check_version` on both adapters,
+so claim-by-id now compares If-Match numerically too. Postgres checks under its `FOR UPDATE` row lock; DynamoDB pins the
+conditional write to the integer `cur_v` it read (`pin_version`), never to the raw token, so a padded token cannot leak
+into a `ConditionExpression`. New tests in `tests/test_if_match_canonical.py`: padded tokens (`"v03"`, `W/"v03"`,
+`"003"`, `v03`, `03`) claim a v3 todo task (owner set, version 4), and stale/junk/5000-digit tokens are 412 with nothing
+written (still v3, unowned, todo), both backends.
+
+**AGENTS_API.md** ("Optimistic locking", the pre-existing weak-ETag sentence): keeps main's "on tasks, on `PUT
+/me/project-folders`, and on time-entry `PATCH`/`DELETE`" weak-ETag wording next to the branch's numeric-compare
+sentence (now naming claim-by-id), plus the qualification that time entries and timers (and milestones and sprints) cap
+the token at 10 digits, so a longer one is a 412 there even when its value is current; task routes have no cap.
+
+**Tier.** Floor T3 (`app/storage/**`, If-Match / optimistic locking). Gates (reviewer, security, test-engineer,
+documentation, data-reviewer, reliability-reviewer) run on this commit's sha; verdicts recorded with the sha in a note on
+90b23525, not in a later commit.
+
+**Tests (pre-commit, own Postgres :55741 + DynamoDB Local :8741, memcap 6G/150m, `--memory` on containers).**
+`-k "if_match or claim_by_id"`: 269 passed, 30 skipped, 9149 deselected (137 dynamodb nodes collected). Full suite
+result is in the 90b23525 note.
+
+**Consumer surface.** `AGENTS_API.md`, section "Optimistic locking", the weak-ETag/numeric-compare sentence above.

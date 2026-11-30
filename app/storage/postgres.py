@@ -7,6 +7,7 @@ three concurrency guarantees exactly as they were:
 * atomic claim   — delegates to ``services.claim_next_task`` (FOR UPDATE SKIP LOCKED)
 * atomic reserve — delegates to ``services.reserve_number`` (INSERT ... ON CONFLICT)
 * optimistic lock — ``_check_version`` mirrors the old ``check_if_match`` (-> 412),
+  but compares numerically via ``version_token_matches``,
   run under a ``SELECT ... FOR UPDATE`` row lock (``_task(for_update=True)``,
   BOARDS-PRE-1) so the compare and the ``version`` bump are atomic
 
@@ -174,6 +175,7 @@ from .errors import (
     TimerRunning,
     VersionConflict,
     claim_refusal,
+    version_token_matches,
 )
 
 
@@ -599,10 +601,11 @@ class PostgresBackend:
     @staticmethod
     def _check_version(task: Task, expected: str | None) -> None:
         """Mirror of the old ``helpers.check_if_match``: a parsed If-Match token
-        (quotes/leading ``v`` already stripped) must equal the current version."""
+        (quotes/leading ``v`` already stripped) must name the current version
+        numerically (``"03"`` == 3; see ``storage.errors.version_token_matches``)."""
         if expected is None:
             return
-        if str(task.version) != expected:
+        if not version_token_matches(task.version, expected):
             raise VersionConflict(
                 f"Version conflict: task is at v{task.version}, you sent "
                 f"If-Match {expected!r}. Re-read and retry."
