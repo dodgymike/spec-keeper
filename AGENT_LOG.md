@@ -18059,3 +18059,45 @@ Fixes:
 
 **Test (round-3 head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1410 tests passed. `npx tsc
 --noEmit` exited 0, and `npm run build` built.
+## 2026-11-30 — CCPLUGIN-63 (63e40b83-03cb-4839-83b7-3205c37a9e30): `enrol --credentials-file` / `--pin-origin` (re-applied on 0c2abb5)
+
+**Re-apply.** The integrator refused `agent/ccplugin-63-pin-origin` @ 269e56c: test-engineer approved before the fix
+round, documentation only reported EDITED, data-reviewer's re-verify named no sha, and no gate ran on 269e56c.
+Re-applied on `agent/ccplugin-63-v2` from main 0c2abb5 (after CCPLUGIN-60 0a5006b and CCPLUGIN-64 v2 18a50f9) as ONE
+commit squashing bf34ffa (feature), dd428de (gate tests, README lines) and ea084f6 (fix round, including the
+data-reviewer P1: the pin pushed the approvals file past its 64 KiB cap and wiped it). The only conflicts were the
+usage lines in `cli.py`'s docstring and the README synopsis block, resolved by keeping main's lines (import, export,
+`whoami [--verify] | ping`) and widening the `enrol` line with the two new flags. `enrol.py` and
+`tests/plugin/test_enrol.py` are byte-identical to 269e56c. Plugin version not bumped. All six gates re-run on the new
+head; verdicts with shas are in a note on 63e40b83.
+
+**What (unchanged from the 2026-11-29 entry).** `--credentials-file ABSPATH` writes a per-repo credentials file
+(refuses a relative path, the approved-origins file, the token cache and a path inside the project tree) and prints
+`enrolled.settings_snippet` plus `restart_required`. `--pin-origin` pins the client id in the approved-origins record
+only after the user types `pin` at `/dev/tty`, after the credentials file is linked; a pin failure is exit 0 with
+`pin_origin.add_by_hand`.
+
+**fsutil.atomic_write (286847ee, b520f811).** The pin write calls `fsutil.atomic_write(path, data, 0o600)`
+positionally, so it gets main's default `sync_dir=True`. b520f811 (todo) says the directory-fsync EIO is swallowed and
+asks for EIO to surface, or a strict mode, for this change's credentials and approvals writes. Decision: not folded in.
+The fix is a change to the shared `fsutil.atomic_write` contract, which b520f811 owns, and the credentials file does
+not go through `atomic_write` at all (enrol's own link-based write fsyncs the directory itself). Known gap until
+b520f811 lands: a pin whose directory fsync hits EIO is reported `pinned` and might not survive a crash.
+
+**Known gap, filed:** 499524ec — the guard and the `--*-file` refusal only know the default credentials directory, so
+an alternate file and its recovery file are not guarded until the session restarts with `SPECKEEPER_CREDENTIALS_FILE`.
+
+**Tier.** Path floor T2 (new CLI flags and output fields); measured T3 (3 surprises in the original run, and a
+CHANGES-REQUESTED on code). Gates: reviewer, security, test-engineer, documentation, data-reviewer,
+reliability-reviewer.
+
+**Test.** `memcap -m 4G -t 30m -- <docker run spec-keeper-test-git:latest --memory 3g, own postgres:16 --memory 1g on
+:55463, TEST_DATABASE_URL=.../specserver_test_feature_runner_<pid>> python3 -m pytest -q -p no:cacheprovider
+tests/plugin` → `2756 passed, 2 skipped, 45 warnings in 227.07s`.
+
+**Consumer surface.** `plugins/spec-keeper/README.md`: under the existing "`auth.py` and the credential guard" →
+Credentials bullet, the line "`speckeeper enrol --credentials-file ABSPATH` (CCPLUGIN-63) writes a per-repo file
+instead; ..."; under the existing "Approved API origins" record-pin sub-bullet, "`speckeeper enrol --pin-origin` can
+write a record's `client_id` for you, only after you type `pin` at the terminal"; inside the existing `enrol` bullet,
+the "Per-repo credentials (CCPLUGIN-63)" paragraph and the new exit-2 refusals; and the synopsis line in the existing
+"The `speckeeper` CLI" usage block.

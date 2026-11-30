@@ -12,7 +12,7 @@
     speckeeper block <task> --note-file F
     speckeeper note <task> --body-file F           (F may be "-" for stdin)
     speckeeper reserve <namespace>
-    speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]   (CCPLUGIN-59; see enrol.py)
+    speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin] [--credentials-file ABSPATH] [--pin-origin]   (CCPLUGIN-59/63; see enrol.py)
     speckeeper import <file|-> [--dry-run]         (CCPLUGIN-60; a SPEC.md or a JSON export document, up to 4 MiB)
     speckeeper export [--json] [-o PATH]           (CCPLUGIN-60; the document on stdout, or written to PATH)
     speckeeper lock acquire <resource> [--ttl S] [--note-file F]
@@ -326,6 +326,9 @@ def _parser() -> argparse.ArgumentParser:
     en.add_argument("invite", help="a file (or - for stdin) holding the enrollment URL or token; a URL is accepted "
                                    "but leaks the token to ps and shell history")
     en.add_argument("--allow-admin", action="store_true", help="accept a token that grants the admin role")
+    en.add_argument("--credentials-file", help="absolute path to write instead of the default (per-repo credentials)")
+    en.add_argument("--pin-origin", action="store_true", help="pin the client id for the origin, after you confirm "
+                                                              "at the terminal")
     bd = sub.add_parser("bind"); bd.add_argument("task")
     rs = sub.add_parser("reserve"); rs.add_argument("namespace")
     rs.add_argument("--idempotency-key", help="re-send a reservation that timed out with the key it printed")
