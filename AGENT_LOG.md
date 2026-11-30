@@ -17830,3 +17830,31 @@ aws-infra's validate and plan, and no app code or test changed.
 - a231c570: `lock_alarms.tf` fmt drift.
 - c90520b0: AGENTS_API.md recipe to get a token into a shell variable without printing it or putting it in argv.
 
+## 2026-11-30 — feature-runner: f43c0b44 Reports "Agent time" section (per-task agent-run duration and cost), apart from staff hours
+
+**Change.** User decision 2026-11-29: timers stay for people only (H10 / TIME-5 unchanged), My time stays personal,
+and agent time appears in Reports. No server change was needed: `GET .../agent-runs/summary?group_by=task` already
+exists (`AgentRunSummaryQuery`, app/schemas.py). `ui/src/api/agentRuns.ts` `fetchAgentRunSummary` gains an optional
+`groupBy` (default `agent`, so the agent-runs page is unchanged). `ui/src/pages/ReportsPage.tsx` adds an
+`AgentTimeSection` card after the staff report, with its own request and error state. It reads the report's own
+resolved `range.start`/`range.end`, re-fetches when the report re-runs, and aborts on change. On the cross-project
+`/reports` it makes no request and points to each project's report. Rows show task, runs, wall time and active time.
+A Cost column appears only when the summary carries `cost` (billing on); unpriced usage is labelled, never 0. Errors
+map by `kind` to fixed copy. The CSV, `ReportTable` and staff totals are untouched. The section states who can read
+it. A sentence was added near the My time help text and the Reports empty state.
+
+**Tier.** The path floor is T1: `ui/**` and docs, with no route, param, field or header change. Measured **T2** by
+the implementer (consumer-facing section + docs), and accepted. Surprises: 0. Gates: reviewer, security, ui-reviewer
+(by path), test-engineer, documentation. data-reviewer and reliability-reviewer are not required: there is no
+storage/models/services path and no concurrency token in the diff.
+
+**Test.** `memcap -m 4G -t 30m npx vitest run` gave 76 files and 1405 tests passed. `npx tsc --noEmit` exited 0, and
+`npm run build` built. No server code changed, so no pytest run.
+
+**Consumer surface.**
+- `AGENTS_API.md` → "Status keywords" → the existing **Timers (H10, automatic).** block: a new bullet saying agent
+  board moves never start timers, by design, and that agent time is read from the agent-runs summary and shown under
+  Reports → "Agent time".
+- `AGENTS_API.md` → the existing **Reports (BILLING-5, people only).** Query bullet: the `agent` 422 sentence now
+  says the report is people only and points to where agent run time is shown.
+- UI: the My time intro (`MyTimePage.tsx`) and the Reports empty state.

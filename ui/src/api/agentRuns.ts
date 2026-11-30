@@ -139,9 +139,17 @@ export function isAgentRunError(err: unknown, ...kinds: AgentRunErrorKind[]): er
   return err instanceof AgentRunRequestError && (kinds.length === 0 || kinds.includes(err.kind));
 }
 
-/** The totals for runs that started in `[from, to)`, grouped by agent. */
-export async function fetchAgentRunSummary(slug: string, range: { from: string; to: string }, signal?: AbortSignal): Promise<AgentRunSummary> {
-  const res = await send(runsUrl(slug, "/summary", { group_by: "agent", from: range.from, to: range.to }), signal);
+/** The `group_by` values the summary route accepts (`AgentRunSummaryQuery`). */
+export type AgentRunGroupBy = "task" | "epic" | "agent" | "model" | "day";
+
+/** The totals for runs that started in `[from, to)`, grouped by agent unless `groupBy` says otherwise. */
+export async function fetchAgentRunSummary(
+  slug: string,
+  range: { from: string; to: string },
+  signal?: AbortSignal,
+  groupBy: AgentRunGroupBy = "agent",
+): Promise<AgentRunSummary> {
+  const res = await send(runsUrl(slug, "/summary", { group_by: groupBy, from: range.from, to: range.to }), signal);
   const summary = parseSummary(await json(res));
   if (!summary) throw new AgentRunRequestError(res.status, "Unexpected summary shape.", "server");
   return summary;
