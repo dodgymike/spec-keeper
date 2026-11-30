@@ -17557,3 +17557,31 @@ include the `epics:` clause and a non-empty `warnings`. Schema descriptions on `
 **Out of scope / follow-ups.** Example SPEC.md in the plugin (CCPLUGIN-60/66); cap the diff's task-key lists and
 import `failed` (pre-existing, unbounded); validate epic keys against the parser grammar; report epic section moves in
 the diff.
+## 01e16826 — timers If-Match accepts a weak ETag `W/"v<n>"` (feature-runner, branch agent/timers-weak-etag)
+
+**Change.** `app/blueprints/timers.py` `_expected_version` now reads `If-Match` through the shared
+`helpers.expected_version_from_request` (which strips a leading, case-sensitive `W/` since 6496d010)
+instead of its own inline parse. The `[0-9]{1,10}` guard and the `VersionConflict` 412 message are
+unchanged, so every non-weak input behaves exactly as before; a Cloudflare-weakened ETag echoed back on
+time-entry `PATCH`/`DELETE` no longer 412s forever. `helpers.check_if_match` untouched (a26affcb).
+
+**Tier.** Measured T3 (floor: the diff contains `If-Match`, `_change-tiers.md`); surprises 0. data-reviewer,
+reliability-reviewer and security argued the floor is T1/T2; reviewer confirmed T3. The full T3 set ran.
+
+**Gates.** reviewer APPROVED · security APPROVED · data-reviewer APPROVED · reliability-reviewer APPROVED ·
+test-engineer APPROVED (added `test_entry_if_match_forms_pinned`; its own run collected 0 dynamodb params,
+so the owner's run below is the both-backend evidence) · documentation done.
+
+**Tests.** `pytest -q tests/test_timers_api.py tests/test_timers_auto.py tests/test_timers_storage.py`,
+`TEST_BACKENDS=postgres,dynamodb`, own Postgres (per-run DB) + own DynamoDB Local:
+248 passed, 23 skipped; 92 `[dynamodb]` params collected.
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing timers bullet "`GET`, `PATCH`, `DELETE
+/projects/{slug}/time-entries/{id}` read, edit and delete one entry": added "A weak `W/"v<n>"` ... is
+accepted as `"v<n>"`; a stale weak tag is still 412, and a lowercase `w/"v<n>"` is not a weak marker
+and is 412." Also extended the existing `If-Match` paragraph's weak-ETag sentence to list time-entry
+`PATCH`/`DELETE`.
+
+**Follow-ups (P2, non-blocking, from data-reviewer/security/reliability).** Timers' grammar is looser
+than `parsed_version_from_request` (accepts `W/v3`, `vv3`, no 2**31-1 cap; fails safe, storage compares
+ints); tasks compare If-Match as a string so `"v03"` 412s while timers/folders/milestones/sprints int-compare.

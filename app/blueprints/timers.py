@@ -56,6 +56,7 @@ from ..helpers import (
     caller_has_project_billing,
     caller_can_see_project,
     current_identity,
+    expected_version_from_request,
     guard_own_time_blueprint,
     list_page_response,
     own_time_sub,
@@ -123,11 +124,9 @@ def _entry_for(slug: str, entry_id: str, perm: str):
 def _expected_version(entry) -> int:
     """``If-Match`` when sent (412 when stale or malformed), else the version the
     authorisation read saw, so the write is pinned to what was checked."""
-    from flask import request
-    raw = request.headers.get("If-Match")
-    if raw is None:
+    token = expected_version_from_request()   # also accepts a weakened W/"v<n>"
+    if token is None:
         return entry.version
-    token = raw.strip().strip('"').lstrip("v")
     if not _VERSION_RE.fullmatch(token):
         raise VersionConflict("If-Match does not match the current version.")
     return int(token)

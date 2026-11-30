@@ -397,6 +397,44 @@ def test_entry_get_patch_delete_owner_or_billing(c, h, slug):
     assert c.get(url, headers=h["staff"]).status_code == 404
 
 
+def test_entry_if_match_accepts_weak_etag(c, h, slug):
+    """A proxy-weakened ``W/"v<n>"`` echoed back matches; ``W/`` is case-sensitive."""
+    task = _task(c, h, slug)
+    e = _manual(c, h, slug, task)
+    url = f"/api/v1/projects/{slug}/time-entries/{e['id']}"
+    v = e["version"]
+    r = c.patch(url, json={"note": "stale"}, headers={**h["staff"], "If-Match": 'W/"v999"'})
+    assert r.status_code == 412
+    r = c.patch(url, json={"note": "lower"}, headers={**h["staff"], "If-Match": f'w/"v{v}"'})
+    assert r.status_code == 412
+    assert c.get(url, headers=h["staff"]).get_json()["version"] == v
+    r = c.patch(url, json={"note": "weak"}, headers={**h["staff"], "If-Match": f'W/"v{v}"'})
+    assert r.status_code == 200 and r.get_json()["note"] == "weak"
+    v = r.get_json()["version"]
+    assert c.delete(url, headers={**h["staff"], "If-Match": 'W/"v999"'}).status_code == 412
+    assert c.delete(url, headers={**h["staff"], "If-Match": f'w/"v{v}"'}).status_code == 412
+    assert c.get(url, headers=h["staff"]).status_code == 200
+    assert c.delete(url, headers={**h["staff"], "If-Match": f'W/"v{v}"'}).status_code == 204
+    assert c.get(url, headers=h["staff"]).status_code == 404
+
+
+def test_entry_if_match_forms_pinned(c, h, slug):
+    """Pin the accepted/rejected If-Match spellings (strong forms unchanged)."""
+    task = _task(c, h, slug)
+    e = _manual(c, h, slug, task)
+    url = f"/api/v1/projects/{slug}/time-entries/{e['id']}"
+    v = e["version"]
+    for bad in ('W/W/"v1"', "*", '"vabc"'):
+        r = c.patch(url, json={"note": "x"}, headers={**h["staff"], "If-Match": bad})
+        assert r.status_code == 412, bad
+        assert "If-Match does not match the current version." in r.get_data(as_text=True), bad
+    # Strong, bare, unprefixed, weak-unquoted and whitespace-padded forms all match.
+    for form in ('"v{n}"', "v{n}", '"{n}"', "W/v{n}", ' W/"v{n}" '):
+        r = c.patch(url, json={"note": f"n{v}"}, headers={**h["staff"], "If-Match": form.format(n=v)})
+        assert r.status_code == 200, form
+        v = r.get_json()["version"]
+
+
 def test_manual_entry_rules(c, h, slug):
     task = _task(c, h, slug)
     e = _manual(c, h, slug, task)
