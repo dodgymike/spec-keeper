@@ -179,3 +179,18 @@ def test_if_match_canonical_claim_by_id_stale_and_junk_still_412(app, client, pr
     assert "Version conflict: task is at v3, you sent If-Match" in r.get_json()["message"]
     t = client.get(f"{BASE}/{key}").get_json()
     assert t["version"] == 3 and t["owner"] is None and t["status"] == "todo"
+
+
+def test_if_match_canonical_claim_by_id_reclaim_expired_padded(app, client, project):
+    import time
+    key = "IMC-RCL"
+    assert client.post(BASE, json={"title": key, "key": key}).status_code == 201
+    r = client.post(f"{BASE}/{key}/claim", json={"agent": "alice", "lease_ttl": 1})
+    assert r.status_code == 200, r.get_json()
+    v = r.get_json()["version"]
+    time.sleep(1.5)
+    bad = client.post(f"{BASE}/{key}/claim", json={"agent": "bob"}, headers=_h(f'"v0{v - 1}"'))
+    assert bad.status_code == 412, bad.get_json()
+    ok = client.post(f"{BASE}/{key}/claim", json={"agent": "bob"}, headers=_h(f'"v0{v}"'))
+    assert ok.status_code == 200, ok.get_json()
+    assert ok.get_json()["owner"] == "bob" and ok.get_json()["version"] > v

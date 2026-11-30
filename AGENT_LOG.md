@@ -17847,8 +17847,12 @@ written (still v3, unowned, todo), both backends.
 
 **AGENTS_API.md** ("Optimistic locking", the pre-existing weak-ETag sentence): keeps main's "on tasks, on `PUT
 /me/project-folders`, and on time-entry `PATCH`/`DELETE`" weak-ETag wording next to the branch's numeric-compare
-sentence (now naming claim-by-id), plus the qualification that time entries and timers (and milestones and sprints) cap
-the token at 10 digits, so a longer one is a 412 there even when its value is current; task routes have no cap.
+sentence (now naming claim-by-id), plus the qualification that milestones, sprints, time-entry `PATCH`/`DELETE` and
+`PUT /me/project-folders` cap the token at 10 digits, so a longer one is a 412 there even when its value is current; task
+routes have no cap. Fix commit after the first gate round: documentation CHANGES-REQUESTED on ba807a8 ("timers" do not
+honour If-Match, and folders are also capped); reviewer raised the folders cap as a P3. The fix commit also adopts test-engineer's
+`test_if_match_canonical_claim_by_id_reclaim_expired_padded` (expired-lease reclaim: stale padded 412, current padded
+200 to the new owner). All six gates re-run on the fix head.
 
 **Tier.** Floor T3 (`app/storage/**`, If-Match / optimistic locking). Gates (reviewer, security, test-engineer,
 documentation, data-reviewer, reliability-reviewer) run on this commit's sha; verdicts recorded with the sha in a note on
