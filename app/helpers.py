@@ -1706,24 +1706,6 @@ def get_task_or_404(project_id: int, ident: str) -> Task:
     return task
 
 
-def check_if_match(task: Task) -> None:
-    """Enforce optimistic locking. If the client sent If-Match it must equal
-    the current task version, otherwise 412. If absent, the write proceeds
-    (lenient for non-concurrent callers), matching simple agent usage."""
-    if_match = request.headers.get("If-Match")
-    if if_match is None:
-        return
-    expected = if_match.strip().strip('"').lstrip("v")
-    if str(task.version) != expected:
-        abort(
-            412,
-            message=(
-                f"Version conflict: task is at v{task.version}, "
-                f"you sent If-Match {if_match!r}. Re-read and retry."
-            ),
-        )
-
-
 def etag_headers(task) -> dict:
     """Build the ETag header from anything carrying a ``version`` (ORM or DTO)."""
     return {"ETag": f'"v{task.version}"'}
