@@ -50,6 +50,7 @@ from flask import current_app
 
 from . import advisories
 from .storage.epic_markers import EpicStateUnknown
+from .storage.errors import version_token_matches
 
 _log = logging.getLogger(__name__)
 
@@ -321,7 +322,8 @@ def enforce_task_patch(slug: str, ident: str, patch: dict, expected_version=None
     if not enforced:
         return project
     task = current_app.storage.get_task(slug, ident, consistent=True)  # 404 as the write
-    if expected_version is not None and str(task.version) != str(expected_version):
+    if expected_version is not None and not version_token_matches(
+            task.version, str(expected_version)):
         from .storage.errors import VersionConflict
         raise VersionConflict(f"Version conflict: task is at v{task.version}, you sent "
                               f"If-Match {expected_version!r}. Re-read and retry.")

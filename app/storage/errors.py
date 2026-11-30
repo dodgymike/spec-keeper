@@ -27,6 +27,8 @@ handler covers them and no new status code enters the contract.
 """
 from __future__ import annotations
 
+import re
+
 
 class StorageError(Exception):
     """Base class for all backend-neutral storage errors."""
@@ -392,6 +394,20 @@ class NotPermitted(StorageError):
 
 class VersionConflict(StorageError):
     """Optimistic-lock mismatch: the caller's If-Match version is stale (-> 412)."""
+
+
+_VERSION_TOKEN_RE = re.compile(r"[0-9]+")
+
+
+def version_token_matches(current: int, expected: str) -> bool:
+    """True iff the parsed ``If-Match`` token names ``current`` numerically
+    (``"03"`` == ``3``). ASCII digits only; deliberately no ``int()`` (Python
+    raises ValueError on >4300 digits, which would turn a long header into a
+    500) and no ``str.isdigit`` (it accepts ``'³'``). Anything else -- ``*``,
+    junk, `` 3``, ``+3`` -- is a mismatch, i.e. the same 412 as before."""
+    if not isinstance(expected, str) or not _VERSION_TOKEN_RE.fullmatch(expected):
+        return False
+    return (expected.lstrip("0") or "0") == str(current)
 
 
 class BackendUnavailable(StorageError):

@@ -138,6 +138,7 @@ from .errors import (
     TimerRunning,
     VersionConflict,
     claim_refusal,
+    version_token_matches,
 )
 from .locks import LOCK_FENCE_NAMESPACE
 
@@ -12055,10 +12056,11 @@ def _is_conditional(exc: ClientError) -> bool:
 
 
 def _check_version(current: int, expected: str | None) -> None:
-    """Mirror of Postgres ``_check_version`` / ``helpers.check_if_match``."""
+    """Mirror of Postgres ``_check_version``: numeric compare via
+    ``version_token_matches`` (``"03"`` == 3)."""
     if expected is None:
         return
-    if str(current) != expected:
+    if not version_token_matches(current, expected):
         raise VersionConflict(
             f"Version conflict: task is at v{current}, you sent If-Match "
             f"{expected!r}. Re-read and retry."
