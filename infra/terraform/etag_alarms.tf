@@ -49,13 +49,23 @@
 # RATIO: the task asked for "ratio to 2xx". It is implemented as the 412 SHARE of
 # (412 + 2xx) so it stays in [0,1] and cannot divide by zero. A minimum-volume
 # guard (>= 3 412s in the hour) stops a single stale-tab 412 from paging.
-# THRESHOLD 0.75, not 0.5: the UI rebase-and-retry (ui/src/lib/projectFolders.ts
-# :476-493) turns each lost race into one 412 + one 200, so 3 races = exactly 0.5.
-# 14-day backtest of the folders alarm: hours with >=3 412s were 21 Nov 12:00
-# (8 vs 1 2xx, 0.89), 23 Nov 20:00 (4 vs 0, 1.0), 28 Nov 13:00 (3 vs 2, 0.6) -
-# all inside the weak-ETag regression window before the wave-32 fix (~28 Nov
-# 16:24), none after. At 0.75 the first two fire and the 28 Nov hour does not.
-# Task routes had only 3 412s in 14 days.
+# THRESHOLDS (folders: strict > 0.5, task mutations: >= 0.75): the UI rebase-and-retry
+# (ui/src/lib/projectFolders.ts:476-493) turns each lost race into one 412 + one 200,
+# so a two-writer race hour is at most 0.5 (each 412 is matched by a later 200) and a
+# strict > 0.5 with the >= 3 guard keeps it out. 3+ simultaneous writers (e.g. three
+# tabs: A 200, B and C 412, B retries 200, C 412 and gives up = 3 vs 2 = 0.6), a
+# rebase-conflict give-up, or a retry crossing the hour boundary can read above 0.5 and
+# page; no threshold separates that from the 0.6 regression hour, so keep > 0.5.
+# (Task 9b8b8f02 lowered folders from 0.75 after reliability review: 0.75 missed
+# the 28 Nov 13:00 regression hour.) Strict, not >= 0.55: 6/11 = 0.545 and
+# 5/9 = 0.556 still fire.
+# 15-day backtest of the folders alarm (clock-hour bins, to 2026-11-29 UTC), hours with
+# any 412: 21 Nov 12:00 (8 vs 1 2xx, 0.889) FIRES; 23 Nov 19:00 (2 vs 0) guard, no;
+# 23 Nov 20:00 (4 vs 0, 1.0) FIRES; 28 Nov 13:00 (3 vs 2, 0.6) FIRES (missed at 0.75);
+# 28 Nov 16:00 (2 vs 1) guard, no (the last 412 was just after the ~16:24 wave-32 fix).
+# All firing hours are inside the weak-ETag regression window; every folders PUT since
+# the fix returned 200, so no hour after it fires. Task routes had only 3 412s in 14 days
+# (the f62c125e figure, not part of this 15-day backtest).
 #
 # TWO ALARMS, not one: task mutations are high-volume agent traffic and would
 # swamp a project-folders-only regression, which is exactly what 6496d010 was.
@@ -97,12 +107,21 @@ locals {
       m2xx        = "ProjectFolders2xx"
       route       = "/api/v1/me/project-folders"
       description = "PUT"
+      share_text  = "More than half of the writes"
+      # Strict >0.5: a two-writer race hour (UI rebase-and-retry = 1 412 + 1 200 per race) is
+      # at most 0.5 and must not fire; 6/11 or 5/9 must. 3+ writers can exceed 0.5 and page.
+      threshold           = 0.5
+      comparison_operator = "GreaterThanThreshold"
     }
     task_mutations = {
       m412        = "TaskMutation412"
       m2xx        = "TaskMutation2xx"
       route       = "PATCH /tasks/<ident>, POST /tasks/<ident>/complete|release|status"
       description = "If-Match task mutation routes"
+      share_text  = "At least three quarters of the writes"
+      # Keeps 0.75: the denominator includes If-Match-less writes (see header).
+      threshold           = 0.75
+      comparison_operator = "GreaterThanOrEqualToThreshold"
     }
   }
 }
@@ -128,7 +147,7 @@ resource "aws_cloudwatch_metric_alarm" "etag_412_share" {
 
   alarm_name = "${local.name_prefix}-etag-412-${replace(each.key, "_", "-")}"
   alarm_description = join(" ", [
-    "At least three quarters of the writes to the ${each.value.description} ${each.value.route} in the last hour",
+    "${each.value.share_text} to the ${each.value.description} ${each.value.route} in the last hour",
     "returned 412 Precondition Failed (with at least 3 of them). A few 412s are normal optimistic-lock",
     "conflicts between racing writers; nearly all writes failing means ETag/If-Match handling regressed",
     "(6496d010: Cloudflare weakened the response ETag to W/\"v<n>\" and the client echoed it back in If-Match).",
@@ -137,8 +156,8 @@ resource "aws_cloudwatch_metric_alarm" "etag_412_share" {
   ])
 
   evaluation_periods  = 1
-  threshold           = 0.75
-  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = each.value.threshold
+  comparison_operator = each.value.comparison_operator
 
   # 412 share of (412 + 2xx), 0 when fewer than 3 412s in the period (guard).
   # FILL(...,0): the metrics publish only on a match, so a quiet hour has no datapoint.
