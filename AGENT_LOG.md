@@ -17203,3 +17203,19 @@ containing the account id) were deleted after use.
 default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
 
 **Still open.** e8d393d8 is verified but not yet closed (spec-keeper). The wave 29–33 items are unchanged.
+## 2026-11-29 — feature-runner: spec-keeper plugin release 0.4.0 (branch `release/spec-keeper-0.4.0`)
+
+**Change.** `scripts/plugin_release.py minor`: 0.3.0 -> 0.4.0 in `plugins/spec-keeper/.claude-plugin/plugin.json`,
+the `.claude-plugin/marketplace.json` `spec-keeper` entry and `speckeeper.__version__`; `--check` reports
+"plugin versions agree: 0.4.0". `claude plugin validate plugins/spec-keeper` and `claude plugin validate .` both pass
+(one ICON_MISSING directory warning, unchanged). Requested directly by the user; no backlog task existed beforehand.
+Plugin changes since 0.3.0 (`git log 654f0b5..HEAD -- plugins/`): 95c1c84e guard deny exits 2 even when the stderr
+write fails; CCPLUGIN-67 plugin onboarding docs gain the planning cadence (+ gate P2s); CCPLUGIN-66 docs for endpoint
+roles, export title source, imported tasks vs `claim-next --sprint active`.
+
+**Tier.** Floor T1 (plugin code `__init__.py` + manifests; no route/param/env/CLI-flag change, no T3 path), measured
+T1, 0 surprises. Gates: reviewer, security.
+
+**Consumer surface.** None new: the version is a manifest field that `claude plugin update` already keys on, and
+`speckeeper --version` already prints it. The plugin README has no changelog/release-notes section (its "Releases."
+bullet describes the procedure), so the change list lives in the commit message per the brief.
