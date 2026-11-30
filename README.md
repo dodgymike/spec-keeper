@@ -161,7 +161,7 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   Agent board moves do not start timers, by design (H10); agent run time is shown separately under
   Reports → "Agent time" (read from `GET /projects/{slug}/agent-runs/summary?group_by=task`) and is never
   added to staff hours or the CSV. Reports needs a verified person with `spec-humans`; the agent-runs read
-  needs any human member of the project; agents get 403.
+  needs any human member of the project (or a global `spec-admins` person, without cost); agents get 403.
 - **Timer reaper** (TIME-6) — `flask reap-timers [SLUG] [--lookback-hours 168] [--limit 500]` closes
   running timers past `TIMER_MAX_HOURS` at `started_at` + cap with `source: "cap"`. It checks every
   member's running timer at any age, plus any entry that reached the cap in the lookback window

@@ -17886,3 +17886,24 @@ head: reviewer, security, ui-reviewer, test-engineer, documentation, data-review
 
 **Test (fix head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1409 tests passed. `npx tsc --noEmit`
 exited 0, and `npm run build` built.
+
+**Round 3 (fix commit after the gates on aa81eff).** Verdicts on aa81eff:
+- APPROVE: reviewer, security, test-engineer, documentation, data-reviewer and reliability-reviewer.
+- CHANGES-REQUESTED: ui-reviewer.
+
+Fixes:
+- ui-reviewer blocker: the polite live region wrapped the whole table, so screen readers would read every row. It is
+  now one sr-only `<p role="status">` holding a short string from `agentTimeAnnouncement()`, with the table, error and
+  button outside it. A test fails if anything but text sits inside the region.
+- ui-reviewer copy: `invalid` now reads "Agent time can't be shown for this range.", and the visibility line is
+  "Visible to every project member, not agent accounts."
+- security P2: the AGENTS_API.md Timers (H10) bullet, the Reports Query bullet and the README Reports bullet now name
+  the global `spec-admins` exception. Such a person reads the summary without a membership, never with cost.
+- reliability P3-a: `signed_out` and `blocked` get fixed copy with no "Try again".
+- Not taken: reliability P3-b, the "No agent runs" copy when the guard skips the request. With start >= end the range
+  lies wholly in the future, so the statement holds.
+
+**Tier.** Still T3 by escalator (paths floor T1). All seven gates are re-run on the round-3 head.
+
+**Test (round-3 head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1410 tests passed. `npx tsc
+--noEmit` exited 0, and `npm run build` built.

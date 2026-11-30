@@ -605,7 +605,7 @@ function EmptyReport({ report, scope }: { report: Report; scope: ReportScope }) 
 
 // --- agent time (kept apart from staff hours) --------------------------------------
 
-type AgentTimeState =
+export type AgentTimeState =
   | { status: "loading" }
   | { status: "ready"; summary: AgentRunSummary }
   | { status: "error"; error: unknown };
@@ -616,7 +616,9 @@ export function agentTimeErrorCopy(error: unknown): { text: string; retry: boole
     return { text: "Agent runs are readable by people only, not agent accounts or API-key mode.", retry: false };
   }
   if (isAgentRunError(error, "denied")) return { text: "You’re not a member of this project, so its agent runs aren’t shown.", retry: false };
-  if (isAgentRunError(error, "invalid")) return { text: "The agent runs summary refused this range.", retry: false };
+  if (isAgentRunError(error, "invalid")) return { text: "Agent time can’t be shown for this range.", retry: false };
+  if (isAgentRunError(error, "signed_out")) return { text: "Your session has ended. Sign in again to see agent time.", retry: false };
+  if (isAgentRunError(error, "blocked")) return { text: "Agent time was blocked on the way to the server.", retry: false };
   if (isAgentRunError(error, "too_many_runs")) return { text: "Too many agent runs to total in this range. Choose a shorter date range.", retry: false };
   return { text: "Agent time couldn’t be loaded. Try again.", retry: true };
 }
@@ -637,6 +639,16 @@ export function agentTimeRequest(
   if (!start || !end) return null;
   if (!(new Date(start).getTime() < new Date(end).getTime())) return null;
   return { slug: scope.slug, from: start, to: end, groupBy: "task" };
+}
+
+/** The short live-region text for the agent time card. Exported for tests. */
+export function agentTimeAnnouncement(requested: boolean, state: AgentTimeState): string {
+  if (!requested) return "No agent runs in this range.";
+  if (state.status === "loading") return "Loading agent time.";
+  if (state.status === "error") return agentTimeErrorCopy(state.error).text;
+  const n = state.summary.rows.length;
+  if (n === 0) return "No agent runs in this range.";
+  return `Agent time loaded: ${n} ${n === 1 ? "row" : "rows"}.`;
 }
 
 export function AgentTimeSection({ report, scope }: { report: Report; scope: ReportScope }) {
@@ -674,14 +686,16 @@ export function AgentTimeSection({ report, scope }: { report: Report; scope: Rep
   if (!report.range.start || !report.range.end) return null;
   return (
     <AgentTimeCard>
-      <div role="status" aria-live="polite">
-        {!req && <p>No agent runs in this range.</p>}
-        {req && state.status === "loading" && <p className="reports__muted">Loading agent time&hellip;</p>}
-        {req && state.status === "error" && (
-          <AgentTimeError error={state.error} onRetry={() => setRetry((n) => n + 1)} />
-        )}
-        {req && state.status === "ready" && <AgentTimeTable summary={state.summary} slug={scope.slug} />}
-      </div>
+      {/* A short string only: a live region around the table would make screen readers read every row. */}
+      <p className="reports__sr-only" role="status" aria-live="polite">
+        {agentTimeAnnouncement(req !== null, state)}
+      </p>
+      {!req && <p>No agent runs in this range.</p>}
+      {req && state.status === "loading" && <p className="reports__muted">Loading agent time&hellip;</p>}
+      {req && state.status === "error" && (
+        <AgentTimeError error={state.error} onRetry={() => setRetry((n) => n + 1)} />
+      )}
+      {req && state.status === "ready" && <AgentTimeTable summary={state.summary} slug={scope.slug} />}
       <p className="reports__muted">
         <Link to={`/projects/${encodeURIComponent(scope.slug)}/agent-runs`}>Agent runs for {scope.slug}</Link>
       </p>
@@ -698,8 +712,8 @@ function AgentTimeCard({ children }: { children: ReactNode }) {
         the CSV.
       </p>
       <p className="reports__muted">
-        Agent board moves never start a timer. Every person who is a project member sees these runs; agent accounts
-        don&rsquo;t. Cost needs billing.
+        Agent board moves never start a timer. Visible to every project member, not agent accounts. Cost needs
+        billing.
       </p>
       {children}
     </Card>

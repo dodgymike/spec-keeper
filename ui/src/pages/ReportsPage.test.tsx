@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentRunRequestError, parseSummary } from "../api/agentRuns";
 import { ReportRequestError, fetchReportCsv, parseReport, type Report } from "../api/reports";
-import { AgentTimeSection, AgentTimeTable, ReportErrorNotice, ReportResult, ReportTable, agentTimeErrorCopy, agentTimeRequest, reportErrorCopy } from "./ReportsPage";
+import { AgentTimeSection, AgentTimeTable, ReportErrorNotice, ReportResult, ReportTable, agentTimeAnnouncement, agentTimeErrorCopy, agentTimeRequest, reportErrorCopy } from "./ReportsPage";
 
 const RANGE = { from: "2026-11-01", to: "2026-11-30", start: "2026-11-01T00:00:00+00:00", end: "2026-11-21T12:00:00+00:00" };
 const base = { range: RANGE, generated_at: "2026-11-21T12:00:00+00:00", include: ["tracked"], projects: ["lookhere"], rounding: "half_even_per_row", truncated: false };
@@ -271,7 +271,9 @@ describe("agent time", () => {
     expect(section).toContain("Not part of staff hours, totals, invoices or the CSV");
     expect(section).toContain("Agent board moves never start a timer");
     expect(section).not.toContain("H10");
-    expect(section).toContain('role="status" aria-live="polite"');
+    expect(section).toContain('<p class="reports__sr-only" role="status" aria-live="polite">Loading agent time.</p>');
+    // The live region holds a short string only, never the table or the retry button.
+    expect(section).not.toMatch(/role="status"[^>]*>[^<]*<(?!\/p>)/);
     const table = render(<AgentTimeTable summary={agentSummary()} slug="lookhere" />);
     expect(table).toMatch(/aria-labelledby="([^"]+)"/);
     const id = /aria-labelledby="([^"]+)"/.exec(table)![1];
@@ -307,6 +309,17 @@ describe("agent time", () => {
     expect(agentTimeRequest(withRange({ start: RANGE.end, end: RANGE.start }), PROJECT)).toBeNull();
   });
 
+  it("announces a short status, never the table", () => {
+    const summary = agentSummary();
+    expect(agentTimeAnnouncement(false, { status: "loading" })).toBe("No agent runs in this range.");
+    expect(agentTimeAnnouncement(true, { status: "loading" })).toBe("Loading agent time.");
+    expect(agentTimeAnnouncement(true, { status: "ready", summary })).toBe(
+      `Agent time loaded: ${summary.rows.length} ${summary.rows.length === 1 ? "row" : "rows"}.`,
+    );
+    const err = new AgentRunRequestError(500, "server text", "server");
+    expect(agentTimeAnnouncement(true, { status: "error", error: err })).toBe("Agent time couldn\u2019t be loaded. Try again.");
+  });
+
   it("a future range (start == end) says there are no runs and offers no retry", () => {
     const r = billing({ range: { ...RANGE, end: RANGE.start } });
     const html = render(<AgentTimeSection report={r} scope={PROJECT} />);
@@ -318,11 +331,15 @@ describe("agent time", () => {
     const e = (kind: ConstructorParameters<typeof AgentRunRequestError>[2]) => new AgentRunRequestError(500, "server text", kind);
     expect(agentTimeErrorCopy(e("forbidden")).text).toBe("Agent runs are readable by people only, not agent accounts or API-key mode.");
     const inv = agentTimeErrorCopy(e("invalid"));
-    expect(inv.text).toBe("The agent runs summary refused this range.");
+    expect(inv.text).toBe("Agent time can\u2019t be shown for this range.");
     expect(inv.retry).toBe(false);
     expect(agentTimeErrorCopy(e("denied")).text).toContain("not a member");
     expect(agentTimeErrorCopy(e("too_many_runs")).text).toContain("shorter date range");
-    for (const k of ["unavailable", "network", "server", "blocked"] as const) {
+    for (const k of ["signed_out", "blocked"] as const) {
+      expect(agentTimeErrorCopy(e(k)).retry).toBe(false);
+      expect(agentTimeErrorCopy(e(k)).text).not.toContain("server text");
+    }
+    for (const k of ["unavailable", "network", "server"] as const) {
       const c = agentTimeErrorCopy(e(k));
       expect(c.retry).toBe(true);
       expect(c.text).not.toContain("server text");
