@@ -596,6 +596,9 @@ def main(argv: list[str]) -> int:
     if argv[:1] in (["version"], ["--version"]):
         sys.stdout.write(f"speckeeper {__version__}\n")  # the CCPLUGIN-5 contract: one plain line
         return 0
+    from speckeeper import cmd_task_read  # task list|show, notes list (CCPLUGIN-81): read-only, no agent needed
+    if cmd_task_read.handles(argv):
+        return cmd_task_read.main(argv)
     try:
         return run(argv)
     except _Usage as e:
