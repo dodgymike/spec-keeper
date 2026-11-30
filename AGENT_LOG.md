@@ -17638,3 +17638,35 @@ neither no-clobber nor a size cap; it must add both itself.
   flag, so no consumer surface mentions or changes with it.
 - Timers blueprint deliberately not touched (01e16826, parallel runner).
 - Code only: not merged to `main`, not deployed.
+
+## 2026-11-29 — c90520b0: AGENTS_API.md recipe to put a bearer token in a shell variable without printing it (feature-runner)
+
+**Change.** `AGENTS_API.md` only, inside the existing "Authenticating to the deployed server" section. New paragraph
+"Capture a token into a shell variable": capture `get_token()` by command substitution (unexported, `unset` first,
+warns on a failed mint), pass the `Authorization` header to curl on stdin (`-H @-`, first choice) or from a 0600
+`mktemp` file in `XDG_RUNTIME_DIR` (`-H @"$SPEC_HDR"`, reused only if owned, regular, not a symlink), never on argv.
+Warnings for `set -x`, `curl -v`/`--trace`, a shell without a `printf` builtin, and the by-hand flow's password in the
+aws CLI's argv. The by-hand curl example no longer puts the token in argv. New paragraph "Which identity a human
+operator uses for runbook probes": there is no dedicated operator identity yet; running the helper as an agent identity
+exposes every agent password, records requests as that agent, lets the probe renew/release that agent's locks, and task
+leases are bound only to a body-asserted slug; so probes stay read-only where possible, use a non-running spec-writers
+member identity, never send `agent`, and record writes as operator-made. curl flags verified on curl 8.5.0 (man:
+`-H @file`/`@-` added 7.55.0) and against a local listener with a fake token; no real token was minted for this.
+
+**Tier.** Floor T0 (docs prose, no T1-pinned file). Raised to **T1** by the runner because the text is credential-handling
+guidance from a security finding, so reviewer + security ran. 0 surprises in each implementer profile.
+Gates, all final: reviewer APPROVE a3804d8 (nits) → CHANGES-REQUESTED 768167a (P2: the operator paragraph claimed task
+leases are identity-bound; they are not — the clause came from the runner's brief, relaying security's round-1 P2-2
+wording unchecked) → **APPROVE f945b38** (re-verified). security APPROVE a3804d8 (P2-1 temp-file lifetime/sticky
+umask+trap, P2-2 operator identity costs, P2-3 password in argv, fixed in 768167a) → APPROVE 768167a (P3 reuse guard,
+fixed in f945b38) → **APPROVE f945b38**. Skipped: test-engineer, documentation, data-reviewer, reliability-reviewer — not
+required at T1 (no route/param/env/flag change, no storage path). No pytest slice applies (docs only).
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing section "Authenticating to the deployed server": added the paragraph
+beginning "**Capture a token into a shell variable** without it showing in the terminal", directly after the
+"`authorized_request` retries once on a 401" sentence, and the "**Which identity a human operator uses for runbook
+probes.**" paragraph after it.
+
+**Follow-ups filed:** a dedicated non-agent operator identity for runbook probes; probe-safety wording (also never send
+`on_behalf_of` or release with `If-Match`; project admin/manager roles bypass the owner check; "any caller" = any
+project writer).

@@ -806,8 +806,10 @@ in one project (role, `global_admin`, `effective_permissions`), call `GET /proje
 aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH \
   --client-id "$AGENTS_CLIENT_ID" \
   --auth-parameters USERNAME="$AGENT_USERNAME",PASSWORD="$AGENT_PASSWORD"
+# Reference only: --auth-parameters puts the password in the aws CLI's argv, and the output prints the AccessToken.
 # -> {"AuthenticationResult": {"AccessToken": "...", "RefreshToken": "...", "ExpiresIn": 3600, ...}}
-curl -s -H "Authorization: Bearer $ACCESS_TOKEN" "$B/projects/spec-server/tasks?status=todo"
+# Keep the token out of argv: pass the header from a 0600 file (see "Capture a token into a shell variable").
+curl -s -H @"$SPEC_HDR" "$B/projects/spec-server/tasks?status=todo"
 ```
 
 **Use the helper** (recommended): `scripts/agent_token.py` runs the `USER_PASSWORD_AUTH` flow
@@ -831,6 +833,51 @@ headers = {"Authorization": f"Bearer {get_token()}"}
 
 `authorized_request` retries once on a 401 after re-authenticating, which is exactly the
 token-expiry case.
+
+**Capture a token into a shell variable** without it showing in the terminal (run from the repo root,
+or with `PYTHONPATH` pointing at it, with the same env the helper documents above). `agent_token.py` run
+as a script prints only its expiry, and the by-hand flow prints the whole `AccessToken`, so capture
+`get_token()` by command substitution and hand curl the header on stdin (first choice, nothing on disk), or
+from a 0600 file when you make several calls or need stdin for a request body:
+
+```bash
+unset ACCESS_TOKEN   # an earlier `export` survives re-assignment; start clean, and do not export it
+ACCESS_TOKEN="$(python3 -c 'from scripts.agent_token import get_token; print(get_token())')" \
+  || echo "token mint failed (error above): an empty token gets a 401 that looks like expiry" >&2
+# One call: the header on stdin, never on disk (printf is a builtin, so no argv carries the token).
+printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" | curl -s -H @- "$B/projects/spec-server/tasks?status=todo"
+# Several calls, or a body on stdin (`-d @-` also reads stdin): a 0600 file, created once and reused.
+{ [ -f "${SPEC_HDR:-}" ] && [ -O "$SPEC_HDR" ] && [ ! -L "$SPEC_HDR" ]; } \
+  || SPEC_HDR="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/spec-hdr.XXXXXX")"   # mktemp creates it 0600
+chmod 600 "$SPEC_HDR"
+printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" >| "$SPEC_HDR"   # >| works under set -o noclobber too
+unset ACCESS_TOKEN
+curl -s -H @"$SPEC_HDR" "$B/projects/spec-server/tasks?status=todo"
+rm -f "$SPEC_HDR"; unset SPEC_HDR   # when done; the file stays (in your per-user XDG_RUNTIME_DIR if set) until you do
+```
+
+`-H @file` (curl 7.55.0+) adds one header per line of the file, and `-H @-` reads them from stdin, so
+`-H @-` cannot be combined with a request body read from stdin (`-d @-`). Never put the token on a command
+line (`-H "Authorization: Bearer $TOKEN"`, `--oauth2-bearer`): argv is readable by other local users through
+the process table. Under `set -x` the shell echoes the token on the assignment and `printf` lines, and
+`curl -v`, `--trace` and `--trace-ascii` print the `Authorization` header: do not use them with this recipe.
+Run it in bash, zsh or sh (in a shell without a `printf` builtin, such as csh, `/usr/bin/printf` would carry
+the token in argv). The token expires (about an hour, `ExpiresIn` 3600) and the file does not refresh:
+re-run the capture lines on a 401; they reuse the file until you remove it.
+
+**Which identity a human operator uses for runbook probes.** Humans sign in to the dashboard with passkeys or
+email OTP and have no password credential, so they cannot run the helper as themselves, and must not copy a
+token out of the browser. There is no dedicated operator identity yet. Until there is, an operator whose AWS
+credentials can read the `agent-credentials` secret runs the helper as an agent identity, and that has costs:
+reading the secret exposes every agent's password, the `spec-admins` ones (`spec-keeper`, `aws-infra` by
+default in `scripts/enrol_agents.py`) included, so least privilege here is your discipline, not a control; the
+server records every request as that agent; and the server takes a resource lock's `holder` from the verified
+caller, so a probe can renew or release that agent's locks; and task leases are not bound to identity at all
+(`owner` is an agent slug asserted in the request body), so any caller who sends `agent: <slug>` can renew,
+release or complete that agent's tasks: never send `agent` on a probe. So: keep probes
+read-only where you can; use a `spec-writers` agent identity that is a member of the project and is not
+running at the time, never a `spec-admins` one unless the probe needs admin; and record any write made this
+way as operator-made, in a task note or `AGENT_LOG.md`.
 
 **From the Claude Code plugin** (`plugins/spec-keeper`, CCPLUGIN-6): `speckeeper` resolves the same credentials in
 the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches the token 0600 in
