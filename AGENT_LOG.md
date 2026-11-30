@@ -18145,3 +18145,36 @@ head. Non-blocking P2/P3s (security P2-a case-insensitive paths, P2-c check-then
 data-reviewer docstring wording and region re-add; test-engineer EOF/lock/tty-close mutants) are filed as
 c4013ad6-aa6a-4ea4-ab7d-1ae9ca3dd896 (P3, S2), and security P2-b is a note on 499524ec.
 Fix-head test: same command → `2756 passed, 2 skipped, 45 warnings in 236.22s`.
+## 2026-11-30 — feature-runner: spec-keeper plugin release 0.5.0 (branch `release/spec-keeper-0.5.0`)
+
+**Change.** `scripts/plugin_release.py minor` on main 8b657fd: 0.4.0 -> 0.5.0 in
+`plugins/spec-keeper/.claude-plugin/plugin.json`, the `.claude-plugin/marketplace.json` `spec-keeper` entry and
+`speckeeper.__version__`. `--check` reports "plugin versions agree: 0.5.0". `claude plugin validate plugins/spec-keeper`
+and `claude plugin validate .` both pass (the ICON_MISSING directory warning and the README install-line advice are
+unchanged). The user asked for this release directly ("do the version bump now and push it", 2026-11-29).
+
+**Plugin changes since 0.4.0** (`git log --no-merges 3db53ce..HEAD -- plugins/`, oldest first):
+- 5526fcc CCPLUGIN-60: `speckeeper import [--dry-run]` and `speckeeper export [--json] [-o PATH]`.
+- c94f9aa CCPLUGIN-65: the credential-guard deny message says the block is a literal filename match.
+- dcad835 286847ee: `fsutil.atomic_write` fsyncs the parent directory after `os.replace`.
+- 7641bba, c220410, e7882ad, fd1eada CCPLUGIN-80: `speckeeper task create`, plus gate fixes (docs, 2xx without a task,
+  sprint echo; a 503 and a post-commit 404/409 are reported as `maybe_applied`, exit 7).
+- 9610f4c, 4e4e391, 9cf535c, 27c1998 CCPLUGIN-81: read verbs `task list`, `task show`, `notes list`, plus gate fixes
+  (page bound, stdout, short ids, key-first resolution, de-dup across pages, `notes list` reports the resolved id).
+- dba02ae CCPLUGIN-64: `speckeeper whoami --verify` / `ping`.
+- fbda7b0, c93a94c CCPLUGIN-63: `speckeeper enrol --credentials-file` and `--pin-origin`, plus the fix round (README
+  durability caveat, enrol help text).
+
+95c1c84e is not in this release: its commit 10cb3b5 is an ancestor of 3db53ce, so it shipped in 0.4.0. The CCPLUGIN-65
+merge (3a762d5) resolved an overlap with it in `tests/plugin/test_guard.py`, but no 95c1c84e commit lands after 0.4.0.
+
+**Tier.** Floor T1 (plugin `__init__.py` and two manifests; no route, param, env var or CLI flag change, no T3 path),
+measured T1, 0 surprises. Gates: reviewer, security.
+
+**Test.** `memcap -m 4G -t 20m -- docker run --rm --memory 3g --network host spec-keeper-test-git:latest python3 -m
+pytest -q tests/plugin -k version -p no:cacheprovider`, against my own postgres:16 container (`--memory 1g`) on :55471,
+`TEST_DATABASE_URL=.../specserver_test_feature_runner_1884032` → `13 passed, 2745 deselected in 8.39s`.
+
+**Consumer surface.** None new. The version is a manifest field that `claude plugin update` already keys on, and
+`speckeeper --version` already prints it. The plugin README has no changelog section (its "Releases." bullet describes
+the procedure), so the change list lives here and in the commit message.
