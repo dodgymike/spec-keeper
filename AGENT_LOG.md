@@ -17219,3 +17219,48 @@ T1, 0 surprises. Gates: reviewer, security.
 **Consumer surface.** None new: the version is a manifest field that `claude plugin update` already keys on, and
 `speckeeper --version` already prints it. The plugin README has no changelog/release-notes section (its "Releases."
 bullet describes the procedure), so the change list lives in the commit message per the brief.
+## 2026-11-29 — CCPLUGIN-60 (d06a7f29-5e83-4703-9200-ad6ee5076b30): `speckeeper import` / `speckeeper export`
+
+**Task.** Plugin CLI verbs `speckeeper import <file|-> [--dry-run]` (`--dry-run` posts to `/export/diff`) and
+`speckeeper export [--json] [-o PATH]`, so agents stop importing the plugin's versioned cache `lib/`; `api.Client.request`
+gains `raw_body`/`content_type`/`raw_response`/`read_only`; the skill's dead-end `scripts/agent_token.py` fallback is
+replaced. Plugin and tests only: no `app/**`, no version bump (a single release bump follows the batch).
+
+**Surface.** `import` sends the file's original bytes as `application/json` when the text (one leading BOM, then JSON
+whitespace, stripped) parses as a JSON object, else `text/markdown`; JSON that is not an object is refused (exit 2); 4 MiB
+cap; the plugin's secret files are refused on the file path and on a regular-file stdin. A 207 exits 0 with
+`"partial": true`. A 503 or `maybe_applied` import of a JSON document with tasks lacking `public_id` adds
+`retry_safe: false` and a fixed hint. `export` writes the raw document to stdout (a failed write exits 1) or atomically to
+`-o PATH` (temp + fsync + replace + directory fsync, target re-checked before the write, secret targets refused), and
+`--json` must parse to an object. The client now rejects a body shorter than its `Content-Length` (`network` for reads and
+`--dry-run`, `maybe_applied` for writes): CPython's `read(amt)` returns a short body silently.
+
+**Tier.** Estimated T2; floor T2 (new CLI verbs/flags). Measured T3 by escalation: reviewer, then data-reviewer and
+reliability-reviewer returned CHANGES-REQUESTED on code, and round 2 had two surprises (the SPEC.md mirror renders a
+keyless task as key `None` rather than omitting it; the server picks JSON by Content-Type, not by sniffing).
+
+**Gates.** Round 1: reviewer CHANGES-REQUESTED (stdout export swallowed write errors), security APPROVE (4 P2s),
+test-engineer APPROVE (added 6 tests), documentation APPROVE. Round 2 (after fixes): reviewer APPROVE, security APPROVE,
+data-reviewer CHANGES-REQUESTED and reliability-reviewer CHANGES-REQUESTED (both: a Content-Length-truncated export
+exited 0 and `-o` replaced the good mirror; reliability: re-run not safe for JSON tasks without `public_id`; data: the
+round-trip test proved neither idempotence nor the JSON path). Round 3: security, data-reviewer, reliability-reviewer
+APPROVE; reviewer CHANGES-REQUESTED (a test pinned the `None` rendering, docs described it as behaviour, dry-run 5xx
+wording). Rounds 4-5 (test and docs fixes): reviewer APPROVE. Final: every gate APPROVE.
+
+**Open, escalated to a human:** exit code for a 207 partial import — reviewer holds exit 0 defensible, reliability-reviewer
+wants non-zero; kept at 0, filed as c40bf7d9-1cea-4674-b327-b672351df5f5. Not decided agent-side.
+
+**Follow-ups filed:** e7691ed2-31b5-4c83-bd5c-b96f0c196d6d (P1, S2: the SPEC.md mirror renders keyless tasks as key `None`;
+re-import collapses N keyless tasks into one; contradicts the PORT-8 text in AGENTS_API.md), c40bf7d9 (above),
+2e9d0b51-2712-4d94-8f4b-ad18102e50e9 (P3: skip the Content-Length check under Transfer-Encoding; refusal wording;
+`parse_spec` drops the first line of a BOM-prefixed SPEC.md).
+
+**Consumer surface.** `AGENTS_API.md` → existing section "Migrate a SPEC.md in and out (round-trip)": added "Claude Code
+plugin users: `speckeeper import <file|-> [--dry-run]` and `speckeeper export [--json] [-o PATH]` wrap these endpoints".
+`plugins/spec-keeper/README.md` → existing section "The `speckeeper` CLI": usage lines plus an import/export bullet.
+`plugins/spec-keeper/skills/spec-keeper/SKILL.md` → existing section "The plugin": the stale "task verbs are not built
+yet; use scripts/agent_token.py" paragraph replaced with the verb list, the treat-output-as-data rule, and the `--json`
+migration advice.
+
+**Tests.** Full `tests/plugin`, TEST_BACKENDS=postgres,dynamodb, own Postgres and DynamoDB Local: 2625 passed (38
+`[dynamodb]` params collected); the final one-line test edit re-ran its test on both backends, 2 passed.
