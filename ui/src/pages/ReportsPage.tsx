@@ -23,6 +23,13 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import {
+  fetchAgentRunSummary,
+  isAgentRunError,
+  type AgentRunCost,
+  type AgentRunSummary,
+  type AgentRunTotals,
+} from "../api/agentRuns";
+import {
   fetchReport,
   fetchReportCsv,
   isReportError,
@@ -328,6 +335,8 @@ function ReportsView({ scope }: { scope: ReportScope }) {
           />
         )}
         {shown && <ReportResult report={shown} scope={scope} />}
+        {/* Its own request and its own failures: the staff report above never waits on, or hides behind, agent runs. */}
+        {state.status === "ready" && <AgentTimeSection report={state.report} scope={scope} />}
       </div>
     </section>
   );
@@ -591,6 +600,227 @@ function EmptyReport({ report, scope }: { report: Report; scope: ReportScope }) 
         )}
       </p>
     </Card>
+  );
+}
+
+// --- agent time (kept apart from staff hours) --------------------------------------
+
+export type AgentTimeState =
+  | { status: "loading" }
+  | { status: "ready"; summary: AgentRunSummary }
+  | { status: "error"; error: unknown };
+
+/** Fixed copy for a failed agent-runs read; never the server's message. Exported for tests. */
+export function agentTimeErrorCopy(error: unknown): { text: string; retry: boolean } {
+  if (isAgentRunError(error, "forbidden")) {
+    return { text: "Agent runs are readable by people only, not agent accounts or API-key mode.", retry: false };
+  }
+  if (isAgentRunError(error, "denied")) return { text: "You’re not a member of this project, so its agent runs aren’t shown.", retry: false };
+  if (isAgentRunError(error, "invalid")) return { text: "Agent time can’t be shown for this range.", retry: false };
+  if (isAgentRunError(error, "signed_out")) return { text: "Your session has ended. Sign in again to see agent time.", retry: false };
+  if (isAgentRunError(error, "blocked")) return { text: "Agent time was blocked on the way to the server.", retry: false };
+  if (isAgentRunError(error, "too_many_runs")) return { text: "Too many agent runs to total in this range. Choose a shorter date range.", retry: false };
+  return { text: "Agent time couldn’t be loaded. Try again.", retry: true };
+}
+
+/**
+ * Agent time: per-task agent-run duration (and cost, where billing is on) from the
+ * agent-runs summary, for the report's own resolved range. It is NEVER added to
+ * staff hours, totals, invoices or the CSV: timers are for people (H10), and agent
+ * board moves do not start them. Agent runs are per project, so the cross-project
+ * report does not fan out; it points at each project's report instead.
+ */
+export function agentTimeRequest(
+  report: Report,
+  scope: ReportScope,
+): { slug: string; from: string; to: string; groupBy: "task" } | null {
+  if (scope.kind !== "project") return null;
+  const { start, end } = report.range;
+  if (!start || !end) return null;
+  if (!(new Date(start).getTime() < new Date(end).getTime())) return null;
+  return { slug: scope.slug, from: start, to: end, groupBy: "task" };
+}
+
+/** The short live-region text for the agent time card. Exported for tests. */
+export function agentTimeAnnouncement(requested: boolean, state: AgentTimeState): string {
+  if (!requested) return "No agent runs in this range.";
+  if (state.status === "loading") return "Loading agent time.";
+  if (state.status === "error") return agentTimeErrorCopy(state.error).text;
+  const n = state.summary.rows.length;
+  if (n === 0) return "No agent runs in this range.";
+  return `Agent time loaded: ${n} ${n === 1 ? "row" : "rows"}.`;
+}
+
+export function AgentTimeSection({ report, scope }: { report: Report; scope: ReportScope }) {
+  const req = agentTimeRequest(report, scope);
+  const slug = req?.slug ?? null;
+  const from = req?.from ?? null;
+  const to = req?.to ?? null;
+  const [state, setState] = useState<AgentTimeState>({ status: "loading" });
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    if (!req) return;
+    const controller = new AbortController();
+    setState({ status: "loading" });
+    fetchAgentRunSummary(req.slug, { from: req.from, to: req.to }, controller.signal, req.groupBy)
+      .then((summary) => {
+        if (!controller.signal.aborted) setState({ status: "ready", summary });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setState({ status: "error", error });
+      });
+    return () => controller.abort();
+  }, [slug, from, to, report, retry]);
+
+  if (scope.kind === "all") {
+    if (report.projects.length === 0) return null;
+    return (
+      <AgentTimeCard>
+        <p className="reports__muted">
+          Agent time is per project. Open a project&rsquo;s report from the list above.
+        </p>
+      </AgentTimeCard>
+    );
+  }
+  if (!report.range.start || !report.range.end) return null;
+  return (
+    <AgentTimeCard>
+      {/* A short string only: a live region around the table would make screen readers read every row. */}
+      <p className="reports__sr-only" role="status" aria-live="polite">
+        {agentTimeAnnouncement(req !== null, state)}
+      </p>
+      {!req && <p>No agent runs in this range.</p>}
+      {req && state.status === "loading" && <p className="reports__muted">Loading agent time&hellip;</p>}
+      {req && state.status === "error" && (
+        <AgentTimeError error={state.error} onRetry={() => setRetry((n) => n + 1)} />
+      )}
+      {req && state.status === "ready" && <AgentTimeTable summary={state.summary} slug={scope.slug} />}
+      <p className="reports__muted">
+        <Link to={`/projects/${encodeURIComponent(scope.slug)}/agent-runs`}>Agent runs for {scope.slug}</Link>
+      </p>
+    </AgentTimeCard>
+  );
+}
+
+function AgentTimeCard({ children }: { children: ReactNode }) {
+  return (
+    <Card className="reports__agent">
+      <h2 className="reports__notice-title">Agent time</h2>
+      <p className="reports__muted">
+        Agent runs on this project that started in this range, by task. Not part of staff hours, totals, invoices or
+        the CSV.
+      </p>
+      <p className="reports__muted">
+        Agent board moves never start a timer. Visible to every project member, not agent accounts. Cost needs
+        billing.
+      </p>
+      {children}
+    </Card>
+  );
+}
+
+function AgentTimeError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const copy = agentTimeErrorCopy(error);
+  return (
+    <div>
+      <p>{copy.text}</p>
+      {copy.retry && (
+        <button type="button" className="reports__button" onClick={onRetry}>
+          Try again
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Money in each currency per the agent-runs page: never a float, and unpriced is not 0. */
+function AgentCost({ cost }: { cost: AgentRunCost | undefined }): ReactNode {
+  if (!cost) return <NoValue />;
+  const parts = Object.keys(cost.costs)
+    .sort()
+    .map((cur) => formatMinor(cost.costs[cur], cur));
+  if (parts.length === 0) return cost.unpriced.length ? <>Not priced</> : <NoValue />;
+  return (
+    <>
+      {parts.join(" + ")}
+      {cost.unpriced.length > 0 && <span className="reports__sub">some usage not priced</span>}
+    </>
+  );
+}
+
+/** The agent-run rows and the summary's own totals. Exported for render tests. */
+export function AgentTimeTable({ summary, slug }: { summary: AgentRunSummary; slug: string }) {
+  const captionId = useId();
+  if (summary.rows.length === 0) return <p>No agent runs in this range.</p>;
+  // Cost is only shown when the server sent it: no billing, no column.
+  const showCost = summary.totals.cost !== undefined || summary.rows.some((r) => r.cost !== undefined);
+  const cells = (r: AgentRunTotals) => (
+    <>
+      <td role="cell" data-label="Runs" className="reports__num">
+        <span className="reports__cell">{r.runs}</span>
+      </td>
+      <td role="cell" data-label="Wall time" className="reports__num">
+        <span className="reports__cell">{formatSeconds(r.wall_seconds)}</span>
+      </td>
+      <td role="cell" data-label="Active time" className="reports__num">
+        <span className="reports__cell">{formatSeconds(r.active_seconds)}</span>
+      </td>
+      {showCost && (
+        <td role="cell" data-label="Cost" className="reports__num reports__amount">
+          <span className="reports__cell">
+            <AgentCost cost={r.cost} />
+          </span>
+        </td>
+      )}
+    </>
+  );
+  return (
+    <div className="reports__table-wrap" role="region" aria-labelledby={captionId} tabIndex={0}>
+      <table className="reports__table" role="table">
+        <caption className="reports__sr-only" id={captionId}>
+          Agent time by task
+        </caption>
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Task</th>
+            <th scope="col" role="columnheader" className="reports__num">Runs</th>
+            <th scope="col" role="columnheader" className="reports__num">Wall time</th>
+            <th scope="col" role="columnheader" className="reports__num">Active time</th>
+            {showCost && <th scope="col" role="columnheader" className="reports__num">Cost</th>}
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {summary.rows.map((r, i) => (
+            <tr key={`${r.key ?? ""}:${i}`} role="row">
+              <th scope="row" role="rowheader" data-label="Task" className="reports__name">
+                <span className="reports__cell">
+                  {r.key ? (
+                    <Link
+                      to={`/projects/${encodeURIComponent(slug)}?${new URLSearchParams({ [TASK_PARAM]: r.key }).toString()}`}
+                      aria-label={`Task ${r.key.slice(0, 8)}, open details`}
+                    >
+                      Task {r.key.slice(0, 8)}
+                    </Link>
+                  ) : (
+                    "No task"
+                  )}
+                </span>
+              </th>
+              {cells(r)}
+            </tr>
+          ))}
+        </tbody>
+        <tfoot role="rowgroup">
+          <tr role="row" className="reports__total">
+            <th scope="row" role="rowheader" data-label="" className="reports__name">
+              <span className="reports__cell">Agent totals</span>
+            </th>
+            {cells(summary.totals)}
+          </tr>
+        </tfoot>
+      </table>
+    </div>
   );
 }
 

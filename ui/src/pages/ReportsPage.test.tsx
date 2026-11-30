@@ -1,10 +1,11 @@
 /** BILLING-6 reports page render tests (SSR): the own view, the billing view, money, flags, empty and error copy. */
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ReportRequestError, parseReport, type Report } from "../api/reports";
-import { ReportErrorNotice, ReportResult, reportErrorCopy } from "./ReportsPage";
+import { AgentRunRequestError, parseSummary } from "../api/agentRuns";
+import { ReportRequestError, fetchReportCsv, parseReport, type Report } from "../api/reports";
+import { AgentTimeSection, AgentTimeTable, ReportErrorNotice, ReportResult, ReportTable, agentTimeAnnouncement, agentTimeErrorCopy, agentTimeRequest, reportErrorCopy } from "./ReportsPage";
 
 const RANGE = { from: "2026-11-01", to: "2026-11-30", start: "2026-11-01T00:00:00+00:00", end: "2026-11-21T12:00:00+00:00" };
 const base = { range: RANGE, generated_at: "2026-11-21T12:00:00+00:00", include: ["tracked"], projects: ["lookhere"], rounding: "half_even_per_row", truncated: false };
@@ -203,3 +204,157 @@ describe("error copy", () => {
     }
   });
 });
+
+// --- agent time ----------------------------------------------------------------------
+
+const AGENT_ROW = { runs: 2, wall_seconds: 3600, active_seconds: 2400, human_prompts: 0, marked_corrections: 0, interrupts: 0, tool_denials: 0, errors: {}, models: ["m"] };
+const TASK_A = "0b1c2d3e-0000-4000-8000-0000000000aa";
+const agentSummary = (extra: Record<string, unknown> = {}, rows?: unknown[]) =>
+  parseSummary({
+    group_by: "task",
+    runs_read: 3,
+    rows: rows ?? [
+      { key: TASK_A, ...AGENT_ROW, ...extra },
+      { key: null, ...AGENT_ROW, runs: 1, wall_seconds: 60, active_seconds: 30, ...extra },
+    ],
+    totals: { ...AGENT_ROW, runs: 3, wall_seconds: 3660, active_seconds: 2430, ...extra },
+  })!;
+
+describe("agent time", () => {
+  it("rows per task with runs, wall and active time; the null key is No task; totals are labelled agent totals", () => {
+    const html = render(<AgentTimeTable summary={agentSummary()} slug="lookhere" />);
+    expect(html).toContain(`href="/projects/lookhere?task=${TASK_A}"`);
+    expect(html).toContain("Task 0b1c2d3e");
+    expect(html).toContain("No task");
+    expect(html).toContain("1 h 00 min");
+    expect(html).toContain("Agent totals");
+    expect(html).toContain("<tfoot");
+  });
+
+  it("without billing there is no cost column, no money, no dash column", () => {
+    const html = render(<AgentTimeTable summary={agentSummary()} slug="lookhere" />);
+    expect(html).not.toMatch(/Cost|£|\$|priced/);
+    expect(html.match(/<th /g)).toHaveLength(7); // 4 column headers + 2 rows + the totals row
+  });
+
+  it("with billing it shows cost per currency, and unpriced is not 0", () => {
+    const html = render(
+      <AgentTimeTable
+        slug="lookhere"
+        summary={agentSummary({}, [
+          { key: TASK_A, ...AGENT_ROW, cost: { costs: { USD: 1234 }, unpriced: [] } },
+          { key: null, ...AGENT_ROW, cost: { costs: {}, unpriced: ["m|a|b|c"] } },
+        ])}
+      />,
+    );
+    expect(html).toContain(">Cost<");
+    expect(html).toContain("$12.34");
+    expect(html).toContain("Not priced");
+    expect(html).not.toContain("$0.00");
+  });
+
+  it("empty: says so, and renders no table", () => {
+    const html = render(<AgentTimeTable summary={agentSummary({}, [])} slug="lookhere" />);
+    expect(html).toContain("No agent runs in this range.");
+    expect(html).not.toContain("<table");
+  });
+
+  it("is a card of its own after the staff table; the staff table and totals are byte-identical with it present", () => {
+    const report = billing();
+    const staffOnly = render(<ReportTable report={report} scope={PROJECT} />);
+    const result = render(<ReportResult report={report} scope={PROJECT} />);
+    const section = render(<AgentTimeSection report={report} scope={PROJECT} />);
+    const noIds = (h: string) => h.replace(/:R[0-9a-z]+:/g, ":id:");
+    expect(noIds(result)).toContain(noIds(staffOnly));
+    expect(result).not.toContain("Agent time");
+    expect(section).toContain("Agent time");
+    expect(section).toContain("Not part of staff hours, totals, invoices or the CSV");
+    expect(section).toContain("Agent board moves never start a timer");
+    expect(section).not.toContain("H10");
+    expect(section).toContain('<p class="reports__sr-only" role="status" aria-live="polite">Loading agent time.</p>');
+    // The live region holds a short string only, never the table or the retry button.
+    expect(section).not.toMatch(/role="status"[^>]*>[^<]*<(?!\/p>)/);
+    const table = render(<AgentTimeTable summary={agentSummary()} slug="lookhere" />);
+    expect(table).toMatch(/aria-labelledby="([^"]+)"/);
+    const id = /aria-labelledby="([^"]+)"/.exec(table)![1];
+    expect(table).toContain(`<caption class="reports__sr-only" id="${id}">Agent time by task</caption>`);
+    expect(table).not.toContain("role=\"status\"");
+    expect(section).toContain('href="/projects/lookhere/agent-runs"');
+    // The staff totals row (11400 s = 3 h 10 min) is the report's own, not summed with agent time.
+    expect(staffOnly).toContain("3 h 10 min");
+    expect(staffOnly).not.toMatch(/Agent|agent/);
+  });
+
+  it("across projects it points at each project", () => {
+    const html = render(<AgentTimeSection report={billing()} scope={{ kind: "all" }} />);
+    expect(html).toContain("Agent time is per project. Open a project\u2019s report from the list above.");
+    expect(render(<ReportResult report={billing()} scope={{ kind: "all" }} />)).toContain('href="/projects/lookhere/reports"');
+  });
+
+  it("agentTimeRequest: project scope gives the instants and task, never the date-only range", () => {
+    expect(agentTimeRequest(billing(), PROJECT)).toEqual({
+      slug: "lookhere",
+      from: RANGE.start,
+      to: RANGE.end,
+      groupBy: "task",
+    });
+  });
+
+  it("agentTimeRequest: null for all scope, empty start/end, and start == end", () => {
+    const withRange = (r: Record<string, string>) => billing({ range: { ...RANGE, ...r } });
+    expect(agentTimeRequest(billing(), { kind: "all" })).toBeNull();
+    expect(agentTimeRequest(withRange({ start: "" }), PROJECT)).toBeNull();
+    expect(agentTimeRequest(withRange({ end: "" }), PROJECT)).toBeNull();
+    expect(agentTimeRequest(withRange({ end: RANGE.start }), PROJECT)).toBeNull();
+    expect(agentTimeRequest(withRange({ start: RANGE.end, end: RANGE.start }), PROJECT)).toBeNull();
+  });
+
+  it("announces a short status, never the table", () => {
+    const summary = agentSummary();
+    expect(agentTimeAnnouncement(false, { status: "loading" })).toBe("No agent runs in this range.");
+    expect(agentTimeAnnouncement(true, { status: "loading" })).toBe("Loading agent time.");
+    expect(agentTimeAnnouncement(true, { status: "ready", summary })).toBe(
+      `Agent time loaded: ${summary.rows.length} ${summary.rows.length === 1 ? "row" : "rows"}.`,
+    );
+    const err = new AgentRunRequestError(500, "server text", "server");
+    expect(agentTimeAnnouncement(true, { status: "error", error: err })).toBe("Agent time couldn\u2019t be loaded. Try again.");
+  });
+
+  it("a future range (start == end) says there are no runs and offers no retry", () => {
+    const r = billing({ range: { ...RANGE, end: RANGE.start } });
+    const html = render(<AgentTimeSection report={r} scope={PROJECT} />);
+    expect(html).toContain("No agent runs in this range.");
+    expect(html).not.toContain("Try again");
+  });
+
+  it("maps each failure to fixed copy, never the server message", () => {
+    const e = (kind: ConstructorParameters<typeof AgentRunRequestError>[2]) => new AgentRunRequestError(500, "server text", kind);
+    expect(agentTimeErrorCopy(e("forbidden")).text).toBe("Agent runs are readable by people only, not agent accounts or API-key mode.");
+    const inv = agentTimeErrorCopy(e("invalid"));
+    expect(inv.text).toBe("Agent time can\u2019t be shown for this range.");
+    expect(inv.retry).toBe(false);
+    expect(agentTimeErrorCopy(e("denied")).text).toContain("not a member");
+    expect(agentTimeErrorCopy(e("too_many_runs")).text).toContain("shorter date range");
+    for (const k of ["signed_out", "blocked"] as const) {
+      expect(agentTimeErrorCopy(e(k)).retry).toBe(false);
+      expect(agentTimeErrorCopy(e(k)).text).not.toContain("server text");
+    }
+    for (const k of ["unavailable", "network", "server"] as const) {
+      const c = agentTimeErrorCopy(e(k));
+      expect(c.retry).toBe(true);
+      expect(c.text).not.toContain("server text");
+    }
+  });
+
+  it("the CSV request is the report's own: one call, to the report route, nothing from agent runs", async () => {
+    const f = vi.fn(async () => new Response("a,b\r\n", { status: 200, headers: { "Content-Type": "text/csv" } }));
+    vi.stubGlobal("fetch", f);
+    await fetchReportCsv(PROJECT, { from: "2026-11-01", to: "2026-11-30", groupBy: "client", status: false });
+    expect(f).toHaveBeenCalledTimes(1);
+    const url = String((f.mock.calls[0] as unknown[])[0]);
+    expect(url).toMatch(/format=csv$/);
+    expect(url).not.toContain("agent-runs");
+  });
+});
+
+afterEach(() => vi.unstubAllGlobals());

@@ -82,6 +82,12 @@ describe("fetchAgentRunSummary", () => {
     expect(init.headers.Authorization).toBe("Bearer tok-1");
   });
 
+  it("groups by task when asked, and still by agent by default", async () => {
+    const f = stubFetch([200, JSON.stringify(SUMMARY)]);
+    await fetchAgentRunSummary("p", { from: "a", to: "b" }, undefined, "task");
+    expect(f.mock.calls[0][0]).toMatch(/\/agent-runs\/summary\?group_by=task&from=a&to=b$/);
+  });
+
   it("copies tokens and cost when the server sent them (billing)", async () => {
     const billed = { ...ROW, human_wait_seconds: 60, tokens: { "claude-x": { input: 10, output: 5, api_calls: 99 } }, cost: { costs: { USD: 250, EUR: 3 }, unpriced: ["m|a|b|c"] } };
     stubFetch([200, JSON.stringify({ ...SUMMARY, rows: [], totals: billed })]);

@@ -17982,3 +17982,80 @@ now exists on main but is not deployed; adopting it is 7d352d0a.
 **Consumer surface.** `plugins/spec-keeper/README.md`, in the existing section "The `speckeeper` CLI (`cli.py`,
 `api.py`; CCPLUGIN-7)". The synopsis line `speckeeper whoami | version` became `speckeeper whoami [--verify] | ping |
 version`, and a paragraph directly below it documents the `verify` fields, exit codes and caveats.
+## 2026-11-30 — feature-runner: f43c0b44 Reports "Agent time" section (per-task agent-run duration and cost), apart from staff hours
+
+**Change.** User decision 2026-11-29: timers stay for people only (H10 / TIME-5 unchanged), My time stays personal,
+and agent time appears in Reports. No server change was needed: `GET .../agent-runs/summary?group_by=task` already
+exists (`AgentRunSummaryQuery`, app/schemas.py). `ui/src/api/agentRuns.ts` `fetchAgentRunSummary` gains an optional
+`groupBy` (default `agent`, so the agent-runs page is unchanged). `ui/src/pages/ReportsPage.tsx` adds an
+`AgentTimeSection` card after the staff report, with its own request and error state. It reads the report's own
+resolved `range.start`/`range.end`, re-fetches when the report re-runs, and aborts on change. On the cross-project
+`/reports` it makes no request and points to each project's report. Rows show task, runs, wall time and active time.
+A Cost column appears only when the summary carries `cost` (billing on); unpriced usage is labelled, never 0. Errors
+map by `kind` to fixed copy. The CSV, `ReportTable` and staff totals are untouched. The section states who can read
+it. A sentence was added near the My time help text and the Reports empty state.
+
+**Tier.** The path floor is T1: `ui/**` and docs, with no route, param, field or header change. Measured **T2** by
+the implementer (consumer-facing section + docs), and accepted. Surprises: 0. Gates: reviewer, security, ui-reviewer
+(by path), test-engineer, documentation. data-reviewer and reliability-reviewer are not required: there is no
+storage/models/services path and no concurrency token in the diff.
+
+**Test.** `memcap -m 4G -t 30m npx vitest run` gave 76 files and 1405 tests passed. `npx tsc --noEmit` exited 0, and
+`npm run build` built. No server code changed, so no pytest run.
+
+**Consumer surface.**
+- `AGENTS_API.md` → "Status keywords" → the existing **Timers (H10, automatic).** block: a new bullet saying agent
+  board moves never start timers, by design, and that agent time is read from the agent-runs summary and shown under
+  Reports → "Agent time".
+- `AGENTS_API.md` → the existing **Reports (BILLING-5, people only).** Query bullet: the `agent` 422 sentence now
+  says the report is people only and points to where agent run time is shown.
+- UI: the My time intro (`MyTimePage.tsx`) and the Reports empty state.
+
+**Round 2 (fix commit after the gates on 77eebb3).** Verdicts on 77eebb3: security APPROVE; reviewer, ui-reviewer,
+test-engineer and documentation CHANGES-REQUESTED. The fixes:
+- reviewer P1 + test-engineer: the effect was untested (SSR never runs `useEffect`; mutations passing
+  `range.from/to` or dropping `group_by=task` survived). There is now a pure `agentTimeRequest(report, scope)` that the
+  effect uses exclusively. It has unit tests, and test-engineer's inline-effect test is added as
+  `ui/src/pages/AgentTimeEffect.test.tsx`. Both mutations now fail 2 tests each. The vacuous "no request" test is
+  removed.
+- reviewer P2: a future-dated report (start == end) no longer fetches into a 422 with an endless "Try again". It shows
+  "No agent runs in this range.", and the `invalid` kind has its own non-retry copy.
+- ui-reviewer:
+  - The all-projects copy now says "list above".
+  - No "H10" in user copy.
+  - The card intro is two lines that state who sees runs and that cost needs billing.
+  - The duplicate sentence in the empty state is removed, and the My time line is tightened.
+  - The dashed border now uses a stronger token.
+  - The table is named by a caption, and one persistent polite live region wraps the card.
+- documentation:
+  - The AGENTS_API.md Timers and Reports bullets now state who can read agent time and that runs are counted by start
+    time.
+  - README.md → the existing Reports bullet and My time bullet each gained the H10 / where-agent-time-is note.
+
+**Tier, re-profiled.** The paths floor is still T1, and the fix implementer measured T1. It is raised to **T3** by
+the escalator: a gate returned CHANGES-REQUESTED on a branch with executing code. Every gate is re-run on the fix
+head: reviewer, security, ui-reviewer, test-engineer, documentation, data-reviewer and reliability-reviewer.
+
+**Test (fix head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1409 tests passed. `npx tsc --noEmit`
+exited 0, and `npm run build` built.
+
+**Round 3 (fix commit after the gates on aa81eff).** Verdicts on aa81eff:
+- APPROVE: reviewer, security, test-engineer, documentation, data-reviewer and reliability-reviewer.
+- CHANGES-REQUESTED: ui-reviewer.
+
+Fixes:
+- ui-reviewer blocker: the polite live region wrapped the whole table, so screen readers would read every row. It is
+  now one sr-only `<p role="status">` holding a short string from `agentTimeAnnouncement()`, with the table, error and
+  button outside it. A test fails if anything but text sits inside the region.
+- ui-reviewer copy: `invalid` now reads "Agent time can't be shown for this range.", and the visibility line is
+  "Visible to every project member, not agent accounts."
+- security P2: the AGENTS_API.md Timers (H10) bullet, the Reports Query bullet and the README Reports bullet now name
+  the global `spec-admins` exception. Such a person reads the summary without a membership, never with cost.
+- reliability P3-a: `signed_out` and `blocked` get fixed copy with no "Try again".
+- Not taken: reliability P3-b, the "No agent runs" copy when the guard skips the request. With start >= end the range
+  lies wholly in the future, so the statement holds.
+
+**Tier.** Still T3 by escalator (paths floor T1). All seven gates are re-run on the round-3 head.
+
+**Test (round-3 head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1410 tests passed. `npx tsc
+--noEmit` exited 0, and `npm run build` built.

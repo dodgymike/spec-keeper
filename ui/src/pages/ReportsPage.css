@@ -411,3 +411,14 @@
     min-width: 0;
   }
 }
+
+/* Agent time: a card of its own, visibly apart from the staff table above it. */
+.reports__agent {
+  margin-top: var(--space-4);
+  border-style: dashed;
+  border-color: var(--color-border-strong);
+}
+
+.reports__agent > * + * {
+  margin-top: var(--space-2);
+}
