@@ -18059,6 +18059,7 @@ Fixes:
 
 **Test (round-3 head).** `memcap -m 4G -t 30m npx vitest run` gave 77 files and 1410 tests passed. `npx tsc
 --noEmit` exited 0, and `npm run build` built.
+
 ## 2026-11-30 — CCPLUGIN-63 (63e40b83-03cb-4839-83b7-3205c37a9e30): `enrol --credentials-file` / `--pin-origin` (re-applied on 0c2abb5)
 
 **Re-apply.** The integrator refused `agent/ccplugin-63-pin-origin` @ 269e56c: test-engineer approved before the fix
@@ -18068,8 +18069,8 @@ commit squashing bf34ffa (feature), dd428de (gate tests, README lines) and ea084
 data-reviewer P1: the pin pushed the approvals file past its 64 KiB cap and wiped it). The only conflicts were the
 usage lines in `cli.py`'s docstring and the README synopsis block, resolved by keeping main's lines (import, export,
 `whoami [--verify] | ping`) and widening the `enrol` line with the two new flags. `enrol.py` and
-`tests/plugin/test_enrol.py` are byte-identical to 269e56c. Plugin version not bumped. All six gates re-run on the new
-head; verdicts with shas are in a note on 63e40b83.
+`tests/plugin/test_enrol.py` are byte-identical to 269e56c. Plugin version not bumped. All six gates are run on the new
+head; their verdicts, each with the sha it covers, are recorded in a note on 63e40b83 (not here).
 
 **What (unchanged from the 2026-11-29 entry).** `--credentials-file ABSPATH` writes a per-repo credentials file
 (refuses a relative path, the approved-origins file, the token cache and a path inside the project tree) and prints
@@ -18101,3 +18102,13 @@ instead; ..."; under the existing "Approved API origins" record-pin sub-bullet, 
 write a record's `client_id` for you, only after you type `pin` at the terminal"; inside the existing `enrol` bullet,
 the "Per-repo credentials (CCPLUGIN-63)" paragraph and the new exit-2 refusals; and the synopsis line in the existing
 "The `speckeeper` CLI" usage block.
+
+**Gate round 1 (fbda7b0) and fix round.** reviewer, security, data-reviewer, reliability-reviewer and test-engineer
+APPROVED fbda7b0; documentation CHANGES-REQUESTED: the README did not state the b520f811 durability caveat. The fix
+commit adds it to the "Per-repo credentials (CCPLUGIN-63)" paragraph, notes that an interrupted pin can report
+`failed` after the pin was written (reliability R2), corrects the `enrol` subparser help (documentation, non-blocking)
+and fixes this entry's heading spacing and wording (reviewer P2s). No behaviour change. Every gate is re-run on the fix
+head. Non-blocking P2/P3s (security P2-a case-insensitive paths, P2-c check-then-use; reliability R1 link-return window;
+data-reviewer docstring wording and region re-add; test-engineer EOF/lock/tty-close mutants) are filed as
+c4013ad6-aa6a-4ea4-ab7d-1ae9ca3dd896 (P3, S2), and security P2-b is a note on 499524ec.
+Fix-head test: same command → `2756 passed, 2 skipped, 45 warnings in 236.22s`.

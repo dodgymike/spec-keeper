@@ -322,7 +322,7 @@ def _parser() -> argparse.ArgumentParser:
     rl.add_argument("--if-match")
     b = sub.add_parser("block"); b.add_argument("task"); b.add_argument("--note-file", required=True)
     n = sub.add_parser("note"); n.add_argument("task"); n.add_argument("--body-file", required=True)
-    en = sub.add_parser("enrol", help="redeem an agent enrollment token into the default credentials file")
+    en = sub.add_parser("enrol", help="redeem an agent enrollment token into the default (or --credentials-file) credentials file")
     en.add_argument("invite", help="a file (or - for stdin) holding the enrollment URL or token; a URL is accepted "
                                    "but leaks the token to ps and shell history")
     en.add_argument("--allow-admin", action="store_true", help="accept a token that grants the admin role")

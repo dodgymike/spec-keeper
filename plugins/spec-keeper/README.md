@@ -723,9 +723,9 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   terminal is exit 2 before any request), checks the approved-origins file is private and valid JSON before any
   request, and ONLY after the credentials file is safely saved shows you the origin, region, client id and file and
   asks you to type `pin` (300 s; anything else, EOF or a timeout declines). Confirmed, it adds the client id to that
-  origin's record under a lock and writes atomically 0600; `pin_origin.status` is `pinned`, `already_pinned`,
+  origin's record under a lock and writes atomically 0600 (the directory fsync after the rename is best-effort: a refused fsync is not reported, so `pinned` may not survive a crash until b520f811 lands); `pin_origin.status` is `pinned`, `already_pinned`,
   `declined` or `failed`. A pin that is not in place is NOT an enrolment failure (exit 0, the credentials are saved):
-  `add_by_hand` is the entry to add to the file yourself. The terminal prompt is a deliberate-act check, not a
+  `add_by_hand` is the entry to add to the file yourself (after an interrupt, `failed` can mean the pin was already written; adding `add_by_hand` again is harmless). The terminal prompt is a deliberate-act check, not a
   boundary against a process that fakes a pty: run `--pin-origin` yourself, never have a model run it. The credential
   guard and `recovery_file` refusal only know the DEFAULT credentials directory, so an alternate file is not guarded
   until the session is restarted with the variable set.
