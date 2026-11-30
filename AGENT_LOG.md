@@ -17218,3 +17218,22 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Tests.** New `tests/test_task_uuid_resolution.py` runs on both backends. It covers the good and bad spellings, PATCH with If-Match (200 and 412) and a note POST by a non-canonical id. A Postgres-only test checks `canonical_uuid` against `CAST(:s AS uuid)` for 26 strings.
 
 **Consumer surface.** `AGENTS_API.md`, existing section "## The workflow → API mapping", under the line "`{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.". The added text begins: "The `public_id` may be spelled any way PostgreSQL's `uuid` type accepts, with the same result on both backends (6c9fbe42) ...".
+## 2026-11-30 — 6c9fbe42 fix round: DynamoDB `_get_task_base` rejects non-task items (feature-runner)
+data-reviewer returned CHANGES-REQUESTED on f3dea69 with a P1. On DynamoDB, the verbatim fallback GetItem had no type check, so an id like `<pubid>%23NOTE%23...` (or REL, RELIN, COMMIT) returned a child item as the task. That gave a 500 where Postgres gives a 404. reviewer and security rated it P2. The orchestrator directed the fix.
+
+**Fix (T3).**
+- The fallback that uses the id as given is skipped when the id contains `#`, and its result must have `type == "task"`.
+- The key-lookup read and the canonical read reject any item whose `type` is present and is not `task`. A missing `type` is still accepted on those two paths, because their keys are derived and contain no `#`.
+- The branch was rebased onto main 5e8485e first. That main change was log-only.
+
+**Test.** `test_child_item_sk_is_not_a_task` runs on both backends. On DynamoDB it uses real NOTE, REL, RELIN and COMMIT child keys and first asserts that each child item exists. GET, PATCH, DELETE and a note POST all return 404, and the task and its note are unchanged afterwards. Before the fix this test failed on DynamoDB with `KeyError: 'public_id'`.
+
+**Consumer surface.** `AGENTS_API.md`, the same "## The workflow → API mapping" paragraph.
+- It is now scoped to "the routes in this table".
+- It adds "an id containing `#` (`%23`)" to the 404 examples.
+- It says responses carry the task's stored `public_id`, which answers the documentation nit about legacy ids.
+- It notes that a client (portal) caller must send the canonical form.
+
+data-reviewer also asked, as a P2, for the timer route to be scoped out. `POST /tasks/{task_id}/timer` resolves the id through `get_task` (`app/blueprints/timers.py:154`), so it appears to accept the same spellings. Rather than claim either way, the doc now speaks only for the table's routes.
+
+**Follow-ups filed (spec-keeper).** 94c50121 P1 S1, Postgres NUL-byte 500. 9a96a487 P2 S2, count legacy ids and drop the fallback. 1be3441d P2 S2, dead `get_task_or_404`. 5c5ab652 P3 backlog, ids over 1024 bytes give a 503. 2f2ce169 P2 S2, test gaps.

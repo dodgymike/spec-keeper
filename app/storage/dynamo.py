@@ -3186,20 +3186,34 @@ class DynamoBackend:
             IndexName=K.GSI3,
             KeyConditionExpression=Key("GSI3PK").eq(K.gsi3_key_pk(slug, ident)),
         )
+        # A task item always carries type="task" (every create path writes it); a
+        # missing type is tolerated on the key-derived paths below (GSI3 / the
+        # canonical uuid, which contains no '#') but NOT on the verbatim path.
+        def _is_task(item, strict=False):
+            t = item.get("type")
+            return t == "task" or (t is None and not strict)
+
         if rows:
             pubid = rows[0]["SK"].split("#", 1)[1]
             base = self._get(K.pk(slug), K.task_sk(pubid), consistent=consistent)
-            if base is not None:
+            if base is not None and _is_task(base):
                 return base
         # Postgres casts ident to uuid, so any spelling its uuid_in accepts names
         # the task; try the canonical form first, then the verbatim ident (LEGACY
-        # items imported with a non-canonical public_id stay reachable).
+        # items imported with a non-canonical public_id stay reachable). The
+        # verbatim read is skipped when ident contains '#' (a request-supplied
+        # ``<pubid>%23NOTE%23...`` would otherwise read a CHILD item's SK) and its
+        # result must be a task item.
         canon = K.canonical_uuid(ident)
         base = None
         if canon is not None:
             base = self._get(K.pk(slug), K.task_sk(canon), consistent=consistent)
-        if base is None and canon != ident:
+            if base is not None and not _is_task(base):
+                base = None
+        if base is None and canon != ident and "#" not in ident:
             base = self._get(K.pk(slug), K.task_sk(ident), consistent=consistent)
+            if base is not None and not _is_task(base, strict=True):
+                base = None
         if base is None:
             raise NotFound(f"Task '{ident}' not found.")
         return base
