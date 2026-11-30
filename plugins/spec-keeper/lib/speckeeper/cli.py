@@ -340,6 +340,8 @@ def _parser() -> argparse.ArgumentParser:
     lr = lk.add_parser("renew"); lr.add_argument("resource"); lr.add_argument("--fence", type=int, required=True)
     lr.add_argument("--ttl", type=int)
     lx = lk.add_parser("release"); lx.add_argument("resource"); lx.add_argument("--fence", type=int, required=True)
+    from speckeeper import cmd_task_create  # ``task create`` (CCPLUGIN-80), in the shared ``task`` group (cmd_task.py)
+    cmd_task_create.register(sub)
     return p
 
 
@@ -516,6 +518,8 @@ def run(argv: list[str]) -> int:
             return _with_intent("claimed", t, "started", cfg.project, agent,
                                 {"lease_expires_at": lease if isinstance(lease, str) and len(lease) <= 64 else None},
                                 {"idempotency_key": key})
+        if args.verb == "task":  # a cmd_task_*.py verb (cmd_task.py)
+            return args.task_run(args, cfg, c)
         task = args.task
         if args.verb == "renew":
             _emit({"renewed": _task_view(c.renew(task, agent, args.lease_ttl))})
