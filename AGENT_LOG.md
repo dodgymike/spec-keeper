@@ -18145,3 +18145,81 @@ head. Non-blocking P2/P3s (security P2-a case-insensitive paths, P2-c check-then
 data-reviewer docstring wording and region re-add; test-engineer EOF/lock/tty-close mutants) are filed as
 c4013ad6-aa6a-4ea4-ab7d-1ae9ca3dd896 (P3, S2), and security P2-b is a note on 499524ec.
 Fix-head test: same command → `2756 passed, 2 skipped, 45 warnings in 236.22s`.
+## 2026-11-30 — deploy-coordinator: production wave 36 — `main` @ `19d6ab0` → API Lambda (task-id spellings, numeric If-Match) + SPA Agent time
+
+**Authorisation.** The operator ("deploy once the queue is merged"), relayed by the orchestrator once the server queue
+was merged (only CCPLUGIN-63 remains, plugin-only, not deployed). Pinned to `19d6ab0afeafa94c79f90567e0a7fc475433bbe1`,
+built from the detached worktree `/mnt/sdb4/claude-tmp/deploy-w36-19d6ab0`. Scope: `-target=aws_lambda_function.app`.
+The reaper and `aws_cognito_user_group.agents` stay excluded. No reconcile or backfill script was run, and Cloudflare
+and Cognito users were not touched.
+
+**What shipped (`efd60e2..19d6ab0`).** 6c9fbe42: both adapters resolve every task-id spelling Postgres's `uuid_in`
+accepts (upper case, braces, unhyphenated), and DynamoDB `_get_task_base` rejects non-task child items. 90b23525: task
+If-Match compares the version numerically (`v03` == `v3`), claim-by-id included. SPA f43c0b44: the Reports "Agent
+time" card and a sentence on My time. CCPLUGIN-64 is plugin-only and not deployed.
+
+**Pre-checks.** The only server paths changed are `app/sprint_policy.py` and `app/storage/{keys,errors,dynamo,postgres}.py`.
+`app/models.py`, `migrations/`, `infra/`, the requirements files and `scripts/build_lambda.sh` are unchanged, so there
+is no migration step. `GET /locks` was empty before acquiring. Wave 35 completed cleanly, so there were no failed-wave
+notes to read.
+
+**Pre-state.** API `Q5OEL+bdCTLupAhU/z+z8sMr4t18K0eQZJWY6WA/X5c=` (wave 35, modified 2026-11-30 01:46:15Z). SPA
+`index-9k3VqXVM.js` + `index-63Xb-OOw.css`. OpenAPI 112 paths.
+
+**Build.** `scripts/build_lambda.sh` (under `memcap`) gave `2TCK7xIvhfzv195Y3KrnbzaAlqJOTqnGj5j9LpD8Zs0=`
+(32,779,361 bytes). A second build into a separate `BUILD_DIR` was byte-identical (`cmp`). The zip's `app/` is identical
+to the pinned tree, and the only `plugins/` entry is `redact.py`.
+
+**Terraform.** Every plan passed `-var lambda_zip_path=<worktree>/build/lambda.zip`.
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 2 to change, 0 to destroy`. That is the app `source_code_hash`
+  (`Q5OEL+bd…` → `2TCK7xIv…`, plus the cosmetic `filename` and `last_modified`, with no environment change) and the
+  standing exclusions (reaper `DISABLED -> ENABLED`, `agents` create). Nothing beyond it.
+- **Targeted plan** `0 to add, 1 to change, 0 to destroy`, saved with `-out` outside the repo and applied from that file
+  (04:47:46Z–04:48:26Z): `Apply complete! Resources: 0 added, 1 changed, 0 destroyed.` The plan file was deleted.
+- **Hash reconcile:** the API read back as `2TCK7xIv…`, 32,779,361 bytes, `Active`/`Successful` (modified 04:48:19Z),
+  which equals the local zip, so no `update-function-code` was needed. No other Lambda's source changed.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. Everything in this wave is clean.
+
+**SPA.** `.env.production` copied from the main checkout, `npm ci`, vitest **1410/1410** (77 files), `npm run build`:
+`index-tcIpg-55.js` md5 `e3cb500b…` (657,784 bytes), `index-D21rvgwD.css` md5 `4c1d592e…` (139,380 bytes), `index.html`
+md5 `322a492c…`. Against live, the only `index.html` change is the two asset references. The bundle's external origins
+are the same as wave 35's (API, `cognito-idp`, Turnstile), so CSP and CORS need no change. Uploaded to
+`spec-server-dev-ui-6yj1xt`, assets first (`public,max-age=31536000,immutable`), then `index.html`
+(`public,max-age=0,must-revalidate`), with content types matching the existing objects. No deletes. CloudFront
+`E6FJO53ANOBX0` invalidation `I867F2C8QZI6F7DJD436DB7Y6Q` (`/`, `/index.html`) **Completed**. `/`, `/login`,
+`/projects/spec-server/reports`, `/projects/x/agent-runs` and `/boards/x` all return 200 serving `index-tcIpg-55.js`.
+The served JS is byte-identical to the build, and the CSS returns 200.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`).** `/readyz` **200**. `/openapi.json` **200**, valid JSON,
+**112** paths (unchanged). `/api/v1/projects` with no token **401**, with an agent token **200**. No 5xx.
+
+**Wave checks (agent token, `deploy-coordinator`).**
+- `GET .../tasks/<uuid>` returns **200** lower-case, **200** upper-case and **200** upper-case in braces, all resolving to
+  the same task.
+- `GET .../tasks/<uuid>%23NOTE%23ts%23uid` returns **404** ("Task '…#NOTE#ts#uid' not found."), and the `%23REL%23`
+  child spelling also returns **404**.
+- The SPA route `/projects/spec-server/reports` returns **200** with the new bundle. The API
+  `GET /api/v1/projects/spec-server/reports` returns **404** "Project 'spec-server' not found" to this agent token. That
+  is by design: `app/blueprints/reports.py` makes both report routes human-only (`spec-humans`), and an agent gets the
+  missing-project 404. That file is unchanged in this wave. A human-token 200 was not exercised, because no human
+  credential is available to this role.
+
+**CloudWatch** since the apply: **0** `[ERROR]`, `Traceback` and `Task timed out` lines on the API Lambda. The only
+ALARMs in the account are the unrelated `birdup-*` ones.
+
+**Rollback, if needed.** `update-function-code` with a wave 35 build (`Q5OEL+bd…`, i.e. `main` @ `efd60e2`). No data
+shape changed. For the SPA, re-upload `index.html` referencing `index-9k3VqXVM.js` + `index-63Xb-OOw.css` (both still
+in the bucket) and invalidate `/`, `/index.html`.
+
+**Data.** No production data was written. The only mutations were the targeted apply, the three S3 PUTs, the
+invalidation and the lease calls. The copied `backend.hcl`/`terraform.tfvars`, `.terraform/`, `ui/.env.production`, the
+plan file and the plan/apply logs (all containing the account id) were deleted after use.
+
+**Lease.** `deploy:prod` **fence 60**. Acquired at 04:44:43Z with TTL 1800, heartbeat under `setsid` with a hard
+`timeout`. Released after this record.
+
+**Credential deviation (as in previous waves).** There is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open.** Nothing new from this wave. The wave 29–35 items are unchanged.
