@@ -328,10 +328,18 @@ class AgentRunSummary(MethodView):
     @blp.response(200, AgentRunSummaryOut)
     @blp.alt_response(403, description="An agent, or shared API_KEYS mode.")
     @blp.alt_response(404, description="Project not found (or not a member).")
-    @blp.alt_response(422, description="code=too_many_runs: the range holds over 5,000 runs, "
-                                       "or the body would pass the response cap. Narrow from/to.")
+    @blp.alt_response(422, description="code=too_many_runs: the range (and task) holds over "
+                                       "5,000 runs, whatever the agent/model filters or a known "
+                                       "epic (an unknown epic is an empty 200), or the body would "
+                                       "pass the response cap. Narrow from/to.")
     def get(self, args, slug):
         """Aggregate the runs that started in ``[from, to)`` by ``group_by``.
+
+        Optional filters, as on the list: ``task`` (full public_id), ``epic``
+        (the task's epic NOW), ``agent`` (agent_label), ``model``. A filtered
+        run counts whole (a ``model`` filter keeps its other models' tokens).
+        Only ``from``/``to`` and ``task`` narrow the 5,000-run bound;
+        ``runs_read`` counts the runs read before the other filters.
 
         Each row: runs, wall/active seconds, DISTINCT human prompts (H-P2: one
         prompt shared by parallel runs counts once), marked corrections,
@@ -345,8 +353,10 @@ class AgentRunSummary(MethodView):
 
 @_bounded_read
 def _summary(args, slug):
+    flt = TM.RunFilter(task=args.get("task"), epic=args.get("epic"),
+                       agent=args.get("agent"), model=args.get("model"))
     body = TM.summarise(current_app.storage, slug, group_by=args["group_by"],
-                        start=args.get("start"), end=args.get("end"), book=_book())
+                        start=args.get("start"), end=args.get("end"), book=_book(), f=flt)
     dumped = _SUMMARY_OUT.dump(body)
     # Encoded ONCE: the bytes measured are the bytes sent (performance gate).
     data = (current_app.json.dumps(dumped, separators=(",", ":")) + "\n").encode("utf-8")

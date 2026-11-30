@@ -3883,7 +3883,8 @@ class _RunRangeQuery(Schema):
             raise ValidationError("'from' must be before 'to'.", "from")
 
 
-class AgentRunQuery(_RunRangeQuery):
+class _RunFilterQuery(_RunRangeQuery):
+    """The run filters the list and the summary share (ff17a4e8)."""
     task = fields.Str(validate=_canonical_uuid, metadata={
         "description": "Only the runs bound to this task (its FULL public_id)."})
     epic = fields.Str(validate=validate.Regexp(r"\A[^\x00-\x1f\x7f]{1,200}\Z",
@@ -3893,6 +3894,9 @@ class AgentRunQuery(_RunRangeQuery):
     agent = fields.Str(validate=_RUN_SLUG, metadata={"description": "Only this agent_label."})
     model = fields.Str(validate=_RUN_MODEL, metadata={
         "description": "Only runs that used this model id."})
+
+
+class AgentRunQuery(_RunFilterQuery):
     limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
     # telemetry.MAX_RUNS_READ: a deeper offset could only ever be the 422.
     offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=_TM_MAX_RUNS), metadata={
@@ -3900,7 +3904,7 @@ class AgentRunQuery(_RunRangeQuery):
                        "narrow from/to for older ones."})
 
 
-class AgentRunSummaryQuery(_RunRangeQuery):
+class AgentRunSummaryQuery(_RunFilterQuery):
     group_by = fields.Str(required=True, validate=validate.OneOf(
         ["task", "epic", "agent", "model", "day"]), metadata={
         "description": "task | epic (the task's epic now) | agent (agent_label) | model | "

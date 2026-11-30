@@ -317,25 +317,49 @@ def _keys(group_by: str, run: dict, epics: dict) -> list:
     return [(m, cs) for m, cs in sorted(by_model.items())] or [(None, [])]
 
 
-def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=None) -> dict:
+def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=None,
+              f: RunFilter | None = None) -> dict:
     """The summary body (``AgentRunSummaryOut``). Reads the range newest first
     with the summary projection, at most ``MAX_RUNS_READ`` runs (else 422),
-    then one task -> epic map for ``group_by=epic``. Human prompts are DISTINCT
-    prompt ids per row, so parallel runs never multiply one prompt. With
-    ``group_by=model`` a run counts in every model row it used (its durations
-    in each), so model rows do not add up to the totals; every other grouping
-    partitions the runs. ``totals`` count each run once."""
+    then one task -> epic map for ``group_by=epic`` or an epic filter. Human
+    prompts are DISTINCT prompt ids per row, so parallel runs never multiply
+    one prompt. With ``group_by=model`` a run counts in every model row it used
+    (its durations in each), so model rows do not add up to the totals; every
+    other grouping partitions the runs. ``totals`` count each run once.
+
+    ``f`` (ff17a4e8) narrows the runs exactly as the list does (``RunFilter``,
+    ``_accepts``): ``task`` at the index, so it also narrows the bound;
+    ``agent``/``model``/``epic`` after the read, so the bound still counts
+    every run in the range (never partial: over it is the 422, filtered or
+    not). A chosen run counts whole: a ``model`` filter selects runs, it does
+    not drop a run's other models. An unknown ``epic`` is an empty summary
+    before any run is read, so never the 422 (as on the list).
+    ``runs_read`` is the runs read, before those three filters."""
+    f = f or RunFilter()
+    from .storage.errors import NotFound
     runs: list = []
     # ``precount``: an over-bound range is refused from the index alone, before
     # any run is read (performance gate); ``max_rows`` keeps the read exact.
-    for rows in storage.iter_agent_runs(slug, start=start, end=end, chunk=SUMMARY_CHUNK,
-                                        omit=AR.SUMMARY_OMIT, max_rows=MAX_RUNS_READ,
-                                        precount=True):
+    stream = storage.iter_agent_runs(slug, task_id=f.task, start=start, end=end,
+                                     chunk=SUMMARY_CHUNK, omit=AR.SUMMARY_OMIT,
+                                     max_rows=MAX_RUNS_READ,
+                                     precount=True)  # resolves the project
+    if f.epic is not None:
+        AR.check_deadline()
+        try:
+            storage.get_epic(slug, f.epic, consistent=True)  # parity: Postgres always is
+        except NotFound:
+            stream = ()
+    for rows in stream:
         runs.extend(rows)
         if len(runs) > MAX_RUNS_READ:  # belt and braces: the adapter already refused
             raise _too_many()
+    need_epics = group_by == GROUP_EPIC or f.epic is not None
     epics = (storage.agent_run_task_epics(slug, [r["task_id"] for r in runs], check_project=False)
-             if group_by == GROUP_EPIC else {})
+             if need_epics else {})
+    read = len(runs)
+    if f.agent is not None or f.model is not None or f.epic is not None:
+        runs = [r for r in runs if _accepts(f, r, epics)]
     groups: dict = {}
     totals = _Acc()
     for run in runs:
@@ -349,7 +373,7 @@ def summarise(storage, slug: str, *, group_by: str, start=None, end=None, book=N
     priced = book is not None
     order = sorted(groups, key=lambda k: (k is None, k or ""))
     return {
-        "group_by": group_by, "start": start, "end": end, "runs_read": len(runs),
+        "group_by": group_by, "start": start, "end": end, "runs_read": read,
         "rows": [{"key": k, **groups[k].out(priced=priced)} for k in order],
         "totals": totals.out(priced=priced),
     }
