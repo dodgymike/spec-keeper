@@ -17830,3 +17830,94 @@ aws-infra's validate and plan, and no app code or test changed.
 - a231c570: `lock_alarms.tf` fmt drift.
 - c90520b0: AGENTS_API.md recipe to get a token into a shell variable without printing it or putting it in argv.
 
+
+## 2026-11-30 — deploy-coordinator: production wave 35 — `main` @ `efd60e2` → API Lambda + SPA agent-runs + folders alarm threshold
+
+**Authorisation.** The operator ("deploy once the queue is merged"), relayed by the orchestrator once the integrator
+had finished the queue. Pinned to `efd60e2232fc4a59b565f74803e21f5264befb78`, built from the detached worktree
+`/mnt/sdb4/claude-tmp/deploy-w35-efd60e2`. Scope: `-target=aws_cloudwatch_metric_alarm.etag_412_share
+-target=aws_cloudwatch_log_metric_filter.etag -target=aws_lambda_function.app`. The reaper and
+`aws_cognito_user_group.agents` stay excluded. No reconcile or backfill script was run, and Cloudflare and Cognito users
+were not touched.
+
+**What shipped (`d6748e9..efd60e2`).** bfe9b038 `GET /projects/{slug}/members/me`; b06e26b7 `GET /sprints?state=` comma
+list; d0aacd6f PATCH a task's tags (tags stored and read back sorted); ff17a4e8 agent-runs summary filters; CCPLUGIN-61
+import/diff warnings; 01e16826 timers accept weak ETags; a26affcb deletes `helpers.check_if_match`. SPA 356fd89c, the
+`/projects/:slug/agent-runs` page. 9b8b8f02: the folders 412-share alarm is now a strict `> 0.5`. Plugin, docs and
+agent-definition changes are not deployed.
+
+**Pre-checks.** `migrations/` and the requirements files are unchanged. The only `app/models.py` change is
+`order_by="Tag.key"` on the `Task.tags` relationship, which is a read ordering with no DDL and no DynamoDB data shape
+change, so there is no migration step. `GET /locks` was empty before acquiring. Wave 34 completed cleanly, so there were
+no failed-wave notes to read.
+
+**Pre-state.** API `nSL10Mo4L52WWBvGeaDlI/K4XFOqrdtWTtb2BX0R2H8=` (wave 34, modified 2026-11-29 21:45:22Z). SPA
+`index-CqljLG4_.js` + `index-BhXcQRw7.css`. OpenAPI 111 paths.
+
+**Build.** `scripts/build_lambda.sh` (under `memcap`) gave `Q5OEL+bdCTLupAhU/z+z8sMr4t18K0eQZJWY6WA/X5c=`
+(32,777,980 bytes). A second build into a separate `BUILD_DIR` was byte-identical (`cmp`). The zip's `app/` is identical
+to the pinned tree, and the only `plugins/` entry is `redact.py`.
+
+**Terraform.** `terraform.tfvars` points `lambda_zip_path` at the main checkout, so every plan passed
+`-var lambda_zip_path=<worktree>/build/lambda.zip`.
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 3 to change, 0 to destroy`. That is
+  `etag_412_share["project_folders"]` (`GreaterThanOrEqualToThreshold` 0.75 → `GreaterThanThreshold` 0.5, plus the
+  description text), the app `source_code_hash` (`nSL10Mo4…` → `Q5OEL+bd…`, plus the cosmetic `filename`, with no
+  environment change), and the standing exclusions (reaper `DISABLED -> ENABLED`, `agents` create). Nothing beyond it.
+- **Targeted plan** `0 to add, 2 to change, 0 to destroy`. The `etag` metric filters plan as no change. It was saved with
+  `-out` outside the repo and applied from that file (01:45:40Z–01:46:22Z):
+  `Apply complete! Resources: 0 added, 2 changed, 0 destroyed.` The plan file was deleted.
+- **Hash reconcile:** the API read back as `Q5OEL+bd…`, 32,777,980 bytes, `Active`/`Successful` (modified 01:46:15Z),
+  which equals the local zip, so no `update-function-code` was needed. No other Lambda's source changed.
+- **Alarms:** `spec-server-dev-etag-412-project-folders` is `GreaterThanThreshold` 0.5 and
+  `spec-server-dev-etag-412-task-mutations` is still `GreaterThanOrEqualToThreshold` 0.75. Both are `OK` with actions
+  enabled.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. Everything in this wave is clean.
+
+**SPA.** `.env.production` copied from the main checkout, `npm ci`, vitest **1396/1396** (76 files), `npm run build`:
+`index-9k3VqXVM.js` md5 `ba23eccf…` (651,781 bytes), `index-63Xb-OOw.css` md5 `cea16e8a…` (139,232 bytes), `index.html`
+md5 `eaab116b…`. Against live, the only `index.html` change is the two asset references. The bundle's external origins
+are the API, `cognito-idp` and Turnstile, the same as before, so CSP and CORS need no change. Uploaded to
+`spec-server-dev-ui-6yj1xt`, assets first (`public,max-age=31536000,immutable`), then `index.html`
+(`public,max-age=0,must-revalidate`), with content types matching the existing objects. No deletes. CloudFront
+`E6FJO53ANOBX0` invalidation `I3Z5J6GK6HT4KZJ43CL8YAWYYC` (`/`, `/index.html`) **Completed**. `/`, `/login`,
+`/projects/x/agent-runs`, `/projects/spec-server/agent-runs`, `/boards/x` and `/projects/x/milestones` all return 200
+serving `index-9k3VqXVM.js`. The served JS is byte-identical to the build, and the CSS returns 200.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`).** `/readyz` **200**. `/openapi.json` **200**, valid JSON,
+**112** paths (was 111). `/api/v1/projects` with no token **401**, with an agent token **200**. No 5xx.
+
+**New-route checks (agent token, `deploy-coordinator`).**
+- `GET /api/v1/projects/spec-server/members/me` returns **200**, not the 404 the brief expected. That is correct: this
+  agent has a `writer` membership row (created 2026-07-22), and the body shows `role: writer`, `effective_permissions:
+  [read, write]` and `global_admin: false`. The 404 applies only to a caller with no row. With no token it returns
+  **401**. The route is in `/openapi.json` with `get`.
+- `GET .../sprints?state=active,closing&kind=iteration` returns **200** (1 sprint, `active`).
+- `GET .../tasks?limit=2` returns **200**, with tags in key order.
+- `GET .../agent-runs/summary` returns **403** with the intended "Agent-run reads are for people on the project"
+  message. This is by design, not a regression.
+- CORS: `members/me` with `Origin: https://spec.elasticninja.com` returns `access-control-allow-origin` for that origin,
+  `vary: origin`, and `access-control-expose-headers: etag,link,x-has-more,x-total-count`.
+
+**CloudWatch** over the 15 minutes after the apply: **0** `[ERROR]`, `Traceback` and `Task timed out` lines on the API
+Lambda. The API Gateway access log shows 200/201/204, plus the smoke 401s and the by-design 403s. There is one **405**
+for `GET .../members/me` at 01:41:45Z. That was before the apply, against the wave 34 Lambda, which had no `GET` on that
+path. The only ALARMs in the account are the unrelated `birdup-*` ones.
+
+**Rollback, if needed.** `update-function-code` with a wave 34 build (`nSL10Mo4…`, i.e. `main` @ `d6748e9`). No data
+shape changed. For the SPA, re-upload `index.html` referencing `index-CqljLG4_.js` + `index-BhXcQRw7.css` (both still
+in the bucket) and invalidate `/`, `/index.html`. To revert the alarm, use a targeted apply of `etag_412_share` from
+`d6748e9`.
+
+**Data.** No production data was written. The only mutations were the targeted apply, the three S3 PUTs, the
+invalidation and the lease calls. The copied `backend.hcl`/`terraform.tfvars`, `.terraform/`, `ui/.env.production`, the
+plan file and the plan/apply logs (all containing the account id) were deleted after use.
+
+**Lease.** `deploy:prod` **fence 59**. Acquired at 01:41:27Z with TTL 1800, heartbeat under `setsid` with a hard
+`timeout`. Released after this record.
+
+**Credential deviation (as in previous waves).** There is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open.** Nothing new from this wave. The wave 29–34 items are unchanged.
