@@ -101,6 +101,7 @@ from . import audit as AU
 from . import client_billing as CBL
 from . import model_prices as MP
 from . import clients as CL
+from . import keys as K
 from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
@@ -582,16 +583,12 @@ class PostgresBackend:
 
         task = _select(Task.key == ident)
         if task is None:
-            # Only try the public_id lookup for a well-formed UUID; the column is
-            # UUID-typed, so a non-UUID ident (e.g. a bogus human key) would raise a
-            # DataError on the cast. Skipping it makes an unknown ident 404 cleanly,
-            # matching the DynamoDB adapter's _get_task_base (backend parity).
-            try:
-                _uuid.UUID(str(ident))
-            except (ValueError, AttributeError, TypeError):
-                pass
-            else:
-                task = _select(Task.public_id == ident)
+            # public_id is UUID-typed, so only a string Postgres's uuid_in accepts may
+            # reach the cast (else DataError -> 500). K.canonical_uuid implements that
+            # exact grammar and is shared with the DynamoDB adapter (backend parity).
+            canon = K.canonical_uuid(ident)
+            if canon is not None:
+                task = _select(Task.public_id == canon)
         if task is None:
             raise NotFound(f"Task '{ident}' not found.")
         return task
