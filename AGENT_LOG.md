@@ -17585,3 +17585,40 @@ and is 412." Also extended the existing `If-Match` paragraph's weak-ETag sentenc
 **Follow-ups (P2, non-blocking, from data-reviewer/security/reliability).** Timers' grammar is looser
 than `parsed_version_from_request` (accepts `W/v3`, `vv3`, no 2**31-1 cap; fails safe, storage compares
 ints); tasks compare If-Match as a string so `"v03"` 412s while timers/folders/milestones/sprints int-compare.
+## 2026-11-29 — feature-runner: 286847ee fsutil.atomic_write fsyncs the parent directory after os.replace
+
+**Change** (commit dcad835). `fsutil.atomic_write(path, data, mode=0o600, *, sync_dir=True)` fsyncs the parent
+directory after `os.replace`, outside the BaseException cleanup: an OSError there is swallowed, the dir fd is always
+closed, nothing is unlinked, and mode handling is unchanged. The transcript shard loop and `Spool.put` pass
+`sync_dir=False` and keep their own batch `_fsync_dir` after the renames, so the hot paths do not pay one directory
+fsync per file. Nine `atomic_write` monkeypatch wrappers in tests (8 in `test_transcript.py`, 1 in
+`test_metrics_hooks.py`) and one in `scripts/measure_transcript_state.py` now forward `**kw`; no assertion changed.
+
+**Tier.** Path floor T1 (plugin-local). Measured **T3**: v1 touched the README, which the brief did not name, and the
+rework had 3 surprises (the measurement-script wrapper, wrapper count, widened test signatures). All six T3 gates
+APPROVE on base d5b20bb, diff sha256 81172af6 (byte-identical to the commit): reviewer, security, test-engineer
+(own single-site mutants), documentation, data-reviewer, reliability-reviewer (re-ran the measurement script).
+Round history: v1 (0cf3527d) all approved after a tier escalation; the user chose "rework, then commit"; v2
+(788d716d) drew CHANGES-REQUESTED from reviewer + reliability (script wrapper crash) and test-engineer (no test pinned
+`sync_dir=False` at the hot paths); v3 (81172af6) fixed both.
+
+**User decision 2026-11-29: "Accept, gate as is".** Under an artificial 200 ms per fsync,
+`test_two_parallel_subagents_give_three_runs_whose_sum_is_the_deduped_total` fails on this change (2 of 3 runs
+reported, 21 fsyncs against about 18 on main, which passes), consistently over two runs; the other two deadline tests
+pass. Accepted as a durability trade-off. Recorded as a note on the task.
+
+**Tests.** `memcap -m 4G -t 30m -- docker run ... spec-keeper-test-git:latest -m pytest -p no:cacheprovider -q -rf
+tests/plugin` against a private Postgres: 2553 passed, 2 skipped. Main d5b20bb on the same harness: 2544 passed, 2
+skipped. An early run of v1 showed 3 failed in test_metrics_hooks.py with no message captured; it never reproduced
+and is explained by the latency sensitivity above.
+
+**Consumer surface.** `plugins/spec-keeper/README.md`, the pre-existing H-5 bullet under the hook hardening list: added
+that `atomic_write` then fsyncs the parent directory, that an OSError there never fails the write while a watchdog
+interrupt can still propagate after the rename, and that hot paths batching their own directory fsync pass
+`sync_dir=False`.
+
+**Follow-ups filed (S2):** 35185a47 docs wording at README:207 / transcript.py:1414 / spool.py:11 (docs);
+ef7e58fd SessionEnd deadline tests independent of disk speed (tech-debt); b520f811 re-raise EIO from the dir fsync,
+strict mode for CCPLUGIN-63 (bug, P2); 539f8d2c re-measure the hook time budgets (tech-debt); ba78508d fsync the data
+dir after creating `pending/`, log a refused dir fsync (bug). Note for CCPLUGIN-63: `atomic_write` provides 0600 but
+neither no-clobber nor a size cap; it must add both itself.

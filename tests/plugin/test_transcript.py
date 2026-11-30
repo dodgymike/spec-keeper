@@ -1384,11 +1384,11 @@ def test_the_sidecar_is_removed_before_the_state_is_replaced(tmp_path, data_dir,
     fs = load_speckeeper("fsutil")
     real, seen = fs.atomic_write, []
 
-    def boom(path, data, mode=0o600):
+    def boom(path, data, mode=0o600, **kw):
         seen.append((path, os.path.exists(state + T.STAT_SUFFIX)))
         if path == state:
             raise KeyboardInterrupt  # stands in for the hook watchdog
-        return real(path, data, mode)
+        return real(path, data, mode, **kw)
 
     monkeypatch.setattr(fs, "atomic_write", boom)
     with pytest.raises(KeyboardInterrupt):
@@ -2181,7 +2181,7 @@ def test_a_call_restores_and_rewrites_only_the_shards_of_files_that_grew(tmp_pat
     calls = _spy_restore(monkeypatch)
     fs = load_speckeeper("fsutil")
     real, written = fs.atomic_write, []
-    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600: written.append(p) or real(p, d, mode))
+    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600, **kw: written.append(p) or real(p, d, mode, **kw))
     st = _upd(state, main)
     assert calls == [1] and list(st.shards) == [target]  # one shard restored, not forty-one
     assert written == [_shard_path(state, target), state, state + T.STAT_SUFFIX]
@@ -2225,10 +2225,10 @@ def test_a_shard_ahead_of_its_index_is_never_counted_twice(tmp_path, data_dir, m
     fs = load_speckeeper("fsutil")
     real = fs.atomic_write
 
-    def boom(path, data, mode=0o600):
+    def boom(path, data, mode=0o600, **kw):
         if path == state:
             raise KeyboardInterrupt  # the watchdog, between the shard and the index
-        return real(path, data, mode)
+        return real(path, data, mode, **kw)
 
     monkeypatch.setattr(fs, "atomic_write", boom)
     with pytest.raises(KeyboardInterrupt):
@@ -2339,7 +2339,7 @@ def test_merge_states_resolves_a_tool_error_whose_tool_use_is_in_another_state(t
 def _spy_writes(monkeypatch):
     fs = load_speckeeper("fsutil")
     real, written = fs.atomic_write, []
-    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600: written.append(p) or real(p, d, mode))
+    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600, **kw: written.append(p) or real(p, d, mode, **kw))
     return written
 
 
@@ -2721,9 +2721,9 @@ def test_shard_writes_stop_at_the_persist_deadline_and_lose_nothing(tmp_path, da
     fs = load_speckeeper("fsutil")
     real = fs.atomic_write
 
-    def slow(path, data, mode=0o600):
+    def slow(path, data, mode=0o600, **kw):
         now[0] += 1.0  # every shard write takes 1 s
-        return real(path, data, mode)
+        return real(path, data, mode, **kw)
 
     monkeypatch.setattr(fs, "atomic_write", slow)
     st = T.update_state(state, main, deadline_at=1000.0 + 3.0)
@@ -2741,12 +2741,32 @@ def test_the_shard_directory_is_fsynced_before_the_index(tmp_path, data_dir, mon
     main, sub, state = _session(tmp_path, n_sub=1)
     fs = load_speckeeper("fsutil")
     order, real_w, real_d = [], fs.atomic_write, T._fsync_dir
-    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600: order.append(("write", p)) or real_w(p, d, mode))
+    monkeypatch.setattr(fs, "atomic_write", lambda p, d, mode=0o600, **kw: order.append(("write", p)) or real_w(p, d, mode, **kw))
     monkeypatch.setattr(T, "_fsync_dir", lambda p: order.append(("fsync", p)) or real_d(p))
     T.update_state(state, main)
     shards = state + T.SHARDS_SUFFIX
     assert order.index(("fsync", shards)) < order.index(("write", state))
     assert ("fsync", os.path.dirname(shards)) in order  # the new directory's own entry is durable too
+
+
+def test_every_shard_write_skips_its_own_dir_fsync_and_one_batch_fsync_follows(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path, n_sub=2)
+    fs = load_speckeeper("fsutil")
+    shards = state + T.SHARDS_SUFFIX
+    order, real_w, real_d = [], fs.atomic_write, T._fsync_dir
+
+    def spy_w(p, d, mode=0o600, **kw):
+        order.append(("write", p, kw))
+        return real_w(p, d, mode, **kw)
+
+    monkeypatch.setattr(fs, "atomic_write", spy_w)
+    monkeypatch.setattr(T, "_fsync_dir", lambda p: order.append(("fsync", p, None)) or real_d(p))
+    T.update_state(state, main)
+    shard_writes = [i for i, e in enumerate(order) if e[0] == "write" and os.path.dirname(e[1]) == shards]
+    assert len(shard_writes) >= 2
+    assert all(order[i][2].get("sync_dir") is False for i in shard_writes)
+    batch = [i for i, e in enumerate(order) if e[:2] == ("fsync", shards)]
+    assert batch and max(shard_writes) < batch[-1]
 
 
 def test_stale_temp_files_in_the_shard_directory_are_swept(tmp_path, data_dir):
@@ -2789,9 +2809,9 @@ def test_an_unwritten_shards_index_entry_is_rolled_back_whole(tmp_path, data_dir
     fs = load_speckeeper("fsutil")
     real = fs.atomic_write
 
-    def slow(path, data, mode=0o600):
+    def slow(path, data, mode=0o600, **kw):
         now[0] += 1.0
-        return real(path, data, mode)
+        return real(path, data, mode, **kw)
 
     monkeypatch.setattr(fs, "atomic_write", slow)
     st = T.update_state(state, main, deadline_at=1000.0 + 3.0)
@@ -2829,10 +2849,10 @@ def test_an_unwritten_shard_is_reported_incomplete_in_summary_and_human(tmp_path
     fs = load_speckeeper("fsutil")
     real, order = fs.atomic_write, []
 
-    def slow(path, data, mode=0o600):
+    def slow(path, data, mode=0o600, **kw):
         order.append(path)
         now[0] += 1.0
-        return real(path, data, mode)
+        return real(path, data, mode, **kw)
 
     monkeypatch.setattr(fs, "atomic_write", slow)
     prio = files if cut == "main" else [main]  # shards are written in selection order: main last, or first

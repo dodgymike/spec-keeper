@@ -142,10 +142,10 @@ def main():
         finally:
             timings["restore"] += time.monotonic() - t0
 
-    def write(path, data_, mode=0o600):
+    def write(path, data_, mode=0o600, **kw):
         t0 = time.monotonic()
         try:
-            return real_write(path, data_, mode)
+            return real_write(path, data_, mode, **kw)
         finally:
             timings["persist"] += time.monotonic() - t0
             timings["write"] += time.monotonic() - t0
