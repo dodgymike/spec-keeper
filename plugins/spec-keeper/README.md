@@ -445,6 +445,10 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
   The written file is shadowed by the `AGENT_CREDENTIALS_SECRET*` secret (when `boto3` is importable),
   `SPECKEEPER_CREDENTIALS_FILE`, and the single-field overrides `AGENT_PASSWORD`, `COGNITO_CLIENT_ID` and
   `COGNITO_REGION`; `enrol` warns on stderr when any of them is set.
+  `speckeeper enrol --credentials-file ABSPATH` (CCPLUGIN-63) writes a per-repo file instead; such a file is named
+  through `SPECKEEPER_CREDENTIALS_FILE`, so it counts as environment-supplied and its client id is **refused** unless
+  the origin's record in your approved-origins file pins it (the region is always pinned already). `--pin-origin` adds
+  that pin after you type `pin` at the terminal; see the `enrol` bullet below.
 - **Approved API origins (origin pinning).** The repo's `.claude/speckeeper.json` chooses `api`, and a repo can also
   set the session's environment (a tracked `.claude/settings.json`). Neither decides where a token or a password
   goes:
@@ -455,6 +459,8 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
     Plain `http` is accepted only for `localhost`, `127.0.0.1` or `[::1]`, and only when you added it.
   - A record may pin `region`, `client_id` and `issuer` (`https://cognito-idp.<region>.amazonaws.com/<pool id>`).
     The built-in origin pins `region` `eu-west-1`; a record of yours can add pins to it but never move its region.
+    `speckeeper enrol --pin-origin` can write a record's `client_id` for you, only after you type `pin` at the
+    terminal (CCPLUGIN-63, see the `enrol` bullet in "The `speckeeper` CLI").
   - **Before the password is sent**, the Cognito region and app client must be trusted for that origin: a pinned
     value must match, and an unpinned one counts only if it came from the credentials file, or from the same secret
     as the password. A region or client id from the environment, or from a credentials file the environment named,
@@ -536,7 +542,7 @@ speckeeper [--agent SLUG] lock renew <resource> --fence N [--ttl S]
 speckeeper [--agent SLUG] lock release <resource> --fence N
 speckeeper import <file|-> [--dry-run]                     # a SPEC.md or a JSON export document (CCPLUGIN-60)
 speckeeper export [--json] [-o PATH]                       # the SPEC.md mirror (or JSON document), CCPLUGIN-60
-speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]   # redeem an enrollment token (CCPLUGIN-59)
+speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin] [--credentials-file ABSPATH] [--pin-origin]   # redeem an enrollment token (CCPLUGIN-59/63)
 speckeeper whoami [--verify] | ping | version             # --verify / ping: GET the project, report role (CCPLUGIN-64)
 speckeeper spool-send                                      # internal: the detached telemetry sender, started by hooks
 ```
@@ -684,7 +690,9 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   role, credentials_file}`; failures are one JSON `error` line, never a traceback, even on an interrupt or SIGTERM.
   Nothing secret is ever printed. Exit codes: **2 refused before redeem** (no config, unapproved origin or no pinned
   region, existing file or an unsafe or unwritable directory, wrong project, admin role, a preview that says the
-  token is not valid, an unusable invite file); **1** the preview was refused with another HTTP status, enrollment is
+  token is not valid, an unusable invite file; with `--credentials-file`: a relative path, the approved-origins file
+  or token cache, or a path inside the project tree; with `--pin-origin`: no controlling terminal, or an
+  approved-origins file or directory that is not private valid JSON); **1** the preview was refused with another HTTP status, enrollment is
   turned off (501), redeem could not be sent (name not resolved, connection refused), or an internal error before
   redeem; **6** a 429 or the app's own 503 on redeem, or exhausted preview retries (token untouched, run again); 4 the
   server called the token invalid or already redeemed (400); 5 WAF block; **7 the token is spent or may be**: any
@@ -701,6 +709,26 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   that shadows the written file is set (`SPECKEEPER_CREDENTIALS_FILE`, an `AGENT_CREDENTIALS_SECRET*` variable, or
   `AGENT_PASSWORD`, `COGNITO_CLIENT_ID`, `COGNITO_REGION`), a stderr warning says so. The credential guard still
   denies a model's direct access to the file.
+  **Per-repo credentials (CCPLUGIN-63).** `--credentials-file ABSPATH` writes there instead of the default (naming the
+  default file is the same as omitting it). The path must be absolute, must not be the approved-origins file or the
+  token cache, and must be OUTSIDE the project tree (a password must not land in a tracked directory); every other
+  guarantee (never overwritten, 0700 directory, temp probe before any request, `recovery_file`) applies unchanged. The
+  success output then carries `enrolled.settings_snippet` (`{"env": {"SPECKEEPER_CREDENTIALS_FILE": ..., "SPECKEEPER_AGENT": ...}}`,
+  the agent only if it is a valid slug), `settings_file` (`.claude/settings.local.json`: per-user and untracked, never
+  the tracked `.claude/settings.json`) and `restart_required: true`. `enrol` only PRINTS it, never writes a settings
+  file, and the Claude Code session must be restarted before the new environment applies (until then this session
+  neither uses nor guards the new file). **The trap:** that file's client id is environment-supplied and REFUSED
+  until the origin's record pins `client_id`, so the output has `pin_origin: {status: "needed", add_by_hand: ...}`
+  and a stderr warning. `--pin-origin` does the pin: it needs a controlling terminal (`/dev/tty`, never stdin; no
+  terminal is exit 2 before any request), checks the approved-origins file is private and valid JSON before any
+  request, and ONLY after the credentials file is safely saved shows you the origin, region, client id and file and
+  asks you to type `pin` (300 s; anything else, EOF or a timeout declines). Confirmed, it adds the client id to that
+  origin's record under a lock and writes atomically 0600 (the directory fsync after the rename is best-effort: a refused fsync is not reported, so `pinned` may not survive a crash until b520f811 lands); `pin_origin.status` is `pinned`, `already_pinned`,
+  `declined` or `failed`. A pin that is not in place is NOT an enrolment failure (exit 0, the credentials are saved):
+  `add_by_hand` is the entry to add to the file yourself (after an interrupt, `failed` can mean the pin was already written; adding `add_by_hand` again is harmless). The terminal prompt is a deliberate-act check, not a
+  boundary against a process that fakes a pty: run `--pin-origin` yourself, never have a model run it. The credential
+  guard and `recovery_file` refusal only know the DEFAULT credentials directory, so an alternate file is not guarded
+  until the session is restarted with the variable set.
 - **Auth and origin.** A token is used only for an approved API origin (CCPLUGIN-6), and every request URL that
   carries it must have exactly that origin. An unapproved loopback `http` API is the auth-off local stack and is
   used without a token; an unapproved `https` API is refused before anything is sent. **Redirects are never

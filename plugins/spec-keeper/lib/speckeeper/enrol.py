@@ -33,6 +33,16 @@ Network: the enrol opener is its own. It ignores the proxy and CA environment (`
 ``SSL_CERT_DIR``: a repo can set the session environment) and verifies against the CA paths compiled into this Python's
 OpenSSL, else well-known system bundles; with none of them present it refuses at exit 2, never to no verification.
 
+``--credentials-file PATH`` (CCPLUGIN-63) writes to PATH instead of the trusted default, for per-repo credentials. PATH
+must be absolute and must not be the approved-origins file, the token cache or anything inside the project tree; every
+other guarantee above applies to it unchanged. A file named through ``SPECKEEPER_CREDENTIALS_FILE`` counts as
+environment-supplied (auth.check_target), so its client id is REFUSED unless the origin's record pins it: ``--pin-origin``
+does that, ONLY after the user types ``pin`` at the controlling terminal (``/dev/tty``, never stdin: stdin can be the
+invite and a model can pipe "yes"). A terminal prompt is a deliberate-act check, NOT a boundary against a process that
+fakes a pty. The pin runs strictly AFTER the credentials file is in place, under ``fsutil.locked`` on the approvals file,
+and its failure or refusal is never an enrolment failure (exit 0, the output carries ``pin_origin`` with
+``add_by_hand``). The success output carries a ``settings_snippet`` to PRINT; nothing ever writes a settings file.
+
 Exit codes: 0 enrolled. 2 refused before redeem (no config, unapproved origin or no pinned region, existing file,
 unsafe or unwritable directory, an unusable invite file, a preview of 200 that says the token is not valid, is for
 another project or is admin). 1 the preview was refused with another HTTP status, enrollment is turned off (501),
@@ -52,17 +62,19 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import ssl
 import stat
 import sys
+import termios
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from speckeeper import api, auth, paths
+from speckeeper import api, auth, fsutil, paths
 from speckeeper.config import load_config
 
 PREVIEW_ATTEMPTS = 3
@@ -81,8 +93,19 @@ _CA_FALLBACKS = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bu
                  "/etc/ssl/ca-bundle.pem")
 
 _open = None  # tests replace this: (request, timeout=) -> response. None means the enrol opener (_build_opener).
+_tty = None  # tests replace this: () -> an open read/write fd standing for the controlling terminal. None: /dev/tty.
 _sleep = time.sleep
 _now = time.monotonic
+PIN_TIMEOUT = 300.0  # seconds the user has to type ``pin``
+SETTINGS_FILE = ".claude/settings.local.json"  # per-user and untracked; never recommend .claude/settings.json
+
+
+def _warn(msg: str) -> None:
+    """The one stderr writer: a closed pipe or a missing stderr must never turn a saved credential into a failure."""
+    try:
+        sys.stderr.write(msg)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 class _Fail(Exception):
@@ -209,7 +232,8 @@ class _Stage:
         # The temp ENDS with the guarded basename, so the credential guard and cli._read_text refusal still match it.
         self.tmp_name = ".%s.%s" % (secrets.token_hex(8), self.name)
         self.dfd = self.fd = self.probe = None
-        self.created = self.written = self.linked = False
+        self.created = self.written = self.linked = self.unlinked = self.leftover = False
+        self.on_linked = None  # called the instant the credentials file exists
         _prepare_dir(self.d)
         try:
             self.dfd = os.open(self.d, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
@@ -283,6 +307,8 @@ class _Stage:
         try:
             os.link(self.tmp_name, self.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd, follow_symlinks=False)
             self.linked = True  # immediately: from here the credentials file exists
+            if self.on_linked is not None:
+                self.on_linked()  # before anything that can write to stderr or be interrupted
         except OSError:
             raise _Fail(7, "saved_elsewhere", "the token is spent and the credentials could not be moved to their "
                         "final name; they are in a 0600 file (never printed): a human moves it to the credentials "
@@ -293,9 +319,9 @@ class _Stage:
             pass
         try:
             os.unlink(self.tmp_name, dir_fd=self.dfd)
+            self.unlinked = True
         except OSError:
-            sys.stderr.write("speckeeper: warning: a leftover 0600 temp file remains next to the credentials file; "
-                             "remove it\n")
+            self.leftover = True  # warned by the caller, after the output is complete
         try:
             os.fsync(self.dfd)
         except OSError:
@@ -309,7 +335,76 @@ _UNTRUSTED = ("the token is spent but the server answered a region, client or pr
               "approved; nothing was written. Ask an admin to revoke it and mint a fresh token")
 
 
-def _preflight(args) -> tuple[object, dict, str]:
+def _same_file(a: str, b: str) -> bool:
+    """Same real parent directory and same basename (the file itself need not exist)."""
+    return bool(a and b) and os.path.realpath(os.path.dirname(a)) == os.path.realpath(os.path.dirname(b)) \
+        and os.path.basename(a) == os.path.basename(b)
+
+
+def _resolve_target(cfg, args, default: str) -> tuple[str, bool]:
+    """``(target, is_alternate)``. ``--credentials-file`` must be absolute, must not be the default (then it IS the
+    default), the approvals file, the token cache, or anything inside the project tree."""
+    given = getattr(args, "credentials_file", None)
+    if not given:
+        return default, False
+    if not os.path.isabs(given) or "\x00" in given:
+        raise _Fail(2, "preflight", "--credentials-file must be an absolute path")
+    path = os.path.abspath(given)
+    if _same_file(path, default):
+        _warn("speckeeper: note: --credentials-file names the default credentials file; treated as the "
+                         "default (no settings needed)\n")
+        return default, False
+    cache_dir = auth.token_dir_path()
+    if _same_file(path, auth.default_approvals_file()) or (cache_dir and _same_file(path, os.path.join(
+            cache_dir, paths.CACHE_NAME))):
+        raise _Fail(2, "preflight", "--credentials-file must not be the approved-origins file or the token cache")
+    root = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(cfg.path))))
+    parent = os.path.realpath(os.path.dirname(path))  # resolves the existing prefix, so a symlink into the tree counts
+    try:
+        inside = os.path.commonpath([parent, root]) == root
+    except ValueError:
+        inside = False
+    if inside:
+        raise _Fail(2, "preflight", "--credentials-file must be outside the project tree, so the password cannot "
+                    "land in a tracked directory")
+    return path, True
+
+
+def _check_approvals_for_pin(path: str) -> None:
+    """Pre-flight for ``--pin-origin``: an existing approvals file must be private, a JSON object with an object
+    ``origins``; its directory must be yours with no group/other bits, or absent."""
+    bad = "cannot update the approved-origins file: fix it by hand or drop --pin-origin and add the pin by hand"
+    if not path:
+        raise _Fail(2, "preflight", "cannot resolve the home directory")
+    d = os.path.dirname(path)
+    try:
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise _Fail(2, "preflight", bad)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise _Fail(2, "preflight", bad) from None
+    if os.path.lexists(path):
+        raw = auth._read_private(path, auth.MAX_APPROVALS_BYTES)
+        try:
+            doc = json.loads(raw.decode("utf-8")) if raw is not None else None
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            doc = None
+        if not isinstance(doc, dict) or not isinstance(doc.get("origins"), dict):
+            raise _Fail(2, "preflight", bad)
+
+
+def _open_tty() -> int:
+    try:
+        return _tty() if _tty is not None else os.open("/dev/tty", os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    except OSError:
+        raise _Fail(2, "preflight", "--pin-origin needs a terminal to confirm on, and none is available: run this "
+                    "command yourself in a terminal, or drop --pin-origin and add the pin to the approved-origins "
+                    "file by hand") from None
+
+
+def _preflight(args, state: dict) -> tuple[object, dict, str, bool]:
     cfg = load_config(os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd())
     if cfg is None:
         raise _Fail(2, "no_config", "no .claude/speckeeper.json found for this project")
@@ -321,22 +416,125 @@ def _preflight(args) -> tuple[object, dict, str]:
     if not rec.get("region"):
         raise _Fail(2, "origin", "the approved record for this API origin does not pin a region; pin one before "
                     "enrolling (the server must not choose the region that becomes trusted)")
-    target = auth.trusted_credentials_file()  # the helper load_credentials compares against
-    if not target:
+    default = auth.trusted_credentials_file()  # the helper load_credentials compares against
+    if not default:
         raise _Fail(2, "preflight", "cannot resolve the home directory")
+    target, alternate = _resolve_target(cfg, args, default)
     if os.path.lexists(target):
-        raise _Fail(2, "exists", "the default credentials file already exists; enrolment never overwrites it "
+        raise _Fail(2, "exists", "the credentials file already exists; enrolment never overwrites it "
                     "(move it aside first if you mean to replace it)")
-    return cfg, rec, target
+    if getattr(args, "pin_origin", False):
+        _check_approvals_for_pin(auth.default_approvals_file())
+        state["tty"] = _open_tty()  # kept for the prompt; closed by run()
+    return cfg, rec, target, alternate
 
 
-def _warn_shadowing() -> None:
+def _warn_shadowing(same: str | None = None) -> None:
     env = os.environ
-    if any(env.get(v) for v in ("SPECKEEPER_CREDENTIALS_FILE", "AGENT_CREDENTIALS_SECRET_ARN",
-                                "AGENT_CREDENTIALS_SECRET", "AGENT_PASSWORD", "COGNITO_CLIENT_ID", "COGNITO_REGION")):
-        sys.stderr.write("speckeeper: warning: a credentials source in the environment takes precedence over, or "
-                         "overrides fields of, the default file this writes, so it will not be used as written "
+    names = [v for v in ("SPECKEEPER_CREDENTIALS_FILE", "AGENT_CREDENTIALS_SECRET_ARN", "AGENT_CREDENTIALS_SECRET",
+                         "AGENT_PASSWORD", "COGNITO_CLIENT_ID", "COGNITO_REGION") if env.get(v)]
+    if same and "SPECKEEPER_CREDENTIALS_FILE" in names and env["SPECKEEPER_CREDENTIALS_FILE"] \
+            and os.path.isabs(env["SPECKEEPER_CREDENTIALS_FILE"]) \
+            and _same_file(os.path.abspath(env["SPECKEEPER_CREDENTIALS_FILE"]), same):
+        names.remove("SPECKEEPER_CREDENTIALS_FILE")  # it names the very file being written: not a shadow
+    if names:
+        _warn("speckeeper: warning: a credentials source in the environment takes precedence over, or "
+                         "overrides fields of, the file this writes, so it will not be used as written "
                          "until that is unset\n")
+
+
+def _printable(text: str) -> str:
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _ask(fd: int, prompt: str) -> bool:
+    """Write ``prompt`` to the terminal fd and read ONE line (<= PIN_TIMEOUT s). True only for exactly ``pin``."""
+    try:
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            return False  # a background process group is not the user at the keyboard
+    except OSError:
+        pass  # not a tty (or not queryable): proceed
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)  # type-ahead queued before the prompt must not confirm it
+    except (OSError, termios.error):
+        pass
+    os.write(fd, prompt.encode("utf-8", "replace"))
+    deadline, buf = _now() + PIN_TIMEOUT, b""
+    while b"\n" not in buf and len(buf) < 256:
+        left = deadline - _now()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            return False
+        chunk = os.read(fd, 64)
+        if not chunk:
+            return False  # EOF
+        buf += chunk
+    return buf.split(b"\n", 1)[0].strip() == b"pin"
+
+
+def _write_pin(origin: str, cid: str, region: str) -> None:
+    """Add ``client_id`` to ``origin``'s record, every other byte of meaning untouched, under ``fsutil.locked`` (a
+    ``.lock`` sidecar) and written atomically 0600 (``fsutil.atomic_write``: same-directory temp, ``os.replace``, so
+    a planted symlink at the name is replaced, never followed)."""
+    path = auth.default_approvals_file()
+    d = os.path.dirname(path)
+    if not os.path.lexists(d):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("unsafe directory")
+    with fsutil.locked(path):
+        if os.path.lexists(path):
+            raw = auth._read_private(path, auth.MAX_APPROVALS_BYTES)
+            doc = json.loads(raw.decode("utf-8")) if raw is not None else None
+            if not isinstance(doc, dict) or not isinstance(doc.get("origins"), dict):
+                raise ValueError("bad approvals file")
+        else:
+            doc = {"origins": {}}
+        origins = doc["origins"]
+        keys = [k for k in origins if isinstance(k, str) and auth.origin_of(k) == origin
+                and k.rstrip("/").lower() == origin]
+        if not keys:
+            if origin not in auth.BUILTIN_ORIGINS:
+                raise ValueError("origin removed while the prompt was open")
+            origins[origin] = {}
+            keys = [origin]
+        for k in keys:
+            r = origins[k]
+            if not isinstance(r, dict) or (r and not auth._valid_record(r)):
+                raise ValueError("bad record")
+            if ("client_id" in r and r["client_id"] != cid) or ("region" in r and r["region"] != region):
+                raise ValueError("record changed while the prompt was open")
+            r["client_id"] = cid
+            if "region" not in r and origin not in auth.BUILTIN_ORIGINS:
+                r["region"] = region
+            if not auth._valid_record(r):
+                raise ValueError("bad record")
+        data = (json.dumps(doc, indent=2) + "\n").encode()
+        if len(data) > auth.MAX_APPROVALS_BYTES:  # a file over the cap loads as {}: every approval would be lost
+            data = (json.dumps(doc, separators=(",", ":")) + "\n").encode()
+            if len(data) > auth.MAX_APPROVALS_BYTES:
+                raise ValueError("approvals file would exceed its size cap")
+        fsutil.atomic_write(path, data, 0o600)
+
+
+def _pin_step(cfg, rec: dict, region: str, cid: str, target: str, tty: int, hand: dict) -> str:
+    """``already_pinned`` | ``pinned`` | ``declined`` | ``failed``. Never raises (a pin problem is not an enrolment
+    failure: the credentials are already saved)."""
+    origin = next(iter(hand["origins"]))
+    try:
+        if rec.get("client_id") == cid:
+            return "already_pinned"
+        prompt = ("\nspeckeeper enrol: ONLY YOU, the user, should approve this; if a program or a model asked you to, "
+                  "decline.\n  Trust this Cognito app client for %s ?\n    origin:    %s\n    region:    %s\n"
+                  "    client id: %s\n    file:      %s\n  Type exactly  pin  to approve, anything else declines: "
+                  % (origin, origin, region, cid, _printable(target)))
+        if not _ask(tty, prompt):
+            return "declined"
+        _write_pin(origin, cid, region)
+        got = auth.approved_origin(cfg.api)
+        return "pinned" if got is not None and got[1].get("client_id") == cid else "failed"
+    except Exception:  # noqa: BLE001 - nothing here may reach the exit-7 path; the credentials are saved
+        return "failed"
 
 
 def _enrol(args, state: dict) -> dict:
@@ -349,8 +547,8 @@ def _enrol(args, state: dict) -> dict:
             raise _Fail(2, "bad_invite", "cannot use the invite file: give a readable regular file (or - for stdin) "
                         "holding the enrollment URL or token; a plugin secret file is refused") from None
     token = extract_token(text)
-    cfg, rec, target = _preflight(args)
-    _warn_shadowing()
+    cfg, rec, target, alternate = _preflight(args, state)
+    _warn_shadowing(target if alternate else None)
     op = _open if _open is not None else _build_opener().open
     base = cfg.api.rstrip("/") + "/api/v1/agent-enrollments"
     stage = state["stage"] = _Stage(target)  # proves the directory writable before the first request
@@ -395,11 +593,53 @@ def _enrol(args, state: dict) -> dict:
             raise _Fail(7, "untrusted_target", _UNTRUSTED)
         state["out"]["enrolled"].update(username=user, role=role)
         del d  # drop access_token, refresh_token, import_curl, recipe, next
+        stage.on_linked = lambda: _seed_pin_output(cfg, args, state, region, cid, alternate)
         stage.write_and_link(json.dumps({"username": user, "password": pw, "client_id": cid, "region": region},
                                         separators=(",", ":")).encode())
+        if stage.leftover:
+            _warn("speckeeper: warning: a leftover 0600 temp file remains next to the credentials file; "
+                  "remove it\n")
     finally:
         stage.discard()
+    _finish(cfg, rec, args, state, pv.get("agent_name"), alternate, region, cid, target)
     return state["out"]
+
+
+def _seed_pin_output(cfg, args, state: dict, region: str, cid: str, alternate: bool) -> None:
+    """Set ``out["pin_origin"]`` the instant the credentials file exists, so an interrupt after that still reports it."""
+    origin = auth.origin_of(cfg.api)
+    hand = {"origins": {origin: {"region": region, "client_id": cid}}}
+    if getattr(args, "pin_origin", False):
+        state["out"]["pin_origin"] = {"status": "failed", "origin": origin, "add_by_hand": hand}
+    elif alternate:
+        state["out"]["pin_origin"] = {"status": "needed", "origin": origin, "add_by_hand": hand}
+
+
+def _finish(cfg, rec, args, state, agent, alternate, region, cid, target) -> None:
+    """After the credentials file is in place: the settings snippet (printed, never written) and the origin pin."""
+    from speckeeper import cli
+    out = state["out"]
+    env: dict = {}
+    if alternate:  # the default file needs no settings, so the output (and existing consumers) are unchanged
+        env["SPECKEEPER_CREDENTIALS_FILE"] = target
+        if isinstance(agent, str) and cli._AGENT.fullmatch(agent):
+            env["SPECKEEPER_AGENT"] = agent
+        out["enrolled"]["settings_snippet"] = {"env": env}
+        out["enrolled"]["settings_file"] = SETTINGS_FILE
+    if alternate:
+        out["enrolled"]["restart_required"] = True
+        _warn("speckeeper: the Claude Code session must be restarted for the new environment to apply; "
+                         "until then this session neither uses nor guards the new credentials file\n")
+    origin = auth.origin_of(cfg.api)
+    hand = {"origins": {origin: {"region": region, "client_id": cid}}}
+    if getattr(args, "pin_origin", False):
+        out["pin_origin"]["status"] = _pin_step(cfg, rec, region, cid, target, state["tty"], hand)
+        if out["pin_origin"]["status"] in ("pinned", "already_pinned"):
+            del out["pin_origin"]["add_by_hand"]
+    if alternate and out.get("pin_origin", {}).get("status") not in ("pinned", "already_pinned"):
+        _warn("speckeeper: warning: this credentials file's client id counts as environment-supplied and "
+                         "will be REFUSED until the approved-origins record for the origin pins it (re-run with "
+                         "--pin-origin, or add pin_origin.add_by_hand to the file yourself)\n")
 
 
 def _on_sigterm(signum, frame):
@@ -424,8 +664,9 @@ def run(args) -> int:
         except (KeyboardInterrupt, Exception):  # noqa: BLE001 - never a traceback; the text is fixed, never the exception
             stage = state["stage"]
             if stage is not None and stage.linked and state["sent"]:  # the credentials file IS in place: success
-                sys.stderr.write("speckeeper: warning: interrupted after the credentials file was saved; a leftover "
-                                 "0600 temp file may remain next to it, remove it\n")
+                if not stage.unlinked:
+                    _warn("speckeeper: warning: interrupted after the credentials file was saved; a leftover "
+                          "0600 temp file may remain next to it, remove it\n")
                 cli._emit(state["out"])
                 return 0
             rec = stage.recovery_path() if stage is not None else None
@@ -446,6 +687,11 @@ def run(args) -> int:
         cli._emit(out)
         return 0
     finally:
+        if state.get("tty") is not None:
+            try:
+                os.close(state["tty"])
+            except OSError:
+                pass
         if installed:
             try:
                 signal.signal(signal.SIGTERM, prev if prev is not None else signal.SIG_DFL)  # None: C-installed

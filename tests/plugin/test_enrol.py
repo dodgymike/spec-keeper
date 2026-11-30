@@ -700,3 +700,450 @@ def test_hard_link_to_credentials_dir_file_is_refused_as_text(env, monkeypatch, 
     posix.link(rec, outside)  # the real link, not the patched one
     with pytest.raises(cli._Usage):
         cli._read_text(outside)
+
+
+# ------------------------------------------------------------------------------------ CCPLUGIN-63
+import socket  # noqa: E402
+
+auth = load_speckeeper("auth")
+
+
+@pytest.fixture
+def alt(env):
+    return str(env.tmp / "creds" / "repo.json")
+
+
+@pytest.fixture
+def term(monkeypatch):
+    """A fake controlling terminal: ``term.type("pin\\n")`` is what the user types; ``term.shown()`` what was prompted."""
+    a, b = socket.socketpair()
+    monkeypatch.setattr(enrol, "_tty", lambda: os.dup(a.fileno()))
+    monkeypatch.setattr(enrol, "PIN_TIMEOUT", 0.3)
+
+    class T:
+        def type(self, s):
+            b.sendall(s.encode())
+
+        def eof(self):
+            b.shutdown(socket.SHUT_WR)
+
+        def shown(self):
+            b.setblocking(False)
+            try:
+                return b.recv(65536).decode()
+            except BlockingIOError:
+                return ""
+    yield T()
+    a.close()
+    b.close()
+
+
+def test_alt_file_written_default_not_created_and_snippet(env, monkeypatch, capsys, alt):
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt)
+    o = json.loads(out)
+    assert rc == 0 and o["enrolled"]["credentials_file"] == alt
+    assert json.load(open(alt)) == {"username": REDEEM["username"], "password": PASSWORD,
+                                    "client_id": "agentclient123", "region": "eu-west-1"}
+    assert stat.S_IMODE(os.stat(alt).st_mode) == 0o600 and stat.S_IMODE(os.stat(os.path.dirname(alt)).st_mode) == 0o700
+    assert not os.path.exists(env.target) and os.listdir(os.path.dirname(alt)) == ["repo.json"]
+    assert o["enrolled"]["settings_snippet"] == {"env": {"SPECKEEPER_CREDENTIALS_FILE": alt,
+                                                         "SPECKEEPER_AGENT": "alice"}}
+    assert o["enrolled"]["settings_file"] == ".claude/settings.local.json" and o["enrolled"]["restart_required"] is True
+    assert "restarted" in err and "REFUSED" in err and o["pin_origin"]["status"] == "needed"
+    assert o["pin_origin"]["add_by_hand"] == {"origins": {API: {"region": "eu-west-1", "client_id": "agentclient123"}}}
+    assert not os.path.exists(env.proj / ".claude" / "settings.local.json")  # printed, never written
+
+
+def test_default_file_has_no_snippet_and_no_restart(env, monkeypatch, capsys):
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite)
+    e = json.loads(out)["enrolled"]
+    assert rc == 0 and "settings_snippet" not in e and "restart_required" not in e
+    assert "pin_origin" not in json.loads(out) and "restarted" not in err
+
+
+def test_invalid_agent_name_omitted_from_snippet(env, monkeypatch, capsys, alt):
+    f = Fake(("/preview", (200, {**PREVIEW, "agent_name": "bad name;rm"})), ("/redeem", (201, REDEEM)))
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt)
+    assert json.loads(out)["enrolled"]["settings_snippet"] == {"env": {"SPECKEEPER_CREDENTIALS_FILE": alt}}
+
+
+def test_alt_equal_to_default_is_the_default(env, monkeypatch, capsys):
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", env.target)
+    e = json.loads(out)["enrolled"]
+    assert rc == 0 and os.path.exists(env.target) and "settings_snippet" not in e
+    assert "treated as the default" in err
+
+
+def test_relative_path_refused_before_any_request(env, monkeypatch, capsys):
+    f = Fake()
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", "rel/creds.json")
+    assert rc == 2 and f.reqs == [] and json.loads(out)["error"]["code"] == "preflight"
+
+
+def test_path_inside_project_refused(env, monkeypatch, capsys):
+    for p in (env.proj / "creds.json", env.proj / "sub" / "deep" / "c.json", env.proj / ".claude" / "c.json"):
+        f = Fake()
+        assert go(monkeypatch, capsys, f, env.invite, "--credentials-file", str(p))[0] == 2 and f.reqs == []
+    link = env.tmp / "link"
+    os.symlink(env.proj, link)  # a symlink into the tree is still inside it
+    f = Fake()
+    assert go(monkeypatch, capsys, f, env.invite, "--credentials-file", str(link / "c.json"))[0] == 2 and f.reqs == []
+    assert not os.path.exists(env.proj / "creds.json")
+
+
+def test_path_equal_to_approvals_or_token_cache_refused(env, monkeypatch, capsys):
+    for p in (paths.default_approvals_file(), os.path.join(paths.token_dir_path(), paths.CACHE_NAME)):
+        f = Fake()
+        rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", p)
+        assert rc == 2 and f.reqs == [] and not os.path.exists(p)
+
+
+def test_existing_alt_file_never_overwritten(env, monkeypatch, capsys, alt):
+    os.makedirs(os.path.dirname(alt), mode=0o700)
+    open(alt, "w").write("old")
+    f = Fake()
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt)
+    assert rc == 2 and f.reqs == [] and open(alt).read() == "old" and json.loads(out)["error"]["code"] == "exists"
+
+
+def test_env_var_naming_the_same_file_is_not_a_shadow(env, monkeypatch, capsys, alt):
+    monkeypatch.setenv("SPECKEEPER_CREDENTIALS_FILE", alt)
+    assert "takes precedence" not in go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt)[2]
+
+
+def test_env_var_naming_another_file_is_a_shadow(env, monkeypatch, capsys, alt):
+    monkeypatch.setenv("SPECKEEPER_CREDENTIALS_FILE", str(env.tmp / "other.json"))
+    assert "takes precedence" in go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt)[2]
+
+
+def test_pin_origin_without_tty_refused_before_any_request(env, monkeypatch, capsys, alt):
+    def no_tty():
+        raise OSError("no tty")
+    monkeypatch.setattr(enrol, "_tty", no_tty)
+    f = Fake()
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 2 and f.reqs == [] and "terminal" in json.loads(out)["error"]["message"]
+    assert not os.path.exists(alt)
+
+
+def _end_to_end_trusted(alt, approvals_path):
+    creds = auth.load_credentials(env={"SPECKEEPER_CREDENTIALS_FILE": alt})
+    rec = auth.approved_origin(API)[1]
+    auth.check_target(creds, rec)  # raises AuthError unless the pin closed the trap
+
+
+def test_pin_confirmed_writes_pin_and_alt_file_passes_check_target(env, monkeypatch, capsys, alt, term):
+    other = {"https://other.example.test": {"region": "us-east-1", "client_id": "otherclient"}}
+    write_approvals({**other, API: {"issuer": "https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_Abc"}})
+    ap = paths.default_approvals_file()
+    term.type("pin\n")
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    o = json.loads(out)
+    assert rc == 0 and o["pin_origin"]["status"] == "pinned" and "add_by_hand" not in o["pin_origin"]
+    doc = json.load(open(ap))
+    assert doc["origins"]["https://other.example.test"] == other["https://other.example.test"]
+    assert doc["origins"][API] == {"issuer": "https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_Abc",
+                                   "client_id": "agentclient123"}
+    assert stat.S_IMODE(os.stat(ap).st_mode) == 0o600
+    _end_to_end_trusted(alt, ap)
+    shown = term.shown()
+    assert "agentclient123" in shown and alt in shown and API in shown and "pin" in shown
+    assert all(s not in shown for s in SECRETS) and "REFUSED" not in err
+
+
+def test_unpinned_alt_file_is_refused_by_check_target(env, monkeypatch, capsys, alt):
+    go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt)
+    with pytest.raises(auth.AuthError):
+        _end_to_end_trusted(alt, None)
+
+
+def test_pin_creates_approvals_file_for_builtin_origin(env, monkeypatch, capsys, alt, term):
+    term.type("pin\n")
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "pinned"
+    assert json.load(open(paths.default_approvals_file())) == {"origins": {API: {"client_id": "agentclient123"}}}
+    _end_to_end_trusted(alt, None)
+
+
+@pytest.mark.parametrize("typed", ["no\n", "PIN please\n", "", "pinx\n"])
+def test_pin_declined_timeout_or_eof_writes_nothing(env, monkeypatch, capsys, alt, term, typed):
+    write_approvals({"https://other.example.test": {"region": "us-east-1"}})
+    ap = paths.default_approvals_file()
+    before = open(ap).read()
+    if typed:
+        term.type(typed)
+    elif typed == "":
+        pass  # no input at all: the timeout path
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    o = json.loads(out)
+    assert rc == 0 and o["pin_origin"]["status"] == "declined" and o["pin_origin"]["add_by_hand"]["origins"][API]
+    assert open(ap).read() == before and os.path.exists(alt) and "REFUSED" in err
+
+
+def test_pin_eof_is_declined(env, monkeypatch, capsys, alt, term):
+    term.eof()
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "declined"
+
+
+def test_pin_already_pinned_does_not_prompt(env, monkeypatch, capsys, alt, term):
+    write_approvals({API: {"client_id": "agentclient123"}})
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"] == {"status": "already_pinned", "origin": API}
+    assert term.shown() == "" and "REFUSED" not in err
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"origins": []}'])
+def test_invalid_approvals_file_refused_before_requests(env, monkeypatch, capsys, alt, term, content):
+    write_approvals({})
+    open(paths.default_approvals_file(), "w").write(content)
+    f = Fake()
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 2 and f.reqs == [] and not os.path.exists(alt)
+
+
+def test_loose_approvals_file_refused_before_requests(env, monkeypatch, capsys, alt, term):
+    write_approvals({})
+    os.chmod(paths.default_approvals_file(), 0o644)
+    f = Fake()
+    assert go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt, "--pin-origin")[0] == 2 and f.reqs == []
+
+
+def test_pin_failure_is_not_an_enrolment_failure(env, monkeypatch, capsys, alt, term):
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire " + PASSWORD)
+    monkeypatch.setattr(enrol, "_write_pin", boom)
+    term.type("pin\n")
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    o = json.loads(out)
+    assert rc == 0 and o["pin_origin"]["status"] == "failed" and "add_by_hand" in o["pin_origin"] and os.path.exists(alt)
+    assert "REFUSED" in err
+
+
+def test_pin_does_not_read_stdin(env, monkeypatch, capsys, alt, term):
+    monkeypatch.setattr("sys.stdin", io.StringIO("pin\n"))
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert json.loads(out)["pin_origin"]["status"] == "declined"
+
+
+# ---- CCPLUGIN-63 test-engineer gap fill
+@pytest.mark.parametrize("patch", [{"region": "us-east-1"}, {"project_slug": "other"}, {"role": "admin"},
+                                   {"client_id": "bad id"}])
+def test_pin_not_attempted_when_redeem_mismatches(env, monkeypatch, capsys, alt, term, patch):
+    term.type("pin\n")  # even a user who would approve: the step must never be reached
+    asked = []
+    monkeypatch.setattr(enrol, "_ask", lambda *a, **k: asked.append(1) or True)
+    monkeypatch.setattr(enrol, "_write_pin", lambda *a, **k: asked.append("write"))
+    f = Fake(("/preview", (200, PREVIEW)), ("/redeem", (201, dict(REDEEM, **patch))))
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 7 and asked == [] and not os.path.exists(alt)
+    assert not os.path.exists(paths.default_approvals_file()) and "pin_origin" not in json.loads(out)
+    assert term.shown() == ""
+
+
+def test_pin_not_attempted_when_redeem_fails(env, monkeypatch, capsys, alt, term):
+    monkeypatch.setattr(enrol, "_write_pin", lambda *a, **k: pytest.fail("pin attempted"))
+    f = Fake(("/preview", (200, PREVIEW)), ("/redeem", (400, {"error": "bad"})))
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc != 0 and not os.path.exists(alt) and not os.path.exists(paths.default_approvals_file())
+    assert term.shown() == ""
+
+
+def test_stdin_invite_and_pin_on_stdin_never_confirms(env, monkeypatch, capsys, alt, term):
+    import sys
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO((TOKEN + "\n").encode())))
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), "-", "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "declined"  # nothing typed at the tty
+    assert not os.path.exists(paths.default_approvals_file())
+
+
+def test_stdin_with_extra_pin_line_is_not_a_confirmation(env, monkeypatch, capsys, alt, term):
+    import sys
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO((TOKEN + "\npin\n").encode())))
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), "-", "--credentials-file", alt, "--pin-origin")
+    assert not os.path.exists(paths.default_approvals_file())
+    assert rc != 0 or json.loads(out)["pin_origin"]["status"] == "declined"
+
+
+def test_keyboard_interrupt_during_prompt_keeps_credentials_exit_0(env, monkeypatch, capsys, alt, term):
+    def intr(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(enrol, "_ask", intr)
+    rc, out, err = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    o = json.loads(out)
+    assert rc == 0 and os.path.exists(alt) and o["enrolled"]["credentials_file"] == alt
+    assert o["pin_origin"]["status"] == "failed" and o["pin_origin"]["add_by_hand"]["origins"][API]
+    assert not os.path.exists(paths.default_approvals_file())
+
+
+def test_symlinked_parent_into_project_refused_for_new_subdir(env, monkeypatch, capsys):
+    link = env.tmp / "lnk2"
+    os.symlink(env.proj / ".claude", link)
+    f = Fake()
+    rc, out, _ = go(monkeypatch, capsys, f, env.invite, "--credentials-file", str(link / "new" / "c.json"))
+    assert rc == 2 and f.reqs == [] and not os.path.exists(env.proj / ".claude" / "new")
+
+
+def test_pin_preserves_unrelated_origins_and_extra_fields(env, monkeypatch, capsys, alt, term):
+    other = {"https://a.example.test": {"region": "us-east-1", "client_id": "aclient"},
+             "https://b.example.test": {"issuer": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_X"}}
+    write_approvals(other)
+    term.type("pin\n")
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "pinned"
+    doc = json.load(open(paths.default_approvals_file()))
+    assert {k: v for k, v in doc["origins"].items() if k != API} == other
+    assert doc["origins"][API]["client_id"] == "agentclient123" and set(doc) == {"origins"}
+
+
+def test_tty_prompt_never_contains_secrets_even_on_decline(env, monkeypatch, capsys, alt, term):
+    term.type("no\n")
+    go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    shown = term.shown()
+    assert "agentclient123" in shown and all(s not in shown for s in SECRETS)
+    assert all(s not in shown for s in (TOKEN, REDEEM["username"]))
+
+
+# ------------------------------------------------------------------------------------ CCPLUGIN-63 fix round
+def _approvals_bytes(n_pad, indent):
+    recs = {"https://h%04d.example.test" % i: {"region": "us-east-1", "client_id": "client%04d" % i}
+            for i in range(n_pad)}
+    return recs, (json.dumps({"origins": recs}, indent=indent) + "\n").encode() if indent else \
+        json.dumps({"origins": recs}, separators=(",", ":")).encode()
+
+
+def _raw_approvals(raw):
+    p = paths.default_approvals_file()
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    with open(os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb") as fh:
+        fh.write(raw)
+    return p
+
+
+def test_pin_near_cap_file_falls_back_to_compact_and_keeps_every_record(env, monkeypatch, capsys, alt, term):
+    cap = auth.MAX_APPROVALS_BYTES
+    n = 300
+    recs, compact = _approvals_bytes(n, None)
+    while len(compact) < cap - 200:  # compact form just under the cap; the indented form is far over it
+        n += 10
+        recs, compact = _approvals_bytes(n, None)
+    assert len(compact) <= cap and len(_approvals_bytes(n, 2)[1]) > cap
+    _raw_approvals(compact)
+    term.type("pin\n")
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "pinned"
+    got = auth.load_approvals(paths.default_approvals_file())
+    assert all(got[k]["client_id"] == v["client_id"] for k, v in recs.items()) and len(got) == n + 1
+
+
+def test_pin_that_cannot_fit_even_compact_leaves_file_untouched_and_fails(env, monkeypatch, capsys, alt, term):
+    cap = auth.MAX_APPROVALS_BYTES
+    recs, compact = _approvals_bytes(300, None)
+    recs["https://h0000.example.test"]["note"] = ""
+    base = len(json.dumps({"origins": recs}, separators=(",", ":")))
+    recs["https://h0000.example.test"]["note"] = "x" * (cap - base)  # compact form is EXACTLY the cap
+    compact = json.dumps({"origins": recs}, separators=(",", ":")).encode()
+    assert len(compact) == cap
+    p = _raw_approvals(compact)
+    term.type("pin\n")
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    o = json.loads(out)
+    assert rc == 0 and o["pin_origin"]["status"] == "failed" and o["pin_origin"]["add_by_hand"]
+    assert open(p, "rb").read() == compact and os.path.exists(alt)
+
+
+def _edit_mid_prompt(monkeypatch, edit):
+    """Replace ``_ask`` so the user 'edits the approvals file' while the prompt is open, then types pin."""
+    def ask(fd, prompt):
+        edit()
+        return True
+    monkeypatch.setattr(enrol, "_ask", ask)
+
+
+def test_pin_does_not_recreate_a_removed_non_builtin_origin(env, monkeypatch, capsys, alt, term):
+    monkeypatch.setattr(auth, "BUILTIN_ORIGINS", {})
+    write_approvals({API: {"region": "eu-west-1"}, "https://keep.example.test": {"region": "us-east-1"}})
+    p = paths.default_approvals_file()
+    after = {"origins": {"https://keep.example.test": {"region": "us-east-1"}}}
+    _edit_mid_prompt(monkeypatch, lambda: write_approvals(after["origins"]))
+    before = json.dumps(after)
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "failed"
+    assert json.load(open(p)) == json.loads(before)
+
+
+@pytest.mark.parametrize("changed", [{"region": "eu-west-1", "client_id": "otherclient9"},
+                                     {"region": "us-east-1"}])
+def test_pin_refuses_a_record_changed_mid_prompt(env, monkeypatch, capsys, alt, term, changed):
+    write_approvals({API: {"region": "eu-west-1"}})
+    _edit_mid_prompt(monkeypatch, lambda: write_approvals({API: changed}))
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "failed"
+    assert json.load(open(paths.default_approvals_file())) == {"origins": {API: changed}}
+
+
+class _BrokenStderr:
+    def write(self, s):
+        raise BrokenPipeError
+
+    def flush(self):
+        raise BrokenPipeError
+
+
+def test_broken_stderr_never_turns_a_saved_credential_into_a_failure(env, monkeypatch, capsys, alt, term):
+    monkeypatch.setattr("sys.stderr", _BrokenStderr())
+    term.type("no\n")
+    monkeypatch.setattr(enrol, "_open", ok_fake())
+    rc = cli.main(["enrol", env.invite, "--credentials-file", alt, "--pin-origin"])
+    out = capsys.readouterr().out
+    o = json.loads(out)
+    assert rc == 0 and o["pin_origin"]["add_by_hand"] and os.path.exists(alt)
+
+
+def test_none_stderr_is_tolerated(env, monkeypatch, capsys, alt):
+    monkeypatch.setattr("sys.stderr", None)
+    monkeypatch.setattr(enrol, "_open", ok_fake())
+    assert cli.main(["enrol", env.invite, "--credentials-file", alt]) == 0
+
+
+def test_interrupt_in_first_post_link_warning_still_reports_pin_origin(env, monkeypatch, capsys, alt):
+    def boom(msg):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(enrol, "_warn", boom)
+    monkeypatch.setattr(enrol, "_open", ok_fake())
+    rc = cli.main(["enrol", env.invite, "--credentials-file", alt])
+    o = json.loads(capsys.readouterr().out)
+    assert rc == 0 and o["pin_origin"]["status"] == "needed" and o["pin_origin"]["add_by_hand"]
+
+
+def test_interrupted_run_does_not_claim_a_temp_when_it_was_unlinked(env, monkeypatch, capsys, alt):
+    seen = []
+    real = enrol._warn
+
+    def warn(msg):
+        seen.append(msg)
+        if len(seen) == 1:
+            raise KeyboardInterrupt
+        real(msg)
+    monkeypatch.setattr(enrol, "_warn", warn)
+    monkeypatch.setattr(enrol, "_open", ok_fake())
+    rc = cli.main(["enrol", env.invite, "--credentials-file", alt])
+    capsys.readouterr()
+    assert rc == 0 and not any("temp file may remain" in m for m in seen)
+
+
+def test_ask_declines_from_a_background_process_group_without_touching_the_tty(env, monkeypatch, capsys, alt, term):
+    monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp() + 1)
+    term.type("pin\n")
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert rc == 0 and json.loads(out)["pin_origin"]["status"] == "declined" and term.shown() == ""
+    assert not os.path.exists(paths.default_approvals_file())
+
+
+def test_ask_flushes_type_ahead_before_prompting(env, monkeypatch, capsys, alt, term):
+    import termios
+    flushed = []
+    monkeypatch.setattr(termios, "tcflush", lambda fd, how: flushed.append(how))
+    term.type("pin\n")
+    rc, out, _ = go(monkeypatch, capsys, ok_fake(), env.invite, "--credentials-file", alt, "--pin-origin")
+    assert flushed == [termios.TCIFLUSH] and json.loads(out)["pin_origin"]["status"] == "pinned"
