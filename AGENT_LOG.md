@@ -17670,3 +17670,67 @@ probes.**" paragraph after it.
 **Follow-ups filed:** a dedicated non-agent operator identity for runbook probes; probe-safety wording (also never send
 `on_behalf_of` or release with `If-Match`; project admin/manager roles bypass the owner check; "any caller" = any
 project writer).
+## 2026-11-29 — CCPLUGIN-65 (fe761104-c026-4e67-bca6-2d4ee06aabf7): credential-guard deny message says it is a literal filename match
+
+**Task.** The plugin's PreToolUse credential guard denied a doc append that only *mentioned* one of the guarded
+filenames, and its message gave no hint that rewording a mention is legitimate. The deny `REASON`
+(`plugins/spec-keeper/lib/speckeeper/guard.py`) now says the block is a literal text match on a guarded file's name or
+path in the tool input, not a judgement about intent. It says that a call which only mentions such a file may be
+reworded and retried, and that reading, printing, copying or editing the files by any route or spelling is still
+forbidden. It echoes no path and names no workaround technique.
+
+**Matching set unchanged.** Only the `REASON` literal moved. `tests/plugin/test_guard.py` adds:
+- a 21-case deny/allow corpus;
+- sha256 pins of the source of `check`, `_needles`, `_names`, `_near_plugin`, `guarded_paths` and `_file_shaped`,
+  computed from `main`'s source, plus assertions on the matcher constants;
+- wording tests (no path or basename, no banned technique words, the "still forbidden" clause).
+
+No existing assertion changed. No plugin version bump.
+
+**Tier.** Floor T1 (plugin code; no route, param, env var or CLI flag). Escalated to **T3** because security returned
+CHANGES-REQUESTED on a code branch.
+
+**Gates.**
+- reviewer: APPROVED, with R1 (wording) and R2 (pin coverage); re-review after the fix: APPROVED.
+- security: CHANGES-REQUESTED P2 (the "reword and retry" clause did not forbid reaching the files under another
+  spelling). Its wording was applied verbatim, and security re-verified it: APPROVED.
+- data-reviewer: APPROVED (REASON is never persisted, spooled or sent).
+- reliability-reviewer: APPROVED (677-byte single stderr write < PIPE_BUF; fail-open unchanged).
+
+**Tests.** `TEST_DATABASE_URL=<own Postgres :55797>/specserver_test_feature_runner_ccp65b python -m pytest -q tests/plugin`
+→ `2570 passed, 44 warnings in 242.19s`. An earlier run showed 36 "relation does not exist" errors. That was my own
+killed run's orphaned pytest dropping tables on the shared database name, not the code. A fresh database name was
+clean.
+
+**Consumer surface.** `plugins/spec-keeper/README.md`, existing section "`auth.py` and the credential guard
+(CCPLUGIN-6)". Added under the bullet "A deny exits 2 with the reason on stderr": "The deny reason says the block is a
+literal filename match in the tool input, not a judgement about intent, and that rewording a call that merely mentions
+the name is fine; reaching the files by any other route or spelling is still forbidden (CCPLUGIN-65)." The message
+itself is the other consumer surface: the model reads it on every deny.
+
+**Follow-up (reliability-reviewer, P3).** If the stderr write in `hooks.py` raises (EPIPE), the deny becomes an
+allow. Filed as a separate task.
+
+## 2026-11-29 — CCPLUGIN-65 (fe761104-c026-4e67-bca6-2d4ee06aabf7): gate verdicts by sha, after the integrator's refusal
+
+The integrator refused `f12e8da` on two grounds. First, the T3 escalation makes the gate set cumulative, and
+test-engineer and documentation had not run. Second, no verdict named the sha it was given on. All six gates were then
+run against the committed **`f12e8da1ff779c605296b40d501533abbc380cb0`** (base `c14011c`):
+
+- reviewer: APPROVED at f12e8da.
+- security: APPROVED at f12e8da. Its earlier P2 was closed by its own re-verify.
+- test-engineer: APPROVED at f12e8da. It independently confirmed that the source pins equal `f12e8da~1`'s matchers.
+- documentation: APPROVED at f12e8da. No other consumer surface needs the line.
+- data-reviewer: APPROVED at f12e8da.
+- reliability-reviewer: APPROVED at f12e8da.
+
+Several gates found that `main` had moved to `d5b20bb` (CCPLUGIN-74, CCPLUGIN-66, f62c125e), so the branch was STALE.
+It was rebased onto `d5b20bb` with no conflicts, giving **`c94f9aa69f174b8621f2bdf6ea1f4e5dd9d5deb5`**:
+
+- Per-file `git patch-id --stable` for `guard.py`, `tests/plugin/test_guard.py` and `plugins/spec-keeper/README.md`
+  is identical to f12e8da.
+- `AGENT_LOG.md` differs only in diff context. Its added lines are byte-identical.
+- Pre-flight: exit 0.
+- `tests/plugin` on the rebased tree (own Postgres): `2570 passed, 44 warnings in 179.93s`.
+
+This entry is a follow-up prose commit on top of c94f9aa. Security re-checked the final head (see the report).
