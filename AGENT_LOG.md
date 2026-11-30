@@ -17830,3 +17830,30 @@ aws-infra's validate and plan, and no app code or test changed.
 - a231c570: `lock_alarms.tf` fmt drift.
 - c90520b0: AGENTS_API.md recipe to get a token into a shell variable without printing it or putting it in argv.
 
+## 2026-11-30 — CCPLUGIN-64 (80c75710-6765-4bb4-807a-d91826b7fd90): `speckeeper whoami --verify` / `ping` (re-applied on efd60e2)
+
+**Re-apply.** The integrator refused `agent/ccplugin-64-whoami-verify` @ a54ddd6: its verdicts were on 737094c
+(pre-rebase) and it conflicted with CCPLUGIN-60 in `tests/plugin/test_cli_wire.py`. Re-applied on `agent/ccplugin-64-v2`
+from main efd60e2; the conflict was two appended test sections, resolved by keeping both. All gates re-run on the new
+head. Plugin version not bumped (release bump follows 64 and 63). Follow-up 7d352d0a (use `GET .../members/me`) was
+NOT folded in: the deployed server answers that GET with 405 (route on main, not deployed), and adopting it changes the
+`verify` output contract. It stays a separate task.
+
+**What.** `whoami --verify` (alias `ping`) sends one read-only `GET /api/v1/projects/<slug>` through the existing
+`api.Client.request`, then reports `verify` {auth, status, project_access, username, groups, role, membership}.
+Identity comes from the cached token's unverified claims, charset-filtered. The token and every other claim are never
+printed. Plain `whoami` is unchanged and offline. A WAF HTML 403 goes to the normal WAF path (exit 5) and is never
+reported as `group_denied`. api.py was not touched (CCPLUGIN-60 owns it), and the plugin version was not bumped.
+
+**Tier (original run, gated on 737094c).** Estimated T2. The implementer measured T2, and the path floor recomputed from `git diff --name-only` is T2
+(new CLI flag and verb). The change was escalated to **T3** because reviewer, security and test-engineer returned
+CHANGES-REQUESTED on a code branch. Their findings were the WAF 403 misreported as `group_denied`, a second-mint
+AuthError losing the result, and README wording. Gates: reviewer, security, test-engineer, documentation,
+data-reviewer and reliability-reviewer. All of them re-verified the fixes and APPROVED.
+
+**Membership.** `membership` reports only what the project GET proves. `GET /projects/<slug>/members/me` (bfe9b038)
+now exists on main but is not deployed; adopting it is 7d352d0a.
+
+**Consumer surface.** `plugins/spec-keeper/README.md`, in the existing section "The `speckeeper` CLI (`cli.py`,
+`api.py`; CCPLUGIN-7)". The synopsis line `speckeeper whoami | version` became `speckeeper whoami [--verify] | ping |
+version`, and a paragraph directly below it documents the `verify` fields, exit codes and caveats.

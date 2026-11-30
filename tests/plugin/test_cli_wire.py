@@ -1920,3 +1920,156 @@ def test_stdout_failure_mutes_fd_1_when_it_is_real(env, monkeypatch):
     _export_env(env, b"# x\n")
     monkeypatch.setattr(sys, "stdout", Stdout())
     assert cli.main(["export"]) == 1 and called == [1]
+
+
+# ------------------------------------------------------------------------- whoami --verify / ping (CCPLUGIN-64)
+def _jwt(claims):
+    import base64
+    b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    return f"{b({'alg': 'none'})}.{b(claims)}.sigsecret"
+
+
+class JTok(Tok):
+    def __init__(self, claims):
+        super().__init__()
+        self.jwt = _jwt(claims)
+
+    def token(self):
+        return self.jwt
+
+
+def _verify_env(env, claims, fake=None):
+    t = JTok(claims)
+    env.fake = fake or Fake()
+    cli_client = lambda: (env.Cfg, client(env.fake, t))
+    return t, cli_client
+
+
+def test_verify_200_reports_identity_without_leaking_token(env, monkeypatch):
+    t, mk = _verify_env(env, {"username": "alice", "cognito:groups": ["spec-readers", "spec-writers"], "sub": "SUBSECRET"})
+    monkeypatch.setattr(cli, "_client", mk)
+    rc, out, err = env.go("whoami", "--verify")
+    v = json.loads(out)
+    assert rc == 0 and v["project"] == "proj" and v["agent"] == "envagent"
+    assert v["verify"] == {"auth": "token", "status": 200, "project_access": "read", "username": "alice",
+                           "groups": ["spec-readers", "spec-writers"], "role": "writer", "membership": "readable"}
+    assert [(r.get_method(), r.full_url) for r in env.fake.reqs] == [("GET", "https://api.example.test/api/v1/projects/proj")]
+    for leak in (t.jwt, t.jwt.split(".")[1], t.jwt.split(".")[2], "SUBSECRET"):
+        assert leak not in out and leak not in err
+    rc2, out2, _ = env.go("ping")
+    assert rc2 == 0 and json.loads(out2) == v
+
+
+def test_verify_404_and_403(env, monkeypatch):
+    _, mk = _verify_env(env, {"cognito:username": "bob", "cognito:groups": ["spec-readers"]},
+                        Fake(error=(404, "application/json", b'{"code":"not_found","message":"nope"}', {})))
+    monkeypatch.setattr(cli, "_client", mk)
+    rc, out, _ = env.go("ping")
+    v = json.loads(out)["verify"]
+    assert rc == 1 and v["status"] == 404 and v["membership"] == "not_member_or_missing" and v["project_access"] == "none"
+    assert v["username"] == "bob" and v["role"] == "reader" and "nope" not in out
+    _, mk = _verify_env(env, {}, Fake(error=(403, "application/json", b'{"code":"forbidden"}', {})))
+    monkeypatch.setattr(cli, "_client", mk)
+    rc, out, _ = env.go("whoami", "--verify")
+    v = json.loads(out)["verify"]
+    assert rc == 1 and v["membership"] == "group_denied" and v["project_access"] == "forbidden" and v["role"] is None
+
+
+def test_verify_auth_off_sends_no_authorization(env):
+    rc, out, _ = env.go("whoami", "--verify")
+    v = json.loads(out)["verify"]
+    assert rc == 0 and v["auth"] == "off" and v["username"] is None and v["groups"] == [] and v["role"] is None
+    assert "authorization" not in env.fake.last[2] and len(env.fake.reqs) == 1
+
+
+def test_verify_drops_hostile_claims(env, monkeypatch):
+    _, mk = _verify_env(env, {"username": "x" * 129, "cognito:username": "bad\nname",
+                              "cognito:groups": ["spec-admins", "a b", 5, None, "y" * 129, "\x1b[31m"]})
+    monkeypatch.setattr(cli, "_client", mk)
+    v = json.loads(env.go("ping")[1])["verify"]
+    assert v["username"] is None and v["groups"] == ["spec-admins"] and v["role"] == "admin"
+    _, mk = _verify_env(env, {"username": 7, "cognito:groups": "spec-admins"})
+    monkeypatch.setattr(cli, "_client", mk)
+    v = json.loads(env.go("ping")[1])["verify"]
+    assert v["username"] is None and v["groups"] == [] and v["role"] is None
+    _, mk = _verify_env(env, {"cognito:groups": [f"g{i}" for i in range(40)] })
+    monkeypatch.setattr(cli, "_client", mk)
+    assert len(json.loads(env.go("ping")[1])["verify"]["groups"]) == 32
+
+
+def test_verify_auth_error_and_other_errors_use_existing_handlers(env, monkeypatch):
+    class Bad:
+        def token(self):
+            raise auth.AuthError("no creds")
+        def invalidate(self):
+            pass
+    monkeypatch.setattr(cli, "_client", lambda: (env.Cfg, client(Fake(), Bad())))
+    rc, out, _ = env.go("ping")
+    assert rc == 1 and json.loads(out)["error"]["code"] == "auth"
+    monkeypatch.setattr(cli, "_client", lambda: (env.Cfg, client(Fake(error=(503, "application/json", b"{}", {})))))
+    rc, out, _ = env.go("whoami", "--verify")
+    assert rc == 6 and "verify" not in json.loads(out)
+
+
+def test_plain_whoami_still_sends_nothing(env):
+    env.go("whoami")
+    assert not env.fake.reqs
+
+
+def test_verify_waf_html_403_is_exit_5_not_group_denied(env, monkeypatch):
+    _, mk = _verify_env(env, {"username": "alice"},
+                        Fake(error=(403, "text/html", b"<html>cloudflare blocked</html>", {})))
+    monkeypatch.setattr(cli, "_client", mk)
+    rc, out, _ = env.go("whoami", "--verify")
+    assert rc == 5 and "group_denied" not in out and "verify" not in json.loads(out)
+
+
+def test_verify_second_token_call_autherror_keeps_result(env, monkeypatch):
+    class Twice(Tok):
+        n = 0
+        def token(self):
+            Twice.n += 1
+            if Twice.n > 1:
+                raise auth.AuthError("remint failed")
+            return _jwt({"username": "alice"})
+    env.fake = Fake()
+    monkeypatch.setattr(cli, "_client", lambda: (env.Cfg, client(env.fake, Twice())))
+    rc, out, err = env.go("ping")
+    v = json.loads(out)["verify"]
+    assert rc == 0 and v["status"] == 200 and v["username"] is None and v["groups"] == [] and v["role"] is None
+    assert "alice" not in out and "sigsecret" not in out + err
+
+
+def test_verify_persistent_401_after_remint_errors_without_token(env, monkeypatch):
+    t, mk = _verify_env(env, {"username": "alice", "sub": "SUBSECRET"},
+                        Fake(error=(401, "application/json", b'{"code":"unauthorized"}', {})))
+    monkeypatch.setattr(cli, "_client", mk)
+    rc, out, err = env.go("ping")
+    assert rc == 1 and len(env.fake.reqs) == 2 and t.inv == 1 and "verify" not in json.loads(out)
+    for leak in (t.jwt, t.jwt.split(".")[1], "SUBSECRET"):
+        assert leak not in out and leak not in err
+
+
+def test_verify_network_error_exit_1(env, monkeypatch):
+    def boom(req, timeout=None):
+        raise urllib.error.URLError(ConnectionRefusedError())
+    env.fake = boom
+    monkeypatch.setattr(cli, "_client", lambda: (env.Cfg, client(boom)))
+    rc, out, _ = env.go("whoami", "--verify")
+    assert rc == 1 and json.loads(out)["error"]["code"] == "network"
+
+
+def test_verify_keeps_global_agent_flag(env):
+    rc, out, _ = env.go("--agent", "xagent", "whoami", "--verify")
+    assert rc == 0 and json.loads(out)["agent"] == "xagent"
+
+
+def test_verify_non_jwt_token_gives_null_identity(env, monkeypatch):
+    class Junk(Tok):
+        def token(self):
+            return "not.@@@base64!!.x"
+    env.fake = Fake()
+    monkeypatch.setattr(cli, "_client", lambda: (env.Cfg, client(env.fake, Junk())))
+    rc, out, _ = env.go("ping")
+    v = json.loads(out)["verify"]
+    assert rc == 0 and v["username"] is None and v["groups"] == [] and v["role"] is None

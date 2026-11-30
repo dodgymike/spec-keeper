@@ -3,7 +3,8 @@
     speckeeper hook <Event>                        (Claude Code hooks; never fails, never prints)
     speckeeper spool-send                          (the detached telemetry sender a hook starts; never prints)
     speckeeper version
-    speckeeper whoami
+    speckeeper whoami [--verify]                   (--verify, or ``ping``: GET the project, report role/access; CCPLUGIN-64)
+    speckeeper ping
     speckeeper claim-next [--epic E] [--sprint active|backlog|none|KEY] [--priority-max P1] [--lease-ttl S]
     speckeeper renew <task> [--lease-ttl S]
     speckeeper complete <task> --commit SHA [--tests-file F] [--proof-file F] [--repo R]
@@ -305,7 +306,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--agent", help="your agent slug (default: $SPECKEEPER_AGENT, then $AGENT_USERNAME)")
     sub = p.add_subparsers(dest="verb", required=True)
     sub.add_parser("version")
-    sub.add_parser("whoami")
+    w = sub.add_parser("whoami")
+    w.add_argument("--verify", action="store_true", help="mint a token, GET the project (read-only), report role/access")
+    sub.add_parser("ping", help="alias for whoami --verify")
     c = sub.add_parser("claim-next"); c.add_argument("--epic"); c.add_argument("--priority-max")
     c.add_argument("--sprint", help="only tasks in this sprint: a sprint key, backlog, active or none "
                                     "(needs a server with sprints, deployed in wave 28 or later)")
@@ -412,6 +415,48 @@ def _with_intent(key: str, t, event: str, project: str, agent: str, extra: dict 
     return 0
 
 
+_CLAIM_STR = re.compile(r"[A-Za-z0-9._@:+-]{1,128}")
+_ROLES = (("spec-admins", "admin"), ("spec-writers", "writer"), ("spec-readers", "reader"))  # default group names
+
+
+def _claim_str(v):
+    return v if isinstance(v, str) and _CLAIM_STR.fullmatch(v) else None
+
+
+def _identity(c, auth) -> dict:
+    """username / groups / role from the cached token's UNVERIFIED claims. Never the token or any other claim;
+    every value is charset-checked, anything else is dropped."""
+    try:
+        cl = auth._claims(c.tokens.token())
+    except auth.AuthError:  # the GET already succeeded; do not lose the result to a failed re-mint
+        return {"username": None, "groups": [], "role": None}
+    user = _claim_str(cl.get("username")) or _claim_str(cl.get("cognito:username"))
+    raw = cl.get("cognito:groups")
+    groups = [g for g in (_claim_str(x) for x in raw[:32]) if g] if isinstance(raw, list) else []
+    role = next((r for g, r in _ROLES if g in groups), None)
+    return {"username": user, "groups": groups, "role": role}
+
+
+def _verify(cfg, c, args, api, auth) -> int:
+    """GET the project itself (read-only; needs read on it) and report what is knowable. This does not call
+    ``GET .../members/me`` (not yet deployed; follow-up 7d352d0a), so 404 cannot tell not-a-member from
+    no-such-project and no per-project role is reported."""
+    out = {"project": cfg.project, "api": cfg.api, "agent": _agent_or_none(args)}
+    status, perm = 200, "read"
+    try:
+        c.request("GET", "")
+    except api.ApiError as e:
+        if e.waf or e.status not in (403, 404):
+            raise
+        status, perm = e.status, ("forbidden" if e.status == 403 else "none")
+    ident = _identity(c, auth) if c.tokens is not None else {"username": None, "groups": [], "role": None}
+    member = {200: "readable", 404: "not_member_or_missing", 403: "group_denied"}[status]
+    out["verify"] = {"auth": "token" if c.tokens is not None else "off", "status": status, "project_access": perm,
+                     **ident, "membership": member}
+    _emit(out)
+    return 0 if status == 200 else EXIT["error"]
+
+
 def run(argv: list[str]) -> int:
     from speckeeper import api, auth
     args = _parser().parse_args(argv)
@@ -423,6 +468,8 @@ def run(argv: list[str]) -> int:
         return enrol.run(args)
     cfg, c = _client()
     try:
+        if args.verb == "ping" or (args.verb == "whoami" and args.verify):
+            return _verify(cfg, c, args, api, auth)
         if args.verb == "whoami":  # the agent the mutations would send (same resolution, never fatal)
             _emit({"project": cfg.project, "api": cfg.api, "agent": _agent_or_none(args)})
             return 0

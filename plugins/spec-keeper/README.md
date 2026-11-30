@@ -537,9 +537,21 @@ speckeeper [--agent SLUG] lock release <resource> --fence N
 speckeeper import <file|-> [--dry-run]                     # a SPEC.md or a JSON export document (CCPLUGIN-60)
 speckeeper export [--json] [-o PATH]                       # the SPEC.md mirror (or JSON document), CCPLUGIN-60
 speckeeper enrol <invite-file|-|enrollment-url> [--allow-admin]   # redeem an enrollment token (CCPLUGIN-59)
-speckeeper whoami | version
+speckeeper whoami [--verify] | ping | version             # --verify / ping: GET the project, report role (CCPLUGIN-64)
 speckeeper spool-send                                      # internal: the detached telemetry sender, started by hooks
 ```
+
+`whoami --verify` (alias `ping`) mints a token and does one read-only `GET` of the project, then prints the usual
+`whoami` fields plus `verify`: `auth` (`token`/`off`), `status` (200/403/404), `project_access` (`read`/`none`/
+`forbidden`), `username`, `groups`, `role` (admin/writer/reader from the default group names, else null) and
+`membership` (`readable`/`not_member_or_missing`/`group_denied`). The server cannot say whether a 404 is "not a
+member" or "no such project", and `--verify` reports no per-project role (it does not call `members/me` yet). Exit 0 only on 200; a 404, or a 403 from
+the server itself (`group_denied`), still prints `verify` and exits 1. Any other error, including a Cloudflare/WAF
+HTML 403 (never reported as `group_denied`; it exits 5), uses the usual error JSON and exit codes. A 404 from a wrong
+API base also reads as `not_member_or_missing`. No token or other claim is
+printed. A 200 / `membership: "readable"` does not prove membership: global admins bypass it, and any reader gets 200
+when project isolation is off. `username`, `groups` and `role` come from the token's unverified, client-decoded
+claims, and `username` may be an opaque id. Plain `whoami` stays offline.
 
 `spool-send` is not for people or models to run: `SessionStart` starts it (see the spool section below). It never
 prints and always exits 0.
