@@ -379,8 +379,10 @@ class Task(Base):
     project: Mapped[Project] = relationship(back_populates="tasks")
     epic: Mapped[Epic | None] = relationship(back_populates="tasks")
     sprint: Mapped["Sprint | None"] = relationship("Sprint")
+    # d0aacd6f: tags read back SORTED by key, the order every writer stores
+    # (DynamoDB keeps its list as written), so both backends return one order.
     tags: Mapped[list["Tag"]] = relationship(
-        secondary="task_tags", back_populates="tasks"
+        secondary="task_tags", back_populates="tasks", order_by="Tag.key"
     )
     commits: Mapped[list["CommitRef"]] = relationship(
         back_populates="task", cascade="all, delete-orphan"

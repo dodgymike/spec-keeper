@@ -3221,7 +3221,7 @@ class DynamoBackend:
             version=int(_pyify(base.get("version", 1))),
             jira_issue_key=base.get("jira_issue_key"),
             jira_sync_error=base.get("jira_sync_error"),
-            tags=list(base.get("tags", [])),
+            tags=sorted(base.get("tags") or []),  # d0aacd6f: sorted on read, legacy items too
             commits=[CommitRefDTO(sha=c["sha"], repo=c.get("repo"),
                                   test_summary=c.get("test_summary"),
                                   created_at=_dt(c["created_at"])) for c in commits],
@@ -5346,7 +5346,8 @@ class DynamoBackend:
                     client_change_allowed: bool = True) -> TaskDTO:
         meta = self._project_item(slug)
         data = dict(data)
-        tags = data.pop("tags", []) or []
+        # d0aacd6f: de-duplicated and SORTED, the order Postgres reads back.
+        tags = sorted(dict.fromkeys(data.pop("tags", []) or []))
         epic_key = data.pop("epic_key", None)
         epic_item = None
         if epic_key:
@@ -5600,6 +5601,12 @@ class DynamoBackend:
                         checks = checks[1:]
                 else:
                     base.pop(CL.CLIENT_ATTR, None)
+            if "tags" in data:
+                # d0aacd6f: REPLACE the tag set, de-duplicated and SORTED as on
+                # Postgres. Tags live only on this item (``tag`` filters it in
+                # memory; no GSI or index item carries them), so the
+                # version-guarded Put below is the whole write.
+                data["tags"] = sorted(dict.fromkeys(data["tags"] or []))
             for k, v in data.items():
                 base[k] = v
             # SPRINT-5: from the item AS READ (its version is cur_v), before
@@ -9828,7 +9835,7 @@ class DynamoBackend:
         for key, pt in deduped.items():
             # De-duplicate parsed tags (order-preserving) to match the Postgres
             # many-to-many, which holds each (task, tag) association only once.
-            desired_tags = list(dict.fromkeys(pt.tags or []))
+            desired_tags = sorted(dict.fromkeys(pt.tags or []))  # d0aacd6f: sorted
             existing = existing_tasks.get(key)
             if existing is None:
                 pubid = _uuid()
@@ -10374,7 +10381,7 @@ class DynamoBackend:
             component=t.get("component"), proof_cmd=t.get("proof_cmd"),
             section=t.get("section", "backlog"),
             position=_pyify(t.get("position", 1000.0)),
-            epic_key=t.get("epic_key"), tag_keys=list(t.get("tags", [])),
+            epic_key=t.get("epic_key"), tag_keys=sorted(t.get("tags") or []),
         ) for t in tasks]
         return render_spec(project.get("name") or slug, epic_views, task_views)
 
@@ -11142,7 +11149,7 @@ class DynamoBackend:
                 "proof_cmd": t.get("proof_cmd"), "status_note": t.get("status_note"),
                 "section": t.get("section", "backlog"),
                 "position": _pyify(t.get("position", 1000.0)),
-                "tags": list(t.get("tags", [])),
+                "tags": sorted(t.get("tags") or []),  # d0aacd6f: sorted on read
                 "created_at": _dt(t.get("created_at")),
                 "updated_at": _dt(t.get("updated_at")),
                 "completed_at": _dt(t.get("completed_at")),
@@ -11387,7 +11394,7 @@ class DynamoBackend:
             pubid = t.get("public_id") or _uuid()
             section = t.get("section") or "backlog"
             position = t.get("position", 1000.0) if t.get("position") is not None else 1000.0
-            desired_tags = list(dict.fromkeys(t.get("tags") or []))
+            desired_tags = sorted(dict.fromkeys(t.get("tags") or []))  # d0aacd6f: sorted
             want = t["_client"]
             existing = existing_tasks.get(pubid)
             status = t.get("status") or "todo"

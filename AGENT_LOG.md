@@ -17440,3 +17440,42 @@ tests it proposed were added verbatim (sprint dates as it ran them). reviewer ch
 - Process slip: the round-2 commit was created after the pre-flight had returned 1 (stale base), because the commands
   were chained with `;`. It was never merged. I rebased onto main and re-ran the pre-flight, which passed, before the
   next commit. Every commit since is gated with `&&`.
+
+## 2026-11-29 — d0aacd6f: PATCH a task's tags (TaskPatch.tags) on both adapters (feature-runner)
+
+**What.** `PATCH /projects/{slug}/tasks/{id} {"tags": [...]}` REPLACES the tag set (`[]` clears, omitted keeps),
+validated like create (`List(Str)`), bumping `version` under If-Match (412) on both backends. Tags are de-duplicated
+and stored SORTED by every writer (create, PATCH, both imports) and read back sorted on both backends (Postgres
+`order_by=Tag.key`; DynamoDB sorts at the task DTO, JSON export and SPEC.md render, so legacy caller-order items read
+sorted too). Postgres `_get_or_create_tag` is `INSERT ... ON CONFLICT DO NOTHING` + re-select, and tag rows are created
+in sorted order on create and PATCH, so concurrent writers introducing the same new tags neither 500 nor deadlock. The
+tag plan in the task description was NOT applied (spec-keeper applies it once this ships).
+
+**Tier.** Estimated T3, measured T3 (`app/storage/**`, `app/models.py`, `app/services.py`; also T2 by the new request
+field). Surprises: 2 (create did not de-dup and its tag creation was race-unsafe; tag order had no cross-backend
+contract), forcing T3 regardless. Implemented by the feature-runner directly, no implementer subagent, because the
+session was near its subagent limit; every gate was a separately spawned agent.
+
+**Gates.** Round 1 on a5dcb6a: reviewer APPROVE, security APPROVE, test-engineer PASS, documentation APPROVE,
+data-reviewer CHANGES-REQUESTED (P1 cross-backend tag order), reliability-reviewer CHANGES-REQUESTED (P2 create-vs-PATCH
+deadlock, measured 53/120 503s). Round 2 on 74791aa (after a rebase): all approve except data-reviewer
+CHANGES-REQUESTED (P1 legacy DynamoDB items read in caller order). Round 3 on 71eb28d: reviewer APPROVE, security
+APPROVE, data-reviewer APPROVE, reliability-reviewer APPROVE, test-engineer PASS, documentation APPROVE. The branch was
+then rebased onto main d6748e9 for this log commit; `git range-diff` shows only shifted context lines. On the rebased
+tree (with 9e44bf07 claim_task underneath), slice `-k "tag or import or export or changelog or ports or specmd or
+claim_by_id or patch"`, both backends: `746 passed, 37 skipped, 8308 deselected, 8 warnings in 620.31s`.
+
+**Process slip.** The round-2 commit was first created on a stale base: the pre-flight printed STALE but my shell
+chained the commit with `;`. It was rebased before any gate saw it, and later commits gate on the pre-flight exit code.
+
+**Tests.** Full suite on 71eb28d, both backends, own Postgres :55977 + DynamoDB Local :8977:
+`8551 passed, 468 skipped, 55 warnings in 5857.54s (1:37:37)`; 1889 `[dynamodb]` params collected.
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing section "Optimistic locking (avoid lost updates)": added the
+paragraph "**Change a task's tags** with `PATCH .../tasks/{id} {"tags": [...]}` ..." plus a curl example; and in the
+pre-existing "Create a task" curl body, the `"tags"` line now notes it is replaceable later by PATCH. OpenAPI:
+`TaskPatch.tags` description in `app/schemas.py`.
+
+**Follow-ups filed (S3, tags set at create):** 1db572ce cap tag inputs on create/PATCH/import (P2); b997b5fe import
+`_tag` helpers race-safe and globally sorted (P3); 88de22ac DynamoDB reads de-dupe tags and tolerate non-string
+legacy tags (P3); ba89f285 test gaps (sprint-pointer list path; `order_by` mutant) (P3).
