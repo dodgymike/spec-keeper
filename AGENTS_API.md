@@ -2446,8 +2446,13 @@ these endpoints (see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI")
 curl -s -X POST $B/projects/corsearch/import \
   --data-binary @SPEC.md -H 'Content-Type: text/markdown'
 # -> 200 {"total":43,"created":43,"updated":0,"unchanged":0,"failed":[],
-#         "epics_created":5,"epics_updated":0,
+#         "epics_created":5,"epics_updated":0,"warnings":[],"warnings_total":0,
 #         "message":"imported: 43 task(s) created, 0 updated, 0 unchanged; ..."}
+# A `### ` heading that is not an epic heading is NOT an error (still 200) but is reported:
+# -> 200 {..., "warnings":[{"heading":"BOOT — bootstrap",
+#         "message":"not an epic heading, so the tasks under it get no epic; expected `### EPIC <KEY> — <title>` (did you mean `### EPIC BOOT — bootstrap`?)."}],
+#         "warnings_total":1,
+#         "message":"imported: ... 0 updated. 1 heading(s) not recognised (see warnings)."}
 
 # Render the backlog back to a SPEC.md mirror (the `# <title>` line is the project's `name`, else its slug;
 # a SPEC.md import never stores the file's title: set the name at project create, with a project admin's
@@ -2457,13 +2462,49 @@ curl -s $B/projects/corsearch/export > SPEC.md
 # Dry-run: what would change vs a local SPEC.md (adoption safety)?
 curl -s -X POST $B/projects/corsearch/export/diff \
   --data-binary @SPEC.md -H 'Content-Type: text/markdown'
-# -> {"message":"diff vs posted: 0 new ([]), 0 only-in-server ([]), 1 changed (['API-2'])."}
+# -> {"message":"diff vs posted: 0 new ([]), 0 only-in-server ([]), 1 changed (['API-2']); epics: 0 new ([]), 0 only-in-server ([]), 0 changed ([]).",
+#     "warnings":[],"warnings_total":0}   # = unrecognised `### ` headings in the posted file, as for import
 ```
 
-The parser understands the observed dialects: `[ ] [~] [x] [-]` checkboxes, `**KEY · Title**`,
-epic headings (`### EPIC NAME — desc`), trailing `(BE, P0, blocked)` metadata, and `_Proof: <cmd>_`
-lines — plus, for a `proof_cmd` containing embedded newlines, a fenced `_Proof:_` block instead of
-the single-line form:
+The parser grammar (`app/specmd.py`), line by line:
+
+- `# Title` — the first H1 is the project title.
+- `## Heading` — a section; it resets the current epic. Mapping, case-insensitive substring, first
+  match wins: contains `complete`/`done` -> `completed`; `in progress`/`in-progress` -> `in_progress`;
+  `to do`/`to-do`/`todo` -> `to_do`; anything else -> `backlog`.
+- `### EPIC KEY — title` — an epic; the tasks below it belong to it. The literal `EPIC` keyword is
+  required and case-sensitive (`### Epic X`, `### X — desc` are NOT epics); `EPIC: KEY - title` is
+  also accepted; the separator is `—` or `-` (and may be omitted, then title = key); the `-`
+  separator needs a space before it (else `EPIC X-title` absorbs it into the key). The key matches
+  `[A-Za-z][\w-]*` and is upper-cased; the title defaults to the key AS TYPED (not upper-cased),
+  also when the title after the separator is empty. The epic takes the section of the `##` above it
+  and lasts until the next `##` or `###`. **Any other `### ` heading is not an epic: its tasks get no
+  epic, and it is reported in the response's `warnings`** (import and diff; the status stays 200),
+  with the corrected heading suggested when it looks like `KEY — desc` (not for a bare `EPIC` key or
+  a heading containing a backtick).
+- `- [ ] KEY · Title` — a task (`-` or `*` bullet; leading whitespace is allowed, so an indented
+  `- [ ]` line is also a task line). Checkbox: `[ ]` todo, `[~]` in_progress,
+  `[x]`/`[X]` done, `[-]` superseded. The key must start with an upper-case letter
+  (`[A-Z][A-Za-z0-9]*(-[A-Za-z0-9]+)*`) and be followed by `·`, `:`, `—` or `-` plus whitespace;
+  with no such key the task gets a synthetic `AUTO-<first 6 hex chars of sha1(title)>` key.
+  Gotcha: any capitalised first word followed by `:` or ` - ` becomes the key (`- [ ] Fix: thing`
+  -> key `Fix`). `**bold**` is stripped (from continuation lines too).
+- Metadata (tokens are case-insensitive): every parenthesised group such as `(BE, P0, blocked)`
+  whose tokens ALL classify is consumed, not only the first; a group is consumed only if EVERY token is a component
+  (`FE BE ML AWS INFRA DOCS OPS INVESTIGATION`), a priority (`P0`–`P3`) or a status word (`done`,
+  `complete`, `completed`, `in progress`, `wip`, `blocked`, `deferred`, `superseded`, `cancelled`,
+  `canceled`); a status word overrides the checkbox (`complete`/`completed` -> done, `wip`/`in progress`
+  -> in_progress, `canceled` -> cancelled). `INFRA`/`DOCS`/`OPS`/`INVESTIGATION` are stored as
+  `Infra`/`Docs`/`Ops`/`Investigation`. The same tokens as a trailing ` — BE, P0` (the
+  form export writes) are read likewise. Prose parentheses are left in the title.
+- `_Proof: cmd_` — the task's `proof_cmd`, on the task line or an indented line below.
+- Indented lines below a task that are not themselves checkbox lines are its `description` (see the
+  escaping notes below). Unindented lines that are neither tasks nor headings (prose, the `>` legend)
+  are ignored, and indented lines before any task are dropped.
+
+Observed dialects such as `**KEY · Title**` are therefore accepted. For a `proof_cmd` containing
+embedded newlines, a fenced `_Proof:_` block replaces the single-line form (a `### ` line inside it
+is never a heading):
 
     - [x] KEY · Title
       _Proof:_
@@ -2497,6 +2538,17 @@ structured so an agent can self-verify:
 
 - `total` = `created` + `updated` + `unchanged` + `failed`. A re-import of an identical file makes
   **no writes** and reports every task as `unchanged` (idempotent; no version bump).
+- `warnings` (`[{"heading","message"}]`) lists SPEC.md `### ` headings that are not `### EPIC <KEY> — <title>`
+  (e.g. `### BOOT — desc`): the tasks under one were imported with **no epic**. It never changes the
+  status (200, not 207) and is always `[]` for a JSON import; `export/diff` returns it too. `warnings`
+  holds at most the first 50; `warnings_total` is the full count (the message uses it). `message`
+  quotes a `(did you mean ...?)` corrected heading when the heading looks like `KEY — desc` or
+  `KEY - desc`, but omits it for a bare `EPIC` key (`### EPIC — x`) and for any heading containing a
+  backtick.
+  `export/diff` also compares epics by key (`epics: N new / N only-in-server / N changed`; only a
+  title change is "changed" — an epic's move between `##` sections or reorder, which an import DOES
+  apply (it overwrites title, section and position), is not reported); each epic list in the message
+  is cut at 20 keys (`, +N more`).
 - A malformed individual task (e.g. an empty title) is reported in `failed`
   (`[{"task_key_or_line","error"}]`) and the request returns **207 Multi-Status** — the other tasks
   still import. Only a genuine backend fault returns 5xx.

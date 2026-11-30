@@ -6851,3 +6851,16 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   `app/services.py` still use a plain ORM insert (a pre-existing 500 on collision; follow-up filed).
 - **DynamoDB** stores tags only as a list on the task item; `?tag=` filters it in memory and every task GSI projects
   `ALL`, so the existing version-guarded Put is the whole write. No index or marker item carries tags.
+## 2026-11-29 — CCPLUGIN-61 (52a5657e): unrecognised SPEC.md headings are warnings, not failures
+
+- **A `### ` heading that is not `### EPIC <KEY> — <title>` is reported in a new `warnings` list** on
+  `POST .../import` (markdown) and `POST .../export/diff`, with the corrected heading suggested where it looks like
+  `KEY — desc`. It is not a `failed` row and does not make the import 207: nothing was rejected, the tasks under it
+  were imported (epic-less). The `message` names the count, so a caller that prints only the message still sees it.
+- **Capped at 50 entries plus `warnings_total`.** Uncapped, a 4 MiB body of `### x` lines produced ~90 MB of JSON,
+  past the 6 MB Lambda response cap, i.e. a 5xx after the import had already written (security + reviewer P1).
+  The diff message's epic lists are cut at 20 keys x 200 chars for the same reason.
+- **The epic diff compares titles only**; section moves/reorders (which an import applies) are documented as not
+  reported rather than added here (data-reviewer P3, follow-up filed).
+- **Who decided.** The feature-runner proposed warnings-at-200; reviewer and reliability-reviewer agreed; the caps
+  came from the security and reviewer P1s.

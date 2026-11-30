@@ -155,6 +155,11 @@ class ParsedSpec:
     title: str | None = None
     epics: dict[str, ParsedEpic] = field(default_factory=dict)
     tasks: list[ParsedTask] = field(default_factory=list)
+    # CCPLUGIN-61: ``### `` headings that are not epic headings. The tasks under
+    # one get no epic; each entry is ``{"heading", "message"}``.
+    # Capped at ``_WARNINGS_MAX`` entries; ``warnings_total`` counts them all.
+    warnings: list[dict] = field(default_factory=list)
+    warnings_total: int = 0
 
 
 def _section_of(heading: str) -> str:
@@ -174,6 +179,29 @@ def _epic_key_from_heading(heading: str) -> tuple[str, str] | None:
     if not m:
         return None
     return m.group(1).upper(), (m.group(2) or m.group(1)).strip()
+
+
+_HEADING_MAX = 200
+_WARNINGS_MAX = 50
+_LOOSE_EPIC_RE = re.compile(
+    r"^(?:epic[:\s]+)?(?P<key>[A-Za-z][\w-]*)(?:\s*—\s*|\s+-\s+)(?P<title>.*)$",
+    re.IGNORECASE)
+
+
+def _unrecognised_heading_warning(heading: str) -> dict:
+    """The warning for a ``### `` heading ``_epic_key_from_heading`` rejected."""
+    flat = " ".join(heading.splitlines()).strip()
+    shown = flat if len(flat) <= _HEADING_MAX else flat[: _HEADING_MAX - 1] + "…"
+    msg = ("not an epic heading, so the tasks under it get no epic; "
+           "expected `### EPIC <KEY> — <title>`")
+    m = _LOOSE_EPIC_RE.match(flat)
+    # No suggestion for a bare ``EPIC`` key (regex backtracking would yield
+    # ``EPIC EPIC``) or a heading with a backtick (it is quoted in backticks).
+    if m and m.group("key").upper() != "EPIC" and "`" not in flat:
+        title = m.group("title").strip()
+        fixed = f"### EPIC {m.group('key').upper()}" + (f" — {title}" if title else "")
+        msg += f" (did you mean `{fixed[:_HEADING_MAX]}`?)"
+    return {"heading": shown, "message": msg + "."}
 
 
 def _synth_key(title: str) -> str:
@@ -388,6 +416,9 @@ def parse_spec(text: str) -> ParsedSpec:
                 )
             else:
                 epic_key = None
+                spec.warnings_total += 1
+                if len(spec.warnings) < _WARNINGS_MAX:
+                    spec.warnings.append(_unrecognised_heading_warning(line[4:]))
             continue
 
         m = _TASK_RE.match(line)
