@@ -172,11 +172,12 @@ class TasksCollection(MethodView):
                 slug, data, ("client_id", "epic_key")))
         # Best-effort Jira auto-sync (never raises). No-op — and NO outbound Jira
         # call — when the project has no/disabled Jira config (a single cheap
-        # get_jira_config singleton read). Re-read so the response reflects any
-        # jira_issue_key / jira_sync_error the sync wrote (record_jira_sync does
-        # not bump version, so the ETag is unchanged).
-        sync_task_created(slug, task)
-        task = current_app.storage.get_task(slug, task.public_id)
+        # get_jira_config singleton read). It returns the create's DTO with any
+        # jira_issue_key / jira_sync_error it recorded (record_jira_sync does
+        # not bump version, so the ETag is unchanged). 1eb7386d: NO re-read
+        # after the commit — on DynamoDB that read is eventually consistent and
+        # can miss the write or fail, turning a committed create into a 404/503.
+        task = sync_task_created(slug, task)
         # SPRINT-12: after the commit, from what was written (§7.3).
         sprint_policy.check_task(slug, task, project=project)
         return task

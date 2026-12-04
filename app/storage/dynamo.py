@@ -695,15 +695,17 @@ class DynamoBackend:
                 return items[:n]
             kwargs["ExclusiveStartKey"] = lek
 
-    def _transact(self, puts, raw=()):
+    def _transact(self, puts, raw=(), *, client_request_token=None):
         """``TransactWriteItems`` of Put actions.
 
         ``puts`` is a list of (item, condition_expr, names, values) tuples where
         condition_expr is a plain string (already using #alias / :val), names is
         ExpressionAttributeNames, values is a plain-python dict of
-        ExpressionAttributeValues (serialised here).
+        ExpressionAttributeValues (serialised here). ``client_request_token``
+        is passed through to ``_transact_raw`` (default: none sent).
         """
-        self._transact_raw([*self._put_actions(puts), *raw])
+        self._transact_raw([*self._put_actions(puts), *raw],
+                           client_request_token=client_request_token)
 
     def _put_actions(self, puts) -> list:
         """``_transact``'s ``(item, cond, names, values)`` tuples as raw Put
@@ -5466,10 +5468,16 @@ class DynamoBackend:
             change = self._change_item(slug, seq, "task", pubid, "upsert", 1,
                                        task_snapshot(self._task_dto(item)))
             try:
+                # 26b8439e: a fresh idempotency token per attempt (each attempt
+                # carries a new seq, so a new payload). botocore's own resend of
+                # THIS attempt after a lost response then reuses the token and
+                # DynamoDB answers success instead of tripping the
+                # attribute_not_exists(PK) guard on our own committed write.
                 self._transact([
                     (item, "attribute_not_exists(PK)", None, None),
                     (change, None, None, None),
-                ], raw=[*checks, *sprint_actions, *marks])
+                ], raw=[*checks, *sprint_actions, *marks],
+                    client_request_token=str(uuid.uuid4()))
                 break
             except Conflict as exc:
                 # Classified in the same order as a PATCH: the client override
@@ -5497,7 +5505,17 @@ class DynamoBackend:
                         "Task create kept conflicting on its client or sprint; "
                         "retry.") from exc
                 _txn_backoff(attempt)
-        return self._task_dto(item, effective=self._effective_for(slug, item))
+        # 1eb7386d: the task is committed; nothing below may turn that into an
+        # error. The effective client is read strongly as before, but a failed
+        # read falls back to the levels this create already read (its own
+        # override, the strongly read epic, META) instead of a 503.
+        try:
+            effective = self._effective_for(slug, item)
+        except BackendUnavailable:
+            effective = CL.effective_client_id(
+                cid or None, (epic_item or {}).get(CL.CLIENT_ATTR) or None,
+                meta.get(CL.CLIENT_ATTR))
+        return self._task_dto(item, effective=effective)
 
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
                  consistent: bool = False) -> TaskDTO:

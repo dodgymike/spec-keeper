@@ -2210,6 +2210,12 @@ class PostgresBackend:
             dto = _task_dto(task)
             record_change(project.id, "task", task.public_id, "upsert",
                           version=task.version, snapshot=task_snapshot(dto))
+            # 1eb7386d: the route answers from this DTO (no re-read after the
+            # commit), so build it from the row as stored, read back INSIDE the
+            # transaction: identical to a later GET (timestamps included), and
+            # nothing left to read once the create has committed.
+            db.session.refresh(task)
+            dto = _task_dto(task)
             db.session.commit()
         return dto
 

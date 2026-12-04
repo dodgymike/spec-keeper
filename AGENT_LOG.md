@@ -18256,3 +18256,60 @@ pytest -q tests/plugin -k version -p no:cacheprovider`, against my own postgres:
 **Consumer surface.** None new. The version is a manifest field that `claude plugin update` already keys on, and
 `speckeeper --version` already prints it. The plugin README has no changelog section (its "Releases." bullet describes
 the procedure), so the change list lives here and in the commit message.
+## 2026-12-04 — feature-runner: 1eb7386d a committed task create never answers 404/503 (+ 26b8439e folded in) (branch `agent/sls-1eb7386d-create-committed-read`)
+
+**Task.** 1eb7386d (P1, S2): `POST /tasks` re-read the new task after the commit with an eventually consistent
+`get_task`; on DynamoDB that read could miss the write (404) or be throttled (503) for a task that exists, which
+Postgres never does. Folded in 26b8439e (P2, S2): DynamoDB `create_task` sent no `ClientRequestToken`, so botocore's
+resend of a committed create tripped the create's own `attribute_not_exists(PK)` guard (409). It is three lines in the
+same loop of the same function, so it rides here rather than in a second branch over the same code.
+
+**Change.**
+- `app/blueprints/tasks.py`: the route answers from `create_task`'s DTO; no `get_task` after the commit.
+- `app/jira_sync.py`: `sync_task_created` returns the DTO with the `jira_issue_key` / `jira_sync_error` it actually
+  recorded (unchanged if nothing was recorded). Other callers ignore the return value, as before.
+- `app/storage/postgres.py`: `_create_task` refreshes the row inside the transaction and builds the returned DTO from
+  it, so the 201 equals a later GET (the pre-commit ORM object carries Python-side aware timestamps; the stored
+  `tasks.created_at`/`updated_at` read back naive). The change-log snapshot is still built from the pre-refresh DTO,
+  as before.
+- `app/storage/dynamo.py`: `create_task` sends a fresh `ClientRequestToken` per attempt (`_transact` gained a
+  pass-through kwarg); the post-commit `_effective_for` strong read falls back to the levels the create already read
+  if it raises `BackendUnavailable`, instead of a 503 on a committed write.
+- Three `_transact_raw` test doubles forward `**kw` (see Test).
+- `tests/test_task_create_committed_read.py` (new, both backends): 201 body == later GET for six create shapes
+  (tags, epic, client epic, own override, backlog sprint); simulated eventual-consistency miss (non-strong `TASK#`
+  GetItem returns nothing, GSI3 finds nothing) and simulated throttle still give 201; Jira sync key/error carried in
+  the 201 under a stale read; DynamoDB effective-client fallback; DynamoDB SDK-resend of the committed transaction is
+  idempotent (one task, 201). Red on unfixed main: 8 failed (404/503 on both backends, 409 on the resend).
+
+**Surprises.**
+1. Postgres `create_task`'s DTO was built before the commit from the ORM object, whose timestamps differ in shape from
+   a read (`app/models.py:332-335`, `timestamp` without time zone); returning it unrefreshed would have changed the
+   Postgres 201 body. Fixed with the in-transaction refresh.
+2. DynamoDB `create_task` itself did a post-commit strong read (`_effective_for`, `app/storage/dynamo.py` end of
+   `create_task`) that could 503 a committed create — beyond the route re-read the brief named.
+3. Pre-existing parity gap, not fixed here: Postgres `record_jira_sync` bumps `tasks.updated_at` through the ORM
+   `onupdate` (`app/models.py:333`), DynamoDB's does not. With Jira on, a Postgres 201 now shows the creation
+   `updated_at` and a later GET the sync time. Filed 1e573f68 (P3, backlog).
+
+**Follow-ups filed.** f0378209 (P2, S2, CCPLUGIN): narrow the plugin's `maybe_applied` mapping for 404/409 on create
+once this is deployed; 503 and transport timeouts stay ambiguous. 1e573f68 (P3, backlog): the `updated_at` gap above.
+Not done here: 6183a460 (Idempotency-Key on create), next on top of this.
+
+**Tier.** Floor T3 (`app/storage/**`). Measured T3, 3 surprises (forces T3 anyway). Gates: reviewer, security,
+test-engineer, documentation, data-reviewer, reliability-reviewer.
+
+**Consumer surface.** `AGENTS_API.md` → "## Create a task" (pre-existing): added the paragraph "**A 201 is the task as
+committed, identically on both backends (1eb7386d).**" after the client paragraph, covering the 26b8439e token and
+what stays ambiguous (a 503 from the write itself, a transport timeout).
+
+**Test.** Own postgres:16 on :55738 and DynamoDB Local on :8738/:8739 (`--memory 1g` each), a per-run database
+`specserver_test_feature_runner_1eb_<pid>`, `TEST_BACKENDS=postgres,dynamodb`, pytest in `spec-keeper-test-git`
+(`--memory 3g`) under `memcap -m 4G -t 30m`. `tests/test_task_create_committed_read.py`: 10 passed, 2 skipped
+(the two DynamoDB-only tests on the postgres param); on unfixed main 8 failed. A 13-file related slice first gave
+5 failed, 435 passed: three DynamoDB test doubles of `_transact_raw` (`tests/test_client_cascade.py` `flaky` and
+`both_fail_once`, `tests/test_task_sprints_parity.py` `wrapped`) took only `actions` and refused the new
+`client_request_token` kwarg. They now forward `**kw`; no assertion changed (an escalator, already T3). Re-run of
+`test_task_create_committed_read test_client_cascade test_task_sprints_parity test_parity test_jira_sync_integration
+test_changelog`: `285 passed, 38 skipped, 4 warnings in 270.46s`. Full suite: recorded in the task note with the gate
+verdicts (it runs on this same tree; no commit follows the gates).

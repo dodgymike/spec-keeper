@@ -1702,6 +1702,16 @@ with no `client_id` (or `null`) that inherits the project's client needs only wr
 attached to the project is `422 {"message":"Client not found."}`. See "Clients and project
 attachments".
 
+**A 201 is the task as committed, identically on both backends (1eb7386d).** The body is built
+from the create's own write, plus the `jira_issue_key` / `jira_sync_error` the Jira auto-sync
+recorded, not from a read after the commit, so it equals a later `GET .../tasks/{id}`. A create
+that committed is never answered 404 or 503 because a read after it lagged or was throttled (a
+DynamoDB eventually consistent read could do both before). On DynamoDB the write carries a
+`ClientRequestToken` (26b8439e), so the SDK re-sending a committed create after a lost response
+is not refused 409 by the create's own duplicate guard. Still ambiguous: a 503 from the write itself
+(the SDK gave up on a throttled or unreachable transaction) or a transport timeout. Before re-sending, check with `GET` (by `key`) whether the first attempt
+landed.
+
 Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint; the response carries `sprint` and
 `sprint_entered_at`. See "Put a task in a sprint (SPRINT-5)" under Sprints.
 

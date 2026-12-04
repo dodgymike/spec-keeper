@@ -420,7 +420,7 @@ def _fail_once_at_sprint_check(mover, code):
     real = mover._transact_raw
     state = {"seen": None}
 
-    def wrapped(actions):
+    def wrapped(actions, **kw):  # kw: client_request_token (26b8439e)
         idx = [i for i, a in enumerate(actions)
                if a.get("ConditionCheck", {}).get("Key", {}).get("SK", {}).get("S", "")
                .startswith("SPRINT#")]
@@ -430,7 +430,7 @@ def _fail_once_at_sprint_check(mover, code):
             exc.cancellation_reasons = [{"Code": code if i == idx[0] else "None"}
                                         for i in range(len(actions))]
             raise exc
-        return real(actions)
+        return real(actions, **kw)
     mover._transact_raw = wrapped
     return state
 
