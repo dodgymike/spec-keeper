@@ -18301,8 +18301,11 @@ Not done here: 6183a460 (Idempotency-Key on create), next on top of this.
 test-engineer, documentation, data-reviewer, reliability-reviewer.
 
 **Consumer surface.** `AGENTS_API.md` → "## Create a task" (pre-existing): added the paragraph "**A 201 is the task as
-committed, identically on both backends (1eb7386d).**" after the client paragraph, covering the 26b8439e token and
-what stays ambiguous (a 503 from the write itself, a transport timeout).
+committed, identically on both backends (1eb7386d).**" after the client paragraph. As of the final head it says the
+201 is built from the create's own write plus the Jira fields the sync recorded and equals a later GET (a Jira sync
+changes no `updated_at` on either backend, 1e573f68); that a committed create is never answered 404/503 by a lagging
+or throttled read; that a 5xx from the write itself, a 504 or a transport timeout stays ambiguous; and how to check
+before re-sending (`GET .../tasks/{key}`, or `?q=<title>` for a keyless create). It makes no token claim.
 
 **Test.** Own postgres:16 on :55738 and DynamoDB Local on :8738/:8739 (`--memory 1g` each), a per-run database
 `specserver_test_feature_runner_1eb_<pid>`, `TEST_BACKENDS=postgres,dynamodb`, pytest in `spec-keeper-test-git`
@@ -18339,3 +18342,22 @@ APPROVE, reviewer CHANGES-REQUESTED (P1), data-reviewer CHANGES-REQUESTED (two P
   test_jira_sync test_jira_sync_hook test_jira_retry_endpoint test_client_cascade test_task_sprints_parity test_parity
   test_jira_sync_integration test_changelog` → `311 passed, 60 skipped, 4 warnings in 199.11s (0:03:19)`.
 Follow-ups filed from the gates are listed in the task note with the round-2 verdicts.
+
+**Gate round 2 on 1390e19.** reviewer, security, test-engineer, reliability-reviewer APPROVE (reliability-reviewer
+re-checked botocore and withdrew its round-1 token approval); documentation CHANGES-REQUESTED (P2: the consumer-surface
+line above still described the c3046d7 paragraph); data-reviewer CHANGES-REQUESTED (P1: `flag_modified(task,
+"updated_at")` wrote back the unlocked value read, so a PATCH committing between `record_jira_sync`'s read and write
+had its newer `updated_at` moved backwards on Postgres; DynamoDB keeps it). Fix round 2 (one commit, per the
+coordinator: the one-fix-commit limit does not block closing a CHANGES-REQUESTED):
+- Postgres `record_jira_sync` is a raw `sa.text` UPDATE of only `jira_issue_key`/`jira_sync_error` (bound values,
+  SET list from fixed strings), the `renew_task_lease` pattern, so `onupdate` never fires and `updated_at` is never
+  written. `flag_modified` is gone.
+- `test_task_create_committed_read_jira_record_keeps_newer_updated_at[before_record|inside_record]`, both backends: a
+  PATCH from another thread commits while Jira is called, or inside `record_jira_sync` between its task read and its
+  write; the PATCH's `updated_at` survives and the key lands. Red on 1390e19's `postgres.py` (inside_record) and on
+  main's (both windows).
+- The consumer-surface line above now describes the final paragraph.
+- Fix-round-2 test: `tests/test_task_create_committed_read.py tests/test_record_jira_sync.py` → `17 passed, 1 skipped,
+  3 warnings in 19.13s`; with `test_jira_sync test_jira_sync_hook test_jira_sync_integration test_jira_retry_endpoint
+  test_parity test_jira_task_columns` added: `107 passed, 37 skipped, 3 warnings in 67.60s (0:01:07)`. Full suite on
+  the final head: in the task note.

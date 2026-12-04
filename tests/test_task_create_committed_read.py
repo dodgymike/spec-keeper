@@ -195,3 +195,80 @@ def test_task_create_committed_read_no_read_after_commit(app, client, shapes,
         if body["title"] in want:
             assert created["effective_client_id"] == want[body["title"]], body
         assert _ok(client.get(f"{BASE}/{created['public_id']}")) == created, body
+
+
+@pytest.mark.parametrize("window", ["before_record", "inside_record"])
+def test_task_create_committed_read_jira_record_keeps_newer_updated_at(
+        app, client, project, monkeypatch, window):
+    """1e573f68: a PATCH that commits after the create and before the Jira
+    write-back lands keeps its newer ``updated_at`` on BOTH backends; the
+    write-back changes only the two Jira fields.
+
+    ``before_record``: the PATCH commits while Jira is being called.
+    ``inside_record``: it commits inside ``record_jira_sync``, between the
+    task read and the write (data-reviewer P1 on 1390e19: writing back the
+    value read moved ``updated_at`` backwards on Postgres)."""
+    import threading
+
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("JIRA_TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    with patch("app.blueprints.jira_config.warm_transition_cache"):
+        _ok(client.post(f"{PROJ}/jira-config", json={
+            "base_url": "https://test.atlassian.net", "email": "agent@example.com",
+            "api_token": "test-token-not-real", "jira_project_key": "PAR",
+            "enabled": True}), 201)
+    st = app.storage
+    seen = {}
+
+    def patch_elsewhere():
+        """Commit a PATCH from another thread (its own app context, so its
+        own session/transaction on Postgres) and record what it stored."""
+        errors = []
+
+        def run():
+            try:
+                with app.app_context():
+                    st.update_task(SLUG, "RACE-1", {"title": "patched"}, None)
+                    seen["stored"] = st.get_task(SLUG, "RACE-1", consistent=True)
+            except BaseException as exc:  # surfaced below
+                errors.append(exc)
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(timeout=30)
+        assert not t.is_alive() and not errors, errors
+
+    armed = {"on": False}
+
+    def create_issue(*a, **kw):
+        if window == "before_record":
+            patch_elsewhere()
+        else:
+            armed["on"] = True
+        return "PAR-9"
+
+    if window == "inside_record":
+        # The task read each adapter's record_jira_sync makes first.
+        name = "_task" if app._backend == "postgres" else "_get_task_base"
+        real = getattr(st, name)
+
+        def read_then_race(*a, **kw):
+            out = real(*a, **kw)
+            if armed["on"]:
+                armed["on"] = False
+                patch_elsewhere()
+            return out
+        monkeypatch.setitem(vars(st), name, read_then_race)
+
+    with patch("app.jira_sync.JiraClient.create_issue", side_effect=create_issue):
+        created = _ok(client.post(BASE, json={"title": "racy", "key": "RACE-1"}), 201)
+    monkeypatch.undo()
+
+    assert "stored" in seen, "the PATCH never ran"
+    with app.app_context():
+        final = st.get_task(SLUG, "RACE-1", consistent=True)
+    assert final.title == "patched"
+    assert final.jira_issue_key == "PAR-9"
+    assert final.updated_at == seen["stored"].updated_at  # not moved back, not bumped
+    assert seen["stored"].updated_at > final.created_at
+    assert created["jira_issue_key"] == "PAR-9"
