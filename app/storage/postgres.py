@@ -26,6 +26,7 @@ from datetime import timedelta
 from datetime import timezone as _timezone
 
 import sqlalchemy as sa
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from flask import current_app, has_app_context
@@ -5771,6 +5772,10 @@ class PostgresBackend:
             task.jira_issue_key = issue_key
         # ``error`` is the new value: a message on failure, None to clear on success.
         task.jira_sync_error = error
+        # 1e573f68: keep ``updated_at`` as it was (DynamoDB's scoped UpdateItem
+        # never touches it). Flagging it sends its current value in the SET, so
+        # the column's ``onupdate=utcnow`` does not fire.
+        flag_modified(task, "updated_at")
         if error is not None:
             log_event(project.id, "jira_sync_error", task_id=task.id, message=error)
         db.session.commit()

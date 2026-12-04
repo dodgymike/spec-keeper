@@ -335,14 +335,14 @@ def test_dynamo_transaction_conflict_on_the_check_is_retried(app, client, w, mon
     real = store._transact_raw
     calls = {"n": 0}
 
-    def flaky(actions, **kw):  # kw: client_request_token (26b8439e)
+    def flaky(actions):
         if any("ConditionCheck" in a for a in actions) and calls["n"] < 2:
             calls["n"] += 1
             exc = Conflict("transaction condition failed")
             exc.cancellation_reasons = [{"Code": "None"}] * (len(actions) - 1) + [
                 {"Code": "TransactionConflict"}]
             raise exc
-        return real(actions, **kw)
+        return real(actions)
 
     monkeypatch.setattr(store, "_transact_raw", flaky)
     assert _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": w.a}))["client_id"] == w.a
@@ -370,14 +370,14 @@ def test_dynamo_lost_entity_guard_wins_over_a_failed_client_check(app, client, w
     real = store._transact_raw
     calls = {"n": 0}
 
-    def both_fail_once(actions, **kw):  # kw: client_request_token (26b8439e)
+    def both_fail_once(actions):
         if any("ConditionCheck" in a for a in actions) and calls["n"] == 0:
             calls["n"] += 1
             exc = Conflict("transaction condition failed")
             exc.cancellation_reasons = [{"Code": "ConditionalCheckFailed"}] + [
                 {"Code": "ConditionalCheckFailed"}] * (len(actions) - 1)
             raise exc
-        return real(actions, **kw)
+        return real(actions)
 
     monkeypatch.setattr(store, "_transact_raw", both_fail_once)
     target = {"project": P, "epic": f"{P}/epics/E", "task": f"{P}/tasks/T-1"}[url]

@@ -1,13 +1,11 @@
-"""1eb7386d / 26b8439e: a committed task create always answers 201, on BOTH
-backends, from the create's own result.
+"""1eb7386d: a committed task create always answers 201, on BOTH backends,
+from the create's own result.
 
 ``TasksCollection.post`` used to re-read the task after the commit with an
 eventually consistent ``get_task``. On DynamoDB that read can miss the write
 (404) or fail (503) although the task exists; Postgres never could — a parity
 gap. The route now answers from the DTO ``create_task`` returned (plus any Jira
-fields the sync recorded), and DynamoDB's create sends a ``ClientRequestToken``
-so botocore's own resend of a committed transaction is not refused by the
-create's ``attribute_not_exists(PK)`` guard.
+fields the sync recorded).
 """
 from __future__ import annotations
 
@@ -152,52 +150,48 @@ def test_task_create_committed_read_with_jira_sync(app, client, project, monkeyp
     assert (ok["jira_issue_key"], ok["jira_sync_error"]) == ("PAR-7", None)
     assert bad["jira_issue_key"] is None
     assert bad["jira_sync_error"] == "sync failed (HTTP 503)"
+    # The WHOLE body, ``updated_at`` included (1e573f68: a sync does not touch
+    # it on either backend).
     for created in (ok, bad):
-        got = _ok(client.get(f"{BASE}/{created['public_id']}"))
-        assert (got["jira_issue_key"], got["jira_sync_error"]) == \
-            (created["jira_issue_key"], created["jira_sync_error"])
+        assert _ok(client.get(f"{BASE}/{created['public_id']}")) == created
 
 
-def test_task_create_committed_read_effective_client_fallback(app, client, shapes,
-                                                              monkeypatch):
-    """DynamoDB: the effective client is read strongly after the commit; if that
-    read fails, the create answers from the levels it already read rather than
-    a 503 on a committed write."""
+def test_task_create_committed_read_no_read_after_commit(app, client, shapes,
+                                                        monkeypatch):
+    """DynamoDB: once the create's transaction has committed, ``create_task``
+    reads nothing (a read there could only fail or lag a committed write). The
+    effective client comes from what the create read strongly before the write,
+    as Postgres resolves it inside its transaction."""
     if app._backend != "dynamodb":
-        pytest.skip("DynamoDB-only: Postgres resolves the client in-transaction")
+        pytest.skip("DynamoDB-only: Postgres reads nothing after its commit")
     st = app.storage
-
-    def down(*a, **kw):
-        raise BackendUnavailable("simulated")
+    a = _ok(client.get(PROJ))["client_id"]
+    b = _ok(client.get(f"{PROJ}/epics/EB"))["client_id"]
+    want = {"plain": a, "under epic": a, "under client epic": b, "own override": b}
     for body in shapes:
+        state = {"committed": False}
         with monkeypatch.context() as m:
-            m.setitem(vars(st), "_effective_for", down)
+            real_transact, real_get, real_query = st._transact, st._get, st._query
+
+            def transact(puts, raw=()):
+                real_transact(puts, raw)
+                if puts[0][0].get("type") == "task":
+                    state["committed"] = True
+
+            def guarded(real):
+                def read(*a, **kw):
+                    if state["committed"]:
+                        raise BackendUnavailable("read after the commit (simulated)")
+                    return real(*a, **kw)
+                return read
+            m.setitem(vars(st), "_transact", transact)
+            m.setitem(vars(st), "_get", guarded(real_get))
+            m.setitem(vars(st), "_query", guarded(real_query))
+            m.setattr("app.blueprints.tasks.sync_task_created", lambda slug, t: t)
+            m.setattr("app.blueprints.tasks.sprint_policy.check_task",
+                      lambda *a, **kw: None)
             created = _ok(client.post(BASE, json=body), 201)
+        assert state["committed"], body
+        if body["title"] in want:
+            assert created["effective_client_id"] == want[body["title"]], body
         assert _ok(client.get(f"{BASE}/{created['public_id']}")) == created, body
-
-
-def test_task_create_committed_read_sdk_resend_is_idempotent(app, client, project,
-                                                            monkeypatch):
-    """26b8439e: botocore re-sends a TransactWriteItems whose response was lost
-    with the SAME parameters. The create's token makes that resend succeed
-    instead of tripping ``attribute_not_exists(PK)`` on its own write (409)."""
-    if app._backend != "dynamodb":
-        pytest.skip("DynamoDB-only: ClientRequestToken")
-    st = app.storage
-    real = st._client.transact_write_items
-    tokens = []
-
-    def resend(**kw):
-        if not any(a.get("Put", {}).get("Item", {}).get("SK", {}).get("S", "")
-                   .startswith(K.task_sk("")) for a in kw["TransactItems"]):
-            return real(**kw)
-        tokens.append(kw.get("ClientRequestToken"))
-        real(**kw)           # committed, but its response is "lost" ...
-        return real(**kw)    # ... so the SDK sends the identical request again
-    monkeypatch.setattr(st._client, "transact_write_items", resend)
-    created = _ok(client.post(BASE, json={"title": "resent", "key": "RS-1"}), 201)
-    monkeypatch.undo()
-    assert len(tokens) == 1 and tokens[0], tokens
-    rows = _ok(client.get(BASE))
-    assert [t["public_id"] for t in rows] == [created["public_id"]]
-    assert _ok(client.get(f"{BASE}/RS-1")) == created

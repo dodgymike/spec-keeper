@@ -58,7 +58,9 @@ def sync_task_created(slug: str, task_dto: TaskDTO) -> TaskDTO:
     eventually consistent read on DynamoDB could miss the write, or fail, and
     turn a committed create into a 404/503). A field is changed only once
     ``record_jira_sync`` returned; if nothing was recorded, ``task_dto`` comes
-    back unchanged.
+    back unchanged. One known gap: a key write that commits but then raises
+    (a lost response) falls into the error branch, so the DTO shows no key
+    while the stored task has it; the next GET shows the key.
 
     No-op conditions (returns ``task_dto`` immediately without error):
     - The project has no Jira config.

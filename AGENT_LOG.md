@@ -18256,13 +18256,14 @@ pytest -q tests/plugin -k version -p no:cacheprovider`, against my own postgres:
 **Consumer surface.** None new. The version is a manifest field that `claude plugin update` already keys on, and
 `speckeeper --version` already prints it. The plugin README has no changelog section (its "Releases." bullet describes
 the procedure), so the change list lives here and in the commit message.
-## 2026-12-04 — feature-runner: 1eb7386d a committed task create never answers 404/503 (+ 26b8439e folded in) (branch `agent/sls-1eb7386d-create-committed-read`)
+## 2026-12-04 — feature-runner: 1eb7386d a committed task create never answers 404/503 (+ 1e573f68; 26b8439e dropped) (branch `agent/sls-1eb7386d-create-committed-read`)
 
 **Task.** 1eb7386d (P1, S2): `POST /tasks` re-read the new task after the commit with an eventually consistent
 `get_task`; on DynamoDB that read could miss the write (404) or be throttled (503) for a task that exists, which
 Postgres never does. Folded in 26b8439e (P2, S2): DynamoDB `create_task` sent no `ClientRequestToken`, so botocore's
 resend of a committed create tripped the create's own `attribute_not_exists(PK)` guard (409). It is three lines in the
-same loop of the same function, so it rides here rather than in a second branch over the same code.
+same loop of the same function, so it rode here rather than in a second branch over the same code. **The fix round
+below dropped it: the defect does not occur with botocore.** The round-1 text below describes c3046d7.
 
 **Change.**
 - `app/blueprints/tasks.py`: the route answers from `create_task`'s DTO; no `get_task` after the commit.
@@ -18296,7 +18297,7 @@ same loop of the same function, so it rides here rather than in a second branch 
 once this is deployed; 503 and transport timeouts stay ambiguous. 1e573f68 (P3, backlog): the `updated_at` gap above.
 Not done here: 6183a460 (Idempotency-Key on create), next on top of this.
 
-**Tier.** Floor T3 (`app/storage/**`). Measured T3, 3 surprises (forces T3 anyway). Gates: reviewer, security,
+**Tier.** Floor T3 (`app/storage/**`). Measured T3, 4 surprises with the fix round's false 26b8439e premise (forces T3 anyway). Gates: reviewer, security,
 test-engineer, documentation, data-reviewer, reliability-reviewer.
 
 **Consumer surface.** `AGENTS_API.md` → "## Create a task" (pre-existing): added the paragraph "**A 201 is the task as
@@ -18313,3 +18314,28 @@ what stays ambiguous (a 503 from the write itself, a transport timeout).
 `test_task_create_committed_read test_client_cascade test_task_sprints_parity test_parity test_jira_sync_integration
 test_changelog`: `285 passed, 38 skipped, 4 warnings in 270.46s`. Full suite: recorded in the task note with the gate
 verdicts (it runs on this same tree; no commit follows the gates).
+
+**Gate round 1 on c3046d7.** security APPROVE, documentation APPROVE, test-engineer APPROVE, reliability-reviewer
+APPROVE, reviewer CHANGES-REQUESTED (P1), data-reviewer CHANGES-REQUESTED (two P2). Fix round (one commit):
+- **26b8439e dropped as not-a-defect** (reviewer P1, data-reviewer P2-2). botocore marks
+  `TransactWriteItems.ClientRequestToken` `idempotencyToken: True` and `generate_idempotent_uuid` fills it once per
+  API call, before the retry loop; checked in the test image (botocore 1.43.67). So an SDK resend was already
+  idempotent on main. My resend test called the client method twice, getting two auto-tokens, and its "409 on main"
+  was an artefact of that double. Reverted: the explicit token, the `_transact` kwarg, the three test-double edits
+  and the resend test. reliability-reviewer had approved the token as a real fix; that verdict and the reviewer's
+  disagree on the premise, recorded here rather than adjudicated.
+- **1e573f68 folded in** (data-reviewer P2-1): Postgres `record_jira_sync` `flag_modified(task, "updated_at")`, so
+  the ORM `onupdate` no longer bumps it, as DynamoDB never did. The Jira test now compares the whole 201 against
+  GET, and the AGENTS_API.md "201 equals a later GET" sentence is true without an exception.
+- **No read after the commit on DynamoDB** (reliability F3, data P3-1): `create_task` reads META strongly up front
+  and resolves `effective_client_id` from its own override, the strongly read epic and META, as Postgres does
+  in-transaction; the post-commit `_effective_for` and its fallback are gone. The fallback test became
+  `test_task_create_committed_read_no_read_after_commit`: every `_get`/`_query` after the task transaction raises,
+  and the 201 still carries the right effective client for four shapes (test-engineer P2).
+- Docs: the "still ambiguous" sentence names 5xx/504 (reliability F5) and says how to check a keyless create
+  (`?q=<title>`; documentation P3-b).
+- Not done, P3: an iteration-sprint shape in the equality test (data-reviewer P3-2).
+- Fix-round test (same harness, DynamoDB Local :8739): `test_task_create_committed_read test_record_jira_sync
+  test_jira_sync test_jira_sync_hook test_jira_retry_endpoint test_client_cascade test_task_sprints_parity test_parity
+  test_jira_sync_integration test_changelog` → `311 passed, 60 skipped, 4 warnings in 199.11s (0:03:19)`.
+Follow-ups filed from the gates are listed in the task note with the round-2 verdicts.

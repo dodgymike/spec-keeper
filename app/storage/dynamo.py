@@ -695,17 +695,15 @@ class DynamoBackend:
                 return items[:n]
             kwargs["ExclusiveStartKey"] = lek
 
-    def _transact(self, puts, raw=(), *, client_request_token=None):
+    def _transact(self, puts, raw=()):
         """``TransactWriteItems`` of Put actions.
 
         ``puts`` is a list of (item, condition_expr, names, values) tuples where
         condition_expr is a plain string (already using #alias / :val), names is
         ExpressionAttributeNames, values is a plain-python dict of
-        ExpressionAttributeValues (serialised here). ``client_request_token``
-        is passed through to ``_transact_raw`` (default: none sent).
+        ExpressionAttributeValues (serialised here).
         """
-        self._transact_raw([*self._put_actions(puts), *raw],
-                           client_request_token=client_request_token)
+        self._transact_raw([*self._put_actions(puts), *raw])
 
     def _put_actions(self, puts) -> list:
         """``_transact``'s ``(item, cond, names, values)`` tuples as raw Put
@@ -5369,7 +5367,9 @@ class DynamoBackend:
 
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
-        meta = self._project_item(slug)
+        # 1eb7386d: STRONG, so the effective client below can be resolved from
+        # what this create read, with no read after the commit.
+        meta = self._project_item(slug, consistent=True)
         data = dict(data)
         # d0aacd6f: de-duplicated and SORTED, the order Postgres reads back.
         tags = sorted(dict.fromkeys(data.pop("tags", []) or []))
@@ -5468,16 +5468,10 @@ class DynamoBackend:
             change = self._change_item(slug, seq, "task", pubid, "upsert", 1,
                                        task_snapshot(self._task_dto(item)))
             try:
-                # 26b8439e: a fresh idempotency token per attempt (each attempt
-                # carries a new seq, so a new payload). botocore's own resend of
-                # THIS attempt after a lost response then reuses the token and
-                # DynamoDB answers success instead of tripping the
-                # attribute_not_exists(PK) guard on our own committed write.
                 self._transact([
                     (item, "attribute_not_exists(PK)", None, None),
                     (change, None, None, None),
-                ], raw=[*checks, *sprint_actions, *marks],
-                    client_request_token=str(uuid.uuid4()))
+                ], raw=[*checks, *sprint_actions, *marks])
                 break
             except Conflict as exc:
                 # Classified in the same order as a PATCH: the client override
@@ -5505,16 +5499,13 @@ class DynamoBackend:
                         "Task create kept conflicting on its client or sprint; "
                         "retry.") from exc
                 _txn_backoff(attempt)
-        # 1eb7386d: the task is committed; nothing below may turn that into an
-        # error. The effective client is read strongly as before, but a failed
-        # read falls back to the levels this create already read (its own
-        # override, the strongly read epic, META) instead of a 503.
-        try:
-            effective = self._effective_for(slug, item)
-        except BackendUnavailable:
-            effective = CL.effective_client_id(
-                cid or None, (epic_item or {}).get(CL.CLIENT_ATTR) or None,
-                meta.get(CL.CLIENT_ATTR))
+        # 1eb7386d: the task is committed, so nothing below may turn that into
+        # an error: no read after the commit. The effective client comes from
+        # what this create read strongly before the write (its own override,
+        # the epic, META), as Postgres resolves it inside its transaction.
+        effective = CL.effective_client_id(
+            cid or None, (epic_item or {}).get(CL.CLIENT_ATTR) or None,
+            meta.get(CL.CLIENT_ATTR))
         return self._task_dto(item, effective=effective)
 
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
