@@ -6864,3 +6864,18 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   reported rather than added here (data-reviewer P3, follow-up filed).
 - **Who decided.** The feature-runner proposed warnings-at-200; reviewer and reliability-reviewer agreed; the caps
   came from the security and reviewer P1s.
+## 2026-12-05 — 6183a460: Idempotency-Key on task create
+
+- **`POST .../tasks` honours `Idempotency-Key` the way claim-next and reservations do**: the 201 body (money
+  withheld) is recorded in the create's own transaction (Postgres: same DB transaction via `store_idempotent`;
+  DynamoDB: the `IDEM#` Put appended LAST to the create's `TransactWriteItems`), and a re-send replays it verbatim.
+- **Scoped per verified caller** (`keys.task_create_idem_endpoint(sub)`, the rates/timers/locks pattern): another
+  caller reusing a key misses and gets a real create, never someone else's task. No verified identity (auth off,
+  shared `API_KEYS`) is one scope.
+- **The body is not compared** (house convention, as rates): the same key with a different body replays the first.
+  The plugin already uses a fresh key whenever it changes the body (after `sprint_required`).
+- **The replay check runs before the epic / task-`key` / client / sprint checks** in storage, so a re-send replays
+  instead of 409 on its own task `key`. It runs AFTER the blueprint's `sprint_policy.enforce_task_create`, so a policy
+  flipped to `enforced` between attempts answers a sprint-less re-send 422 instead of replaying (nothing duplicated);
+  accepted, noted as a follow-up candidate.
+- A replay never carries advisories and skips the Jira auto-sync (the original did it).

@@ -1710,7 +1710,18 @@ throttled (a DynamoDB eventually consistent read could do both before). Still am
 from the write itself (the SDK gave up on a throttled or unreachable transaction), a 504, or a
 transport timeout. Before re-sending, check whether the first attempt landed: `GET .../tasks/{key}` if you
 sent a `key`, otherwise list with `?q=<title>` and compare. Without either, a re-send may create a
-duplicate.
+duplicate, unless you sent an `Idempotency-Key`:
+
+**`Idempotency-Key` makes a re-send safe (6183a460, both backends).** Send the header (at most 255 bytes, else
+`422` before anything is written) and re-send the identical request after a timeout or 5xx: a create that landed
+replays its original `201` body verbatim, with no second task, and one that did not land is created now. The key is
+recorded in the same transaction as the task, so there is no window where the task exists without it. It is scoped
+to the caller: another caller reusing your key gets a real create, never your task. The body is not compared, so the
+same key with a different body replays the FIRST task; use a fresh key for a different task (and after a
+`sprint_required` 422, which wrote nothing). Concurrent creates with one key make exactly one task; the others get
+its `201`. The replay is checked before the `key` duplicate check, so a re-send of a create that has a task `key`
+replays instead of `409`. The replayed body is the task as created: the Jira fields and any later change are not
+reflected (`GET` it for current state), and it carries no `advisories`. No header: unchanged.
 
 Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint; the response carries `sprint` and
 `sprint_entered_at`. See "Put a task in a sprint (SPRINT-5)" under Sprints.

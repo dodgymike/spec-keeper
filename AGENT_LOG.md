@@ -18361,3 +18361,27 @@ coordinator: the one-fix-commit limit does not block closing a CHANGES-REQUESTED
   3 warnings in 19.13s`; with `test_jira_sync test_jira_sync_hook test_jira_sync_integration test_jira_retry_endpoint
   test_parity test_jira_task_columns` added: `107 passed, 37 skipped, 3 warnings in 67.60s (0:01:07)`. Full suite on
   the final head: in the task note.
+
+## 2026-12-05 — feature-runner — 6183a460: Idempotency-Key on task create (both backends)
+
+Task: accept `Idempotency-Key` on `POST /projects/{slug}/tasks` so a create whose answer was lost can be re-sent
+without a duplicate. Branch `agent/6183a460-create-idempotency-key` off main e72ea9e (built on 1eb7386d's
+no-read-after-commit create). Tier: estimated T3, measured T3 (implementer CHANGE PROFILE; floor recomputed by the
+feature-runner from `git diff --name-only`: `app/storage/**` + the `TransactWriteItems` path, plus a new request
+header). Surprises: 0. Gates: reviewer, security, test-engineer, documentation, data-reviewer, reliability-reviewer.
+- New storage method `create_task_idempotent(...) -> IdempotentOutcome` in base + both adapters; `create_task`
+  keeps its signature and returns `.result`. Postgres: lookup after `_project`, record via `store_idempotent` before
+  the commit, loser rolled back and replays; an `IntegrityError` on the task flush (same-key racers that also carry a
+  task `key`) also replays. DynamoDB: strong lookup after the strong META read, DTO built before the write, `IDEM#`
+  Put LAST in the transaction; a cancellation first tries `_idem_replay_after_cancel`, then (task Put CCF = an SDK
+  resend of our own commit) a strong lookup; a keyed TransactionConflict retries within `_UNGUARDED_ATTEMPTS`, then 503.
+- Blueprint: key read (422 >255 bytes) before any write; principal = verified `sub`; replay returns the stored 201
+  with no Jira sync and no advisories.
+- Tests: `tests/test_task_create_idempotency.py` (10 tests x 2 backends, 10 `[dynamodb]` collected).
+  `runtests.sh` (own PG DB + own DynamoDB Local :8611, `TEST_BACKENDS=postgres,dynamodb`): idempotency, atomic,
+  pg-lost-race, money, committed-read, sprint-close, copy-backend-id-map → `181 passed, 17 skipped`.
+- Consumer surface: `AGENTS_API.md`, pre-existing section "## Create a task", new paragraph
+  "**`Idempotency-Key` makes a re-send safe (6183a460, both backends).**" directly under the "Still ambiguous ... a
+  re-send may create a duplicate" paragraph it resolves; also the route docstring / 422 alt_response in OpenAPI.
+- Decision: `DECISIONS.md` 2026-12-05 6183a460 (per-caller scope, body not compared, replay before key 409, after
+  sprint-policy enforce). Gate verdicts are recorded in the server task note, naming this commit's sha.

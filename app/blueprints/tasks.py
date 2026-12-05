@@ -158,18 +158,35 @@ class TasksCollection(MethodView):
 
     @blp.arguments(TaskIn)
     @blp.response(201, TaskOut)
-    @blp.alt_response(422, description=_SPRINT_REQUIRED)
+    @blp.alt_response(422, description=_SPRINT_REQUIRED + (
+        " Also 422 when the Idempotency-Key header exceeds 255 bytes."))
     @blp.alt_response(503, description=_SPRINT_POLICY_UNAVAILABLE)
     def post(self, data, slug):
-        """Create a task."""
+        """Create a task.
+
+        ``Idempotency-Key`` (optional, at most 255 bytes else 422): a re-send
+        with the same key, from the same caller, replays the ORIGINAL 201 body
+        verbatim, with no second task, no Jira sync and no advisories. The body
+        is not compared: the same key with a different body replays the first
+        (use a fresh key for a different task). The replayed body is the task
+        as created (Jira fields and later changes are not reflected: GET it).
+        No key: unchanged."""
         require_project_perm(slug, "write")
+        idempotency_key = idempotency_key_from_request()  # 422 before any write
         # SPRINT-14: under ``enforced``, refused (422) before anything is written.
         project = sprint_policy.enforce_task_create(slug, data)
         # 6f8752fc: an explicit client_id, or an epic whose effective client is
         # not the project's, needs billing; storage decides from one snapshot.
-        task = current_app.storage.create_task(
+        outcome = current_app.storage.create_task_idempotent(
             slug, data, client_change_allowed=client_change_allowed(
-                slug, data, ("client_id", "epic_key")))
+                slug, data, ("client_id", "epic_key")),
+            idempotency_key=idempotency_key,
+            idempotency_principal=(current_identity() or {}).get("sub"),
+            serialize=withhold_money(lambda t: TaskOut().dump(t)))
+        if outcome.replay_body is not None:
+            # 6183a460: no Jira sync, no sprint advisories for a replay.
+            return jsonify(outcome.replay_body), outcome.replay_status
+        task = outcome.result
         # Best-effort Jira auto-sync (never raises). No-op — and NO outbound Jira
         # call — when the project has no/disabled Jira config (a single cheap
         # get_jira_config singleton read). It returns the create's DTO with any

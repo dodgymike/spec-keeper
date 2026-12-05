@@ -2131,12 +2131,35 @@ class PostgresBackend:
 
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
-        return self._sprint_join_txn(self._create_task, slug, data,
-                                     client_change_allowed=client_change_allowed)
+        return self.create_task_idempotent(
+            slug, data, client_change_allowed=client_change_allowed).result
+
+    def create_task_idempotent(self, slug: str, data: dict, *,
+                               client_change_allowed: bool = True,
+                               idempotency_key: str | None = None,
+                               idempotency_principal: str | None = None,
+                               serialize=None) -> IdempotentOutcome:
+        return self._sprint_join_txn(
+            self._create_task, slug, data,
+            client_change_allowed=client_change_allowed,
+            idempotency_key=idempotency_key,
+            idempotency_principal=idempotency_principal, serialize=serialize)
 
     def _create_task(self, slug: str, data: dict, *,
-                     client_change_allowed: bool = True) -> TaskDTO:
+                     client_change_allowed: bool = True,
+                     idempotency_key: str | None = None,
+                     idempotency_principal: str | None = None,
+                     serialize=None) -> IdempotentOutcome:
         project = self._project(slug)
+        # 6183a460: a re-send replays BEFORE the epic/key/client/sprint checks
+        # (else it would answer 409 "Task key already exists").
+        keyed = bool(idempotency_key) and serialize is not None
+        endpoint = K.task_create_idem_endpoint(idempotency_principal)
+        if keyed:
+            existing = lookup_idempotent(project.id, endpoint, idempotency_key)
+            if existing is not None:
+                db.session.rollback()
+                return _replay(existing)
         data = dict(data)
         tags = data.pop("tags", [])
         epic_key = data.pop("epic_key", None)
@@ -2205,19 +2228,38 @@ class PostgresBackend:
         for key in sorted(dict.fromkeys(tags or [])):
             task.tags.append(self._get_or_create_tag(project.id, key))
         db.session.add(task)
-        with self._override_write():
-            db.session.flush()
-            dto = _task_dto(task)
-            record_change(project.id, "task", task.public_id, "upsert",
-                          version=task.version, snapshot=task_snapshot(dto))
-            # 1eb7386d: the route answers from this DTO (no re-read after the
-            # commit), so build it from the row as stored, read back INSIDE the
-            # transaction: identical to a later GET (timestamps included), and
-            # nothing left to read once the create has committed.
-            db.session.refresh(task)
-            dto = _task_dto(task)
-            db.session.commit()
-        return dto
+        pid = project.id
+        try:
+            with self._override_write():
+                db.session.flush()
+                dto = _task_dto(task)
+                record_change(pid, "task", task.public_id, "upsert",
+                              version=task.version, snapshot=task_snapshot(dto))
+                # 1eb7386d: the route answers from this DTO (no re-read after the
+                # commit), so build it from the row as stored, read back INSIDE the
+                # transaction: identical to a later GET (timestamps included), and
+                # nothing left to read once the create has committed.
+                db.session.refresh(task)
+                dto = _task_dto(task)
+                if keyed:
+                    # 6183a460: the replay record commits WITH the task. A
+                    # same-key winner makes this roll back the whole create
+                    # (the task row too) and hands back the winner's record.
+                    stored, won = store_idempotent(
+                        pid, endpoint, idempotency_key, serialize(dto), 201)
+                    if not won:
+                        return _replay(stored)
+                db.session.commit()
+        except IntegrityError:
+            # ``_override_write`` rolled back. A concurrent same-key create of a
+            # task with the same ``key`` loses here, on uq_task_project_key,
+            # before reaching the idempotency insert: replay its record.
+            if keyed:
+                existing = lookup_idempotent(pid, endpoint, idempotency_key)
+                if existing is not None:
+                    return _replay(existing)
+            raise
+        return IdempotentOutcome(result=dto)
 
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
                  consistent: bool = False) -> TaskDTO:
