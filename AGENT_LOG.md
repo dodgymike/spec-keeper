@@ -18415,3 +18415,64 @@ header). Surprises: 0. Gates: reviewer, security, test-engineer, documentation, 
   (Postgres: build `_replay` before rollback, roll back in `lookup_task_create_replay`, negative IntegrityError test;
   cross-project/422-path scope tests; API_KEYS shared scope; plugin key reuse on sprint_required) are filed as
   follow-ups, not fixed here.
+## 2026-12-05 — deploy-coordinator: production wave 37 — `main` @ `a76f4da` → API Lambda (committed-read create, Idempotency-Key on task create)
+
+**Authorisation.** The operator ("Deploy now"), relayed by the orchestrator. Pinned to
+`a76f4da013b5e4f06865bb57e62ee2c433139173`, built from the detached worktree `/mnt/sdb4/claude-tmp/deploy-w37-a76f4da`.
+Scope: `-target=aws_lambda_function.app`. The reaper and `aws_cognito_user_group.agents` stay excluded. No reconcile or
+backfill script was run, and Cloudflare and Cognito users were not touched.
+
+**What shipped (`19d6ab0..a76f4da`).** 1eb7386d (+1e573f68): a DynamoDB task create returns the task from the write with
+no read after the commit, so a committed create never answers 404/503; Postgres `record_jira_sync` updates only the Jira
+columns. 6183a460: `Idempotency-Key` on `POST /projects/{slug}/tasks`, both backends, reusing the existing
+`idempotency_keys` table / `IDEM#` items. The spec-keeper plugin 0.5.0 release (`5fe9cc8`) is plugin-only and not deployed.
+
+**Pre-checks.** `git diff 19d6ab0..a76f4da` touches no path under `infra/`, `ui/`, `migrations/` or `scripts/`, and leaves
+`app/models.py`, `app/config.py` and the requirements files unchanged, so there is no migration, env var or UI step.
+`GET /locks` was empty before acquiring. Wave 36 completed cleanly, so there were no failed-wave notes to read.
+
+**Pre-state.** API `2TCK7xIvhfzv195Y3KrnbzaAlqJOTqnGj5j9LpD8Zs0=` (wave 36, modified 2026-11-30 04:48:19Z). OpenAPI 112 paths.
+
+**Build.** `scripts/build_lambda.sh` (under `memcap`) gave `uQRyxNhGthwqlneUs+/onlDkO1RlKXzNr8rIuMv11ms=`
+(32,783,438 bytes). A second build into a separate `BUILD_DIR` was byte-identical (`cmp`). The zip's `app/` is identical
+to the pinned tree, and the only `plugins/` entry is `redact.py`.
+
+**Terraform.** Every plan passed `-var lambda_zip_path=<worktree>/build/lambda.zip`.
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 2 to change, 0 to destroy`: the app `source_code_hash`
+  (`2TCK7xIv…` → `uQRyxNhG…`, plus the cosmetic `filename` and `last_modified`, no environment change) and the standing
+  exclusions (reaper `DISABLED -> ENABLED`, `agents` create). Nothing beyond it.
+- **Targeted plan** `0 to add, 1 to change, 0 to destroy`, saved with `-out` outside the repo and applied from that file
+  (17:00:31Z–17:01:13Z): `Apply complete! Resources: 0 added, 1 changed, 0 destroyed.` The plan file was deleted.
+- **Hash reconcile:** the API read back as `uQRyxNhG…`, 32,783,438 bytes, `Active`/`Successful` (modified 17:01:06Z),
+  equal to the local zip, so no `update-function-code` was needed. No other Lambda's source changed.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. Everything in this wave is clean.
+
+**SPA.** Not rebuilt or synced: no `ui/` change in this wave.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`).** `/readyz` **200**. `/openapi.json` **200**, valid JSON,
+**112** paths (unchanged). `/api/v1/projects` with no token **401**, with an agent token **200**. No 5xx.
+
+**Wave check (agent token, `deploy-coordinator`).** `POST /projects/spec-server/tasks` (sprint `backlog`) with a fresh
+`Idempotency-Key` returned **201**; the same request re-sent with the same key returned **201** with the same `public_id`
+(`5c6208a5-1274-4247-8b99-13227a137e94`) and a byte-identical body. The throwaway task was then cancelled with
+`PATCH` + `If-Match` (**200**, `status: cancelled`). A first attempt sent an integer `priority` and got a schema **422**,
+which wrote nothing.
+
+**CloudWatch** since the apply: **0** `[ERROR]`, `Traceback` and `Task timed out` lines on the API Lambda. The only
+ALARMs in the account are the unrelated `birdup-*` ones.
+
+**Rollback, if needed.** `update-function-code` with a wave 36 build (`2TCK7xIv…`, i.e. `main` @ `19d6ab0`). No data
+shape changed. Idempotency records written by task creates in the meantime are inert to the older code.
+
+**Data.** The only production data written is the cancelled throwaway task above and its idempotency record. The other
+mutations were the targeted apply and the lease calls. The copied `backend.hcl`/`terraform.tfvars`, `.terraform/`, the
+plan file and the plan/apply logs (all containing the account id) were deleted after use.
+
+**Lease.** `deploy:prod` **fence 61**. Acquired at 16:56:50Z with TTL 1800, heartbeat in the background under a hard
+`timeout`. Released after this record.
+
+**Credential deviation (as in previous waves).** There is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open.** Nothing new from this wave. The wave 29–36 items are unchanged.
