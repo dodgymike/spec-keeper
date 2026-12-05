@@ -5365,11 +5365,41 @@ class DynamoBackend:
         out = SM.sort_past_members([r for r in out if SM.in_left_range(r, start, end)])
         return ListPage(items=out[offset:offset + limit], total=len(out))
 
+    def lookup_task_create_replay(self, slug: str, idempotency_key: str,
+                                  idempotency_principal: str | None = None):
+        """The stored task-create replay for this key, or ``None`` (6183a460).
+        STRONG read."""
+        stored = self._lookup_idem(
+            slug, K.task_create_idem_endpoint(idempotency_principal),
+            idempotency_key, consistent=True)
+        if stored is None:
+            return None
+        return IdempotentOutcome(replay_body=stored["response_json"],
+                                 replay_status=int(stored["status_code"]))
+
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
+        return self.create_task_idempotent(
+            slug, data, client_change_allowed=client_change_allowed).result
+
+    def create_task_idempotent(self, slug: str, data: dict, *,
+                               client_change_allowed: bool = True,
+                               idempotency_key: str | None = None,
+                               idempotency_principal: str | None = None,
+                               serialize=None) -> IdempotentOutcome:
         # 1eb7386d: STRONG, so the effective client below can be resolved from
         # what this create read, with no read after the commit.
         meta = self._project_item(slug, consistent=True)
+        # 6183a460: a re-send replays BEFORE the epic/key/client/sprint checks
+        # (else it would answer 409 "Task key already exists"); STRONG read.
+        keyed = bool(idempotency_key) and serialize is not None
+        endpoint = K.task_create_idem_endpoint(idempotency_principal)
+        if keyed:
+            stored = self._lookup_idem(slug, endpoint, idempotency_key,
+                                       consistent=True)
+            if stored is not None:
+                return IdempotentOutcome(replay_body=stored["response_json"],
+                                         replay_status=int(stored["status_code"]))
         data = dict(data)
         # d0aacd6f: de-duplicated and SORTED, the order Postgres reads back.
         tags = sorted(dict.fromkeys(data.pop("tags", []) or []))
@@ -5391,6 +5421,15 @@ class DynamoBackend:
                 KeyConditionExpression=Key("GSI3PK").eq(K.gsi3_key_pk(slug, key)),
             )
             if existing:
+                if keyed:
+                    # A same-key create committed after the early lookup (its
+                    # record commits in the same transaction as its task).
+                    stored = self._lookup_idem(slug, endpoint, idempotency_key,
+                                               consistent=True)
+                    if stored is not None:
+                        return IdempotentOutcome(
+                            replay_body=stored["response_json"],
+                            replay_status=int(stored["status_code"]))
                 raise Conflict(f"Task key '{key}' already exists.")
         pubid = _uuid()
         now_dt = _now()
@@ -5458,6 +5497,21 @@ class DynamoBackend:
         self._apply_task_gsi(item)
         # a0611675: the task's epic marker, in the same transaction, LAST.
         marks = self._eptask_actions(item)
+        # 1eb7386d: the task is committed, so nothing after the write may turn
+        # that into an error: no read after the commit. The effective client
+        # comes from what this create read strongly before the write (its own
+        # override, the epic, META), as Postgres resolves it inside its
+        # transaction. Built BEFORE the write (6183a460) so the replay record
+        # rides in the same transaction.
+        effective = CL.effective_client_id(
+            cid or None, (epic_item or {}).get(CL.CLIENT_ATTR) or None,
+            meta.get(CL.CLIENT_ATTR))
+        dto = self._task_dto(item, effective=effective)
+        # 6183a460: the replay record, LAST (index fixed), same transaction.
+        idem_index = 2 + len(checks) + len(sprint_actions) + len(marks)
+        idem_actions = (self._idem_put_actions(slug, endpoint, idempotency_key,
+                                               serialize(dto), 201)
+                        if keyed else [])
         # Write the task and its change entry all-or-nothing (UI-DELTA). The
         # attribute_not_exists(PK) guard still trips on a (near-impossible) pubid
         # collision; duplicate human keys are already rejected above before any
@@ -5471,16 +5525,34 @@ class DynamoBackend:
                 self._transact([
                     (item, "attribute_not_exists(PK)", None, None),
                     (change, None, None, None),
-                ], raw=[*checks, *sprint_actions, *marks])
+                ], raw=[*checks, *sprint_actions, *marks, *idem_actions])
                 break
             except Conflict as exc:
+                if keyed:
+                    # A same-key create committed first: replay it, never 503.
+                    replay = self._idem_replay_after_cancel(
+                        slug, endpoint, idempotency_key, exc, index=idem_index)
+                    if replay is not None:
+                        return replay
+                    reasons = getattr(exc, "cancellation_reasons", None) or []
+                    if reasons and (reasons[0] or {}).get("Code") == _CCF:
+                        # Defensive backstop (botocore normally sends a
+                        # ClientRequestToken, so an SDK resend is idempotent):
+                        # if our own committed transaction were re-sent, the
+                        # pubid exists and its record is there to replay.
+                        stored = self._lookup_idem(slug, endpoint,
+                                                   idempotency_key, consistent=True)
+                        if stored is not None:
+                            return IdempotentOutcome(
+                                replay_body=stored["response_json"],
+                                replay_status=int(stored["status_code"]))
                 # Classified in the same order as a PATCH: the client override
                 # first, then the sprint (gate fix, reviewer P3).
                 if checks and self._override_lost(exc, 2, 2):
                     raise CL.override_rejected() from None
                 if self._sprint_check_failed(exc, 2 + len(checks), sprint_target):
                     raise SM.not_open(sprint_target["key"]) from None
-                if not checks and not sprint_actions:
+                if not checks and not sprint_actions and not keyed:
                     raise
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
@@ -5499,14 +5571,7 @@ class DynamoBackend:
                         "Task create kept conflicting on its client or sprint; "
                         "retry.") from exc
                 _txn_backoff(attempt)
-        # 1eb7386d: the task is committed, so nothing below may turn that into
-        # an error: no read after the commit. The effective client comes from
-        # what this create read strongly before the write (its own override,
-        # the epic, META), as Postgres resolves it inside its transaction.
-        effective = CL.effective_client_id(
-            cid or None, (epic_item or {}).get(CL.CLIENT_ATTR) or None,
-            meta.get(CL.CLIENT_ATTR))
-        return self._task_dto(item, effective=effective)
+        return IdempotentOutcome(result=dto)
 
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
                  consistent: bool = False) -> TaskDTO:

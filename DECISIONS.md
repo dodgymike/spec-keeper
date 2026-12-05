@@ -6864,3 +6864,22 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   reported rather than added here (data-reviewer P3, follow-up filed).
 - **Who decided.** The feature-runner proposed warnings-at-200; reviewer and reliability-reviewer agreed; the caps
   came from the security and reviewer P1s.
+## 2026-12-05 — 6183a460: Idempotency-Key on task create
+
+- **`POST .../tasks` honours `Idempotency-Key` the way claim-next and reservations do**: the 201 body (money
+  withheld) is recorded in the create's own transaction (Postgres: same DB transaction via `store_idempotent`;
+  DynamoDB: the `IDEM#` Put appended LAST to the create's `TransactWriteItems`), and a re-send replays it verbatim.
+- **Scoped per verified caller** (`keys.task_create_idem_endpoint(sub)`, the rates/timers/locks pattern): another
+  caller reusing a key misses and gets a real create, never someone else's task. No verified identity (auth off,
+  shared `API_KEYS`) is one scope.
+- **The body is not compared** (house convention, as rates): the same key with a different body replays the first.
+  The plugin already uses a fresh key whenever it changes the body (after `sprint_required`).
+- **The replay check runs before the epic / task-`key` / client / sprint checks** in storage, so a re-send replays
+  instead of 409 on its own task `key`. When the key dup check still finds the key (the original committed after the
+  early lookup), the lookup is re-run and replays (fix round 1, data-reviewer). It is also checked BEFORE the sprint
+  policy 422 when a key is sent: if `enforce_task_create` raises `sprint_required` the blueprint looks up the stored
+  replay (`lookup_task_create_replay`) and returns it, else re-raises. Reason: after a policy flip a sprint-less re-send
+  would 422 and the plugin would retry with a fresh key + sprint, making a duplicate (reliability-reviewer).
+- **A keyed create from a verified identity with no `sub` is 401** (security): never silently the shared "" scope.
+  No verified identity at all (auth off, shared `API_KEYS`) is still one scope; keyless creates are unchanged.
+- A replay never carries advisories and skips the Jira auto-sync (the original did it).

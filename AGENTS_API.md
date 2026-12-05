@@ -1710,7 +1710,20 @@ throttled (a DynamoDB eventually consistent read could do both before). Still am
 from the write itself (the SDK gave up on a throttled or unreachable transaction), a 504, or a
 transport timeout. Before re-sending, check whether the first attempt landed: `GET .../tasks/{key}` if you
 sent a `key`, otherwise list with `?q=<title>` and compare. Without either, a re-send may create a
-duplicate.
+duplicate, unless you sent an `Idempotency-Key`:
+
+**`Idempotency-Key` makes a re-send safe (6183a460, both backends).** Send the header (at most 255 bytes, else
+`422` before anything is written) and re-send the identical request after a timeout or 5xx: a create that landed
+replays its original `201` body verbatim, with no second task, and one that did not land is created now. The key is
+recorded in the same transaction as the task, so there is no window where the task exists without it. It is scoped
+to the caller: another caller reusing your key gets a real create, never your task. The body is not compared, so the
+same key with a different body replays the FIRST task; use a fresh key for a different task (and after a
+`sprint_required` 422, which wrote nothing). Concurrent creates with one key make exactly one task; the others get
+its `201`. The replay is checked before the `key` duplicate check, so a re-send of a create that has a task `key`
+replays instead of `409`. The replay is checked before the sprint-policy check too, so a re-send replays even if the
+project's sprint policy became `enforced` meanwhile. A keyed create from a verified identity with no `sub` is `401`
+(a key needs a caller to scope it to). The replayed body is the task as created: the Jira fields and any later change are not
+reflected (`GET` it for current state), and it carries no `advisories`. No header: unchanged.
 
 Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint; the response carries `sprint` and
 `sprint_entered_at`. See "Put a task in a sprint (SPRINT-5)" under Sprints.
@@ -2871,6 +2884,7 @@ with the same `Idempotency-Key` header — the server replays the original resul
 a second task or burning a second number. A resource-lease acquire (`POST .../locks`) honours the
 same header too, scoped internally to `(holder, resource, key)` so a reused key can only ever
 replay YOUR lease on the resource you actually asked for, never hand you a foreign holder's lease.
+Task create (`POST .../tasks`) honours it as well, scoped to the caller; see "Create a task".
 
 ```bash
 curl -s -X POST $B/projects/corsearch/tasks/claim-next \
@@ -2880,7 +2894,7 @@ curl -s -X POST $B/projects/corsearch/tasks/claim-next \
 ```
 
 **The stored response commits together with the action it records, on both backends.** That holds
-for all three routes. Postgres does it in one database transaction. DynamoDB does it in the same
+for claim-next, reservations, lock acquire and task create. Postgres does it in one database transaction. DynamoDB does it in the same
 `TransactWriteItems` as the claim, reservation or lease (BOARDS-PRE-2). So a timeout can never leave
 a claimed task, a reserved number or a held lease without the record that replays it. Retrying
 after a timeout replays the original response: the same task, the same number, or the original
@@ -2888,7 +2902,7 @@ after a timeout replays the original response: the same task, the same number, o
 does not answer `200` as a re-acquire. A replayed body is the response AS ORIGINALLY SERIALIZED, so a field added
 to the task since then (e.g. `status_entered_at`/`status_seconds`) can be absent from it: read new
 fields with `.get`. A replay never carries a money-marked (`x-money`) field, even for the original
-caller, on all five guarded routes (claim-next, reservations, lock acquire, timer, rate create;
+caller, on all six guarded routes (claim-next, reservations, lock acquire, timer, rate create, task create;
 see "Rates (billing only)", where the replay omits the amount, kind and currency). The first
 response keeps the normal per-caller strip. Read money fields with a GET on the resource. Send the retry *after* the first attempt has failed or timed
 out, not in parallel with it. On DynamoDB, a timeout that lands inside a reservation can leave a gap
@@ -2906,8 +2920,8 @@ same key once before concluding the backlog is empty. Replays carry no `ETag` he
 
 **`Idempotency-Key` is capped at 255 bytes, UTF-8-encoded — not characters.** One shared bound
 (`MAX_IDEMPOTENCY_KEY_BYTES` in `app/idempotency.py`), enforced by that module's
-`idempotency_key_from_request()` — the single function all three idempotency-guarded routes
-(`claim-next`, `POST /reservations`, and the lock acquire `POST .../locks`) read the header
+`idempotency_key_from_request()` — the single function the idempotency-guarded routes, among them
+(`claim-next`, `POST /reservations`, the lock acquire `POST .../locks`, and task create `POST .../tasks`) read the header
 through, so the limit is identical on both backends. It exists because the raw key lands inside an
 indexed storage key on both adapters and an unbounded key previously diverged at a
 backend-and-endpoint-specific threshold: on `claim-next`/`reservations`, a Postgres request that

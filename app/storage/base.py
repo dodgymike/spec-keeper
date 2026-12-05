@@ -737,6 +737,26 @@ class StorageBackend(Protocol):
     populated. Identical contract on both backends."""
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO: ...      # Conflict/NotFound; NotPermitted
+    # 6183a460: ``create_task`` with an optional ``Idempotency-Key``. With a key
+    # (and ``serialize``), the replay record (status 201, body ``serialize(dto)``,
+    # scope ``keys.task_create_idem_endpoint(idempotency_principal)``, i.e. per
+    # verified caller) is written ATOMICALLY with the task (Postgres: one
+    # transaction; DynamoDB: the same TransactWriteItems). The lookup runs right
+    # after the project is resolved, BEFORE the epic/key/client/sprint checks, so
+    # a re-send replays (``replay_body``/``replay_status``) instead of 409; the
+    # replayed body is stored, never compared with the new one. Concurrent
+    # same-key creates: one task, every loser replays the winner. No key: exactly
+    # ``create_task``. ``create_task`` itself returns this method's ``.result``.
+    # 6183a460: the stored replay for a keyed create, or None. The route calls it
+    # only when the sprint-policy 422 would otherwise hide a replay.
+    def lookup_task_create_replay(self, slug: str, idempotency_key: str,
+                                  idempotency_principal: str | None = None
+                                  ) -> IdempotentOutcome | None: ...
+    def create_task_idempotent(self, slug: str, data: dict, *,
+                               client_change_allowed: bool = True,
+                               idempotency_key: str | None = None,
+                               idempotency_principal: str | None = None,
+                               serialize=None) -> IdempotentOutcome: ...
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
                  consistent: bool = False) -> TaskDTO: ...                   # NotFound
     # 1db68968 / 5d0a60ff: with ``require_owner`` the write is refused with

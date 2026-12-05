@@ -760,6 +760,22 @@ def idempotency_sk(endpoint: str, key: str) -> str:
     return f"IDEM#{endpoint}#{key}"
 
 
+#: The idempotency endpoint prefix of a task create (6183a460).
+TASK_CREATE_ENDPOINT = "task-create"
+
+
+def task_create_idem_endpoint(principal: str | None) -> str:
+    """The idempotency endpoint of a task create, scoped by the verified caller
+    (the ``rates.create_idem_endpoint`` / ``timers.start_idem_endpoint``
+    pattern): a key reused by ANOTHER caller misses the stored record and takes
+    a real create, so it can never replay someone else's task. ``principal`` is
+    the caller's verified ``sub``, or ``None``/empty when there is no verified
+    identity (auth off, shared ``API_KEYS``). Hashed, so a fixed length on both
+    backends whatever the sub."""
+    digest = hashlib.sha256((principal or "").encode("utf-8")).hexdigest()
+    return f"{TASK_CREATE_ENDPOINT}:{digest}"
+
+
 # --- GSI keys ------------------------------------------------------------- #
 def gsi1_status_pk(slug: str, status: str) -> str:
     return f"P#{slug}#ST#{status}"
