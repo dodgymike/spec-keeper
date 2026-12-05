@@ -5367,7 +5367,9 @@ class DynamoBackend:
 
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
-        meta = self._project_item(slug)
+        # 1eb7386d: STRONG, so the effective client below can be resolved from
+        # what this create read, with no read after the commit.
+        meta = self._project_item(slug, consistent=True)
         data = dict(data)
         # d0aacd6f: de-duplicated and SORTED, the order Postgres reads back.
         tags = sorted(dict.fromkeys(data.pop("tags", []) or []))
@@ -5497,7 +5499,14 @@ class DynamoBackend:
                         "Task create kept conflicting on its client or sprint; "
                         "retry.") from exc
                 _txn_backoff(attempt)
-        return self._task_dto(item, effective=self._effective_for(slug, item))
+        # 1eb7386d: the task is committed, so nothing below may turn that into
+        # an error: no read after the commit. The effective client comes from
+        # what this create read strongly before the write (its own override,
+        # the epic, META), as Postgres resolves it inside its transaction.
+        effective = CL.effective_client_id(
+            cid or None, (epic_item or {}).get(CL.CLIENT_ATTR) or None,
+            meta.get(CL.CLIENT_ATTR))
+        return self._task_dto(item, effective=effective)
 
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
                  consistent: bool = False) -> TaskDTO:

@@ -2210,6 +2210,12 @@ class PostgresBackend:
             dto = _task_dto(task)
             record_change(project.id, "task", task.public_id, "upsert",
                           version=task.version, snapshot=task_snapshot(dto))
+            # 1eb7386d: the route answers from this DTO (no re-read after the
+            # commit), so build it from the row as stored, read back INSIDE the
+            # transaction: identical to a later GET (timestamps included), and
+            # nothing left to read once the create has committed.
+            db.session.refresh(task)
+            dto = _task_dto(task)
             db.session.commit()
         return dto
 
@@ -5758,13 +5764,25 @@ class PostgresBackend:
         bump ``task.version`` nor call ``record_change`` — so optimistic-locking
         and the UI delta feed are unperturbed by this background metadata. On
         error the existing ``jira_sync_error`` audit event is emitted (the /events
-        path, NOT the change-log)."""
+        path, NOT the change-log).
+
+        1e573f68: a raw ``sa.text`` UPDATE of ONLY the two Jira columns, as in
+        ``renew_task_lease``. ``sa.update(Task)`` or an ORM flush would fire
+        ``Task.updated_at``'s ``onupdate=utcnow`` (Postgres only; the DynamoDB
+        scoped UpdateItem never touches it), and writing back the value read
+        would move a concurrent PATCH's newer ``updated_at`` backwards. Every
+        value is bound; the SET list is chosen from fixed strings."""
         project = self._project(slug)
-        task = self._task(project.id, task_ident)
-        if issue_key is not None:
-            task.jira_issue_key = issue_key
+        task = self._task(project.id, task_ident)     # 404 on unknown task
         # ``error`` is the new value: a message on failure, None to clear on success.
-        task.jira_sync_error = error
+        sets = ["jira_sync_error = :jse"]
+        params = {"jse": error, "tid": task.id, "pid": project.id}
+        if issue_key is not None:
+            sets.insert(0, "jira_issue_key = :jik")
+            params["jik"] = issue_key
+        db.session.execute(sa.text(
+            "UPDATE tasks SET " + ", ".join(sets)
+            + " WHERE id = :tid AND project_id = :pid"), params)
         if error is not None:
             log_event(project.id, "jira_sync_error", task_id=task.id, message=error)
         db.session.commit()

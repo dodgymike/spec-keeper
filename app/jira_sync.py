@@ -13,6 +13,7 @@ and never persisted in the clear.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 
 from flask import current_app
@@ -48,10 +49,20 @@ def _build_client(config) -> JiraClient:
     )
 
 
-def sync_task_created(slug: str, task_dto: TaskDTO) -> None:
+def sync_task_created(slug: str, task_dto: TaskDTO) -> TaskDTO:
     """Create a Jira issue for the given task (best-effort, never raises).
 
-    No-op conditions (returns immediately without error):
+    Returns ``task_dto`` with ``jira_issue_key`` / ``jira_sync_error`` set to
+    what this call RECORDED (1eb7386d), so the create route answers from the
+    create's own result instead of re-reading the task after the commit (an
+    eventually consistent read on DynamoDB could miss the write, or fail, and
+    turn a committed create into a 404/503). A field is changed only once
+    ``record_jira_sync`` returned; if nothing was recorded, ``task_dto`` comes
+    back unchanged. One known gap: a key write that commits but then raises
+    (a lost response) falls into the error branch, so the DTO shows no key
+    while the stored task has it; the next GET shows the key.
+
+    No-op conditions (returns ``task_dto`` immediately without error):
     - The project has no Jira config.
     - The Jira config exists but ``enabled`` is False.
     - The task already has a ``jira_issue_key`` (idempotent guard).
@@ -59,11 +70,11 @@ def sync_task_created(slug: str, task_dto: TaskDTO) -> None:
     try:
         # Idempotent guard: already synced
         if task_dto.jira_issue_key:
-            return
+            return task_dto
 
         config = current_app.storage.get_jira_config(slug)
         if config is None or not config.enabled:
-            return
+            return task_dto
 
         client = _build_client(config)
         issue_key = client.create_issue(
@@ -76,6 +87,8 @@ def sync_task_created(slug: str, task_dto: TaskDTO) -> None:
         current_app.storage.record_jira_sync(
             slug, task_dto.public_id, issue_key=issue_key
         )
+        return dataclasses.replace(
+            task_dto, jira_issue_key=issue_key, jira_sync_error=None)
 
     except Exception as exc:
         logger.warning(
@@ -83,15 +96,18 @@ def sync_task_created(slug: str, task_dto: TaskDTO) -> None:
             task_dto.public_id,
             exc,
         )
+        error = _safe_sync_error(exc)
         try:
             current_app.storage.record_jira_sync(
-                slug, task_dto.public_id, error=_safe_sync_error(exc)
+                slug, task_dto.public_id, error=error
             )
         except Exception:
             # Last-resort guard: even error recording must not raise
             logger.exception(
                 "Failed to record jira_sync_error for task %s", task_dto.public_id
             )
+            return task_dto
+        return dataclasses.replace(task_dto, jira_sync_error=error)
 
 
 def sync_task_completed(slug: str, task_dto: TaskDTO) -> None:

@@ -18256,3 +18256,108 @@ pytest -q tests/plugin -k version -p no:cacheprovider`, against my own postgres:
 **Consumer surface.** None new. The version is a manifest field that `claude plugin update` already keys on, and
 `speckeeper --version` already prints it. The plugin README has no changelog section (its "Releases." bullet describes
 the procedure), so the change list lives here and in the commit message.
+## 2026-12-04 — feature-runner: 1eb7386d a committed task create never answers 404/503 (+ 1e573f68; 26b8439e dropped) (branch `agent/sls-1eb7386d-create-committed-read`)
+
+**Task.** 1eb7386d (P1, S2): `POST /tasks` re-read the new task after the commit with an eventually consistent
+`get_task`; on DynamoDB that read could miss the write (404) or be throttled (503) for a task that exists, which
+Postgres never does. Folded in 26b8439e (P2, S2): DynamoDB `create_task` sent no `ClientRequestToken`, so botocore's
+resend of a committed create tripped the create's own `attribute_not_exists(PK)` guard (409). It is three lines in the
+same loop of the same function, so it rode here rather than in a second branch over the same code. **The fix round
+below dropped it: the defect does not occur with botocore.** The round-1 text below describes c3046d7.
+
+**Change.**
+- `app/blueprints/tasks.py`: the route answers from `create_task`'s DTO; no `get_task` after the commit.
+- `app/jira_sync.py`: `sync_task_created` returns the DTO with the `jira_issue_key` / `jira_sync_error` it actually
+  recorded (unchanged if nothing was recorded). Other callers ignore the return value, as before.
+- `app/storage/postgres.py`: `_create_task` refreshes the row inside the transaction and builds the returned DTO from
+  it, so the 201 equals a later GET (the pre-commit ORM object carries Python-side aware timestamps; the stored
+  `tasks.created_at`/`updated_at` read back naive). The change-log snapshot is still built from the pre-refresh DTO,
+  as before.
+- `app/storage/dynamo.py`: `create_task` sends a fresh `ClientRequestToken` per attempt (`_transact` gained a
+  pass-through kwarg); the post-commit `_effective_for` strong read falls back to the levels the create already read
+  if it raises `BackendUnavailable`, instead of a 503 on a committed write.
+- Three `_transact_raw` test doubles forward `**kw` (see Test).
+- `tests/test_task_create_committed_read.py` (new, both backends): 201 body == later GET for six create shapes
+  (tags, epic, client epic, own override, backlog sprint); simulated eventual-consistency miss (non-strong `TASK#`
+  GetItem returns nothing, GSI3 finds nothing) and simulated throttle still give 201; Jira sync key/error carried in
+  the 201 under a stale read; DynamoDB effective-client fallback; DynamoDB SDK-resend of the committed transaction is
+  idempotent (one task, 201). Red on unfixed main: 8 failed (404/503 on both backends, 409 on the resend).
+
+**Surprises.**
+1. Postgres `create_task`'s DTO was built before the commit from the ORM object, whose timestamps differ in shape from
+   a read (`app/models.py:332-335`, `timestamp` without time zone); returning it unrefreshed would have changed the
+   Postgres 201 body. Fixed with the in-transaction refresh.
+2. DynamoDB `create_task` itself did a post-commit strong read (`_effective_for`, `app/storage/dynamo.py` end of
+   `create_task`) that could 503 a committed create — beyond the route re-read the brief named.
+3. Pre-existing parity gap, not fixed here: Postgres `record_jira_sync` bumps `tasks.updated_at` through the ORM
+   `onupdate` (`app/models.py:333`), DynamoDB's does not. With Jira on, a Postgres 201 now shows the creation
+   `updated_at` and a later GET the sync time. Filed 1e573f68 (P3, backlog).
+
+**Follow-ups filed.** f0378209 (P2, S2, CCPLUGIN): narrow the plugin's `maybe_applied` mapping for 404/409 on create
+once this is deployed; 503 and transport timeouts stay ambiguous. 1e573f68 (P3, backlog): the `updated_at` gap above.
+Not done here: 6183a460 (Idempotency-Key on create), next on top of this.
+
+**Tier.** Floor T3 (`app/storage/**`). Measured T3, 4 surprises with the fix round's false 26b8439e premise (forces T3 anyway). Gates: reviewer, security,
+test-engineer, documentation, data-reviewer, reliability-reviewer.
+
+**Consumer surface.** `AGENTS_API.md` → "## Create a task" (pre-existing): added the paragraph "**A 201 is the task as
+committed, identically on both backends (1eb7386d).**" after the client paragraph. As of the final head it says the
+201 is built from the create's own write plus the Jira fields the sync recorded and equals a later GET (a Jira sync
+changes no `updated_at` on either backend, 1e573f68); that a committed create is never answered 404/503 by a lagging
+or throttled read; that a 5xx from the write itself, a 504 or a transport timeout stays ambiguous; and how to check
+before re-sending (`GET .../tasks/{key}`, or `?q=<title>` for a keyless create). It makes no token claim.
+
+**Test.** Own postgres:16 on :55738 and DynamoDB Local on :8738/:8739 (`--memory 1g` each), a per-run database
+`specserver_test_feature_runner_1eb_<pid>`, `TEST_BACKENDS=postgres,dynamodb`, pytest in `spec-keeper-test-git`
+(`--memory 3g`) under `memcap -m 4G -t 30m`. `tests/test_task_create_committed_read.py`: 10 passed, 2 skipped
+(the two DynamoDB-only tests on the postgres param); on unfixed main 8 failed. A 13-file related slice first gave
+5 failed, 435 passed: three DynamoDB test doubles of `_transact_raw` (`tests/test_client_cascade.py` `flaky` and
+`both_fail_once`, `tests/test_task_sprints_parity.py` `wrapped`) took only `actions` and refused the new
+`client_request_token` kwarg. They now forward `**kw`; no assertion changed (an escalator, already T3). Re-run of
+`test_task_create_committed_read test_client_cascade test_task_sprints_parity test_parity test_jira_sync_integration
+test_changelog`: `285 passed, 38 skipped, 4 warnings in 270.46s`. Full suite: recorded in the task note with the gate
+verdicts (it runs on this same tree; no commit follows the gates).
+
+**Gate round 1 on c3046d7.** security APPROVE, documentation APPROVE, test-engineer APPROVE, reliability-reviewer
+APPROVE, reviewer CHANGES-REQUESTED (P1), data-reviewer CHANGES-REQUESTED (two P2). Fix round (one commit):
+- **26b8439e dropped as not-a-defect** (reviewer P1, data-reviewer P2-2). botocore marks
+  `TransactWriteItems.ClientRequestToken` `idempotencyToken: True` and `generate_idempotent_uuid` fills it once per
+  API call, before the retry loop; checked in the test image (botocore 1.43.67). So an SDK resend was already
+  idempotent on main. My resend test called the client method twice, getting two auto-tokens, and its "409 on main"
+  was an artefact of that double. Reverted: the explicit token, the `_transact` kwarg, the three test-double edits
+  and the resend test. reliability-reviewer had approved the token as a real fix; that verdict and the reviewer's
+  disagree on the premise, recorded here rather than adjudicated.
+- **1e573f68 folded in** (data-reviewer P2-1): Postgres `record_jira_sync` `flag_modified(task, "updated_at")`, so
+  the ORM `onupdate` no longer bumps it, as DynamoDB never did. The Jira test now compares the whole 201 against
+  GET, and the AGENTS_API.md "201 equals a later GET" sentence is true without an exception.
+- **No read after the commit on DynamoDB** (reliability F3, data P3-1): `create_task` reads META strongly up front
+  and resolves `effective_client_id` from its own override, the strongly read epic and META, as Postgres does
+  in-transaction; the post-commit `_effective_for` and its fallback are gone. The fallback test became
+  `test_task_create_committed_read_no_read_after_commit`: every `_get`/`_query` after the task transaction raises,
+  and the 201 still carries the right effective client for four shapes (test-engineer P2).
+- Docs: the "still ambiguous" sentence names 5xx/504 (reliability F5) and says how to check a keyless create
+  (`?q=<title>`; documentation P3-b).
+- Not done, P3: an iteration-sprint shape in the equality test (data-reviewer P3-2).
+- Fix-round test (same harness, DynamoDB Local :8739): `test_task_create_committed_read test_record_jira_sync
+  test_jira_sync test_jira_sync_hook test_jira_retry_endpoint test_client_cascade test_task_sprints_parity test_parity
+  test_jira_sync_integration test_changelog` → `311 passed, 60 skipped, 4 warnings in 199.11s (0:03:19)`.
+Follow-ups filed from the gates are listed in the task note with the round-2 verdicts.
+
+**Gate round 2 on 1390e19.** reviewer, security, test-engineer, reliability-reviewer APPROVE (reliability-reviewer
+re-checked botocore and withdrew its round-1 token approval); documentation CHANGES-REQUESTED (P2: the consumer-surface
+line above still described the c3046d7 paragraph); data-reviewer CHANGES-REQUESTED (P1: `flag_modified(task,
+"updated_at")` wrote back the unlocked value read, so a PATCH committing between `record_jira_sync`'s read and write
+had its newer `updated_at` moved backwards on Postgres; DynamoDB keeps it). Fix round 2 (one commit, per the
+coordinator: the one-fix-commit limit does not block closing a CHANGES-REQUESTED):
+- Postgres `record_jira_sync` is a raw `sa.text` UPDATE of only `jira_issue_key`/`jira_sync_error` (bound values,
+  SET list from fixed strings), the `renew_task_lease` pattern, so `onupdate` never fires and `updated_at` is never
+  written. `flag_modified` is gone.
+- `test_task_create_committed_read_jira_record_keeps_newer_updated_at[before_record|inside_record]`, both backends: a
+  PATCH from another thread commits while Jira is called, or inside `record_jira_sync` between its task read and its
+  write; the PATCH's `updated_at` survives and the key lands. Red on 1390e19's `postgres.py` (inside_record) and on
+  main's (both windows).
+- The consumer-surface line above now describes the final paragraph.
+- Fix-round-2 test: `tests/test_task_create_committed_read.py tests/test_record_jira_sync.py` → `17 passed, 1 skipped,
+  3 warnings in 19.13s`; with `test_jira_sync test_jira_sync_hook test_jira_sync_integration test_jira_retry_endpoint
+  test_parity test_jira_task_columns` added: `107 passed, 37 skipped, 3 warnings in 67.60s (0:01:07)`. Full suite on
+  the final head: in the task note.
