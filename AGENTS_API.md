@@ -2894,7 +2894,7 @@ curl -s -X POST $B/projects/corsearch/tasks/claim-next \
 ```
 
 **The stored response commits together with the action it records, on both backends.** That holds
-for all three routes. Postgres does it in one database transaction. DynamoDB does it in the same
+for claim-next, reservations, lock acquire and task create. Postgres does it in one database transaction. DynamoDB does it in the same
 `TransactWriteItems` as the claim, reservation or lease (BOARDS-PRE-2). So a timeout can never leave
 a claimed task, a reserved number or a held lease without the record that replays it. Retrying
 after a timeout replays the original response: the same task, the same number, or the original

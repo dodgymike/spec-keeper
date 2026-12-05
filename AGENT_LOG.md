@@ -18385,8 +18385,8 @@ header). Surprises: 0. Gates: reviewer, security, test-engineer, documentation, 
   re-send may create a duplicate" paragraph it resolves; also the route docstring / 422 alt_response in OpenAPI;
   also AGENTS_API.md 'Make claim/reserve safe to retry (idempotency)' (task create added to the route list, 'six
   guarded routes') and README.md line ~154.
-- Decision: `DECISIONS.md` 2026-12-05 6183a460 (per-caller scope, body not compared, replay before key 409, after
-  sprint-policy enforce). Gate verdicts are recorded in the server task note, naming this commit's sha.
+- Decision: `DECISIONS.md` 2026-12-05 6183a460 (per-caller scope, body not compared, replay before key 409, also
+  before the sprint-policy `sprint_required` 422 when a key is sent; 401 for a keyed create with no `sub`). Gate verdicts are recorded in the server task note, naming this commit's sha.
 - Fix round 1 (on 93c0909; CHANGES-REQUESTED from data-reviewer, reliability-reviewer, security, test-engineer):
   - A (data-reviewer P2, P3): both adapters re-run the idempotency lookup when the task-`key` duplicate check finds
     the key, and replay if found, else 409 as before. Postgres `except IntegrityError` now replays only for
@@ -18408,3 +18408,10 @@ header). Surprises: 0. Gates: reviewer, security, test-engineer, documentation, 
     test_idempotency_money, test_task_create_committed_read, test_sprint_close_api, test_copy_backend_id_map,
     test_sprint_policy, test_rates_api) -> `302 passed, 24 skipped, 3 warnings in 219.86s (0:03:39)`;
     `tests/test_tasks_api.py tests/test_advisories.py -k "create or post"` -> `48 passed, 38 deselected in 16.86s`.
+- Fix round 2 (on e29b1e8; reviewer, security, test-engineer, data-reviewer, reliability-reviewer APPROVE;
+  documentation CHANGES-REQUESTED, two P3 text fixes): AGENTS_API.md idempotency overview "That holds for all three
+  routes" now names claim-next, reservations, lock acquire and task create; the Decision bullet above now states the
+  replay runs before the sprint-policy 422. Docs-only; every gate re-confirms on the new head. Code P3s from round 2
+  (Postgres: build `_replay` before rollback, roll back in `lookup_task_create_replay`, negative IntegrityError test;
+  cross-project/422-path scope tests; API_KEYS shared scope; plugin key reuse on sprint_required) are filed as
+  follow-ups, not fixed here.
