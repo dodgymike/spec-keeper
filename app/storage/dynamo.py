@@ -5365,6 +5365,18 @@ class DynamoBackend:
         out = SM.sort_past_members([r for r in out if SM.in_left_range(r, start, end)])
         return ListPage(items=out[offset:offset + limit], total=len(out))
 
+    def lookup_task_create_replay(self, slug: str, idempotency_key: str,
+                                  idempotency_principal: str | None = None):
+        """The stored task-create replay for this key, or ``None`` (6183a460).
+        STRONG read."""
+        stored = self._lookup_idem(
+            slug, K.task_create_idem_endpoint(idempotency_principal),
+            idempotency_key, consistent=True)
+        if stored is None:
+            return None
+        return IdempotentOutcome(replay_body=stored["response_json"],
+                                 replay_status=int(stored["status_code"]))
+
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
         return self.create_task_idempotent(
@@ -5409,6 +5421,15 @@ class DynamoBackend:
                 KeyConditionExpression=Key("GSI3PK").eq(K.gsi3_key_pk(slug, key)),
             )
             if existing:
+                if keyed:
+                    # A same-key create committed after the early lookup (its
+                    # record commits in the same transaction as its task).
+                    stored = self._lookup_idem(slug, endpoint, idempotency_key,
+                                               consistent=True)
+                    if stored is not None:
+                        return IdempotentOutcome(
+                            replay_body=stored["response_json"],
+                            replay_status=int(stored["status_code"]))
                 raise Conflict(f"Task key '{key}' already exists.")
         pubid = _uuid()
         now_dt = _now()
@@ -5515,8 +5536,10 @@ class DynamoBackend:
                         return replay
                     reasons = getattr(exc, "cancellation_reasons", None) or []
                     if reasons and (reasons[0] or {}).get("Code") == _CCF:
-                        # An SDK resend of our own committed transaction: the
-                        # pubid exists. Its record is there to replay.
+                        # Defensive backstop (botocore normally sends a
+                        # ClientRequestToken, so an SDK resend is idempotent):
+                        # if our own committed transaction were re-sent, the
+                        # pubid exists and its record is there to replay.
                         stored = self._lookup_idem(slug, endpoint,
                                                    idempotency_key, consistent=True)
                         if stored is not None:

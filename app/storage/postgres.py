@@ -2129,6 +2129,15 @@ class PostgresBackend:
                     "written, retry.") from None
             raise
 
+    def lookup_task_create_replay(self, slug: str, idempotency_key: str,
+                                  idempotency_principal: str | None = None):
+        """The stored task-create replay for this key, or ``None`` (6183a460)."""
+        project = self._project(slug)
+        existing = lookup_idempotent(
+            project.id, K.task_create_idem_endpoint(idempotency_principal),
+            idempotency_key)
+        return None if existing is None else _replay(existing)
+
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
         return self.create_task_idempotent(
@@ -2174,6 +2183,15 @@ class PostgresBackend:
                 )
             ).scalar_one_or_none()
             if dup is not None:
+                if keyed:
+                    # A same-key create that committed after the early lookup
+                    # (its record commits WITH its task): replay it. A fresh
+                    # READ COMMITTED statement, so it sees the commit.
+                    existing = lookup_idempotent(project.id, endpoint,
+                                                 idempotency_key)
+                    if existing is not None:
+                        db.session.rollback()
+                        return _replay(existing)
                 raise Conflict(f"Task key '{data['key']}' already exists.")
         if data.get("status"):
             data["status"] = TaskStatus(data["status"])
@@ -2250,11 +2268,13 @@ class PostgresBackend:
                     if not won:
                         return _replay(stored)
                 db.session.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             # ``_override_write`` rolled back. A concurrent same-key create of a
             # task with the same ``key`` loses here, on uq_task_project_key,
-            # before reaching the idempotency insert: replay its record.
-            if keyed:
+            # before reaching the idempotency insert: replay its record. Any
+            # other integrity error re-raises untouched.
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if keyed and getattr(diag, "constraint_name", None) == "uq_task_project_key":
                 existing = lookup_idempotent(pid, endpoint, idempotency_key)
                 if existing is not None:
                     return _replay(existing)

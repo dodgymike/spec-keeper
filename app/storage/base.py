@@ -747,6 +747,11 @@ class StorageBackend(Protocol):
     # replayed body is stored, never compared with the new one. Concurrent
     # same-key creates: one task, every loser replays the winner. No key: exactly
     # ``create_task``. ``create_task`` itself returns this method's ``.result``.
+    # 6183a460: the stored replay for a keyed create, or None. The route calls it
+    # only when the sprint-policy 422 would otherwise hide a replay.
+    def lookup_task_create_replay(self, slug: str, idempotency_key: str,
+                                  idempotency_principal: str | None = None
+                                  ) -> IdempotentOutcome | None: ...
     def create_task_idempotent(self, slug: str, data: dict, *,
                                client_change_allowed: bool = True,
                                idempotency_key: str | None = None,

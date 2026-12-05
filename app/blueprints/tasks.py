@@ -26,6 +26,7 @@ from ..helpers import (
     require_project_perm,
 )
 from ..scoped_reads import scoped_reads
+from ..storage.sprint_close import SprintUnprocessable
 from .. import sprint_policy
 from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
@@ -170,18 +171,41 @@ class TasksCollection(MethodView):
         is not compared: the same key with a different body replays the first
         (use a fresh key for a different task). The replayed body is the task
         as created (Jira fields and later changes are not reflected: GET it).
+        The replay is checked before the sprint-policy 422 too, so a re-send
+        replays even if the policy became ``enforced`` meanwhile. 401 when the
+        caller's verified identity has no ``sub`` (a key needs a caller scope).
         No key: unchanged."""
         require_project_perm(slug, "write")
         idempotency_key = idempotency_key_from_request()  # 422 before any write
+        principal = None
+        if idempotency_key:
+            ident = current_identity()
+            if ident is not None:
+                # Verified claims without a ``sub`` must never share the ""
+                # scope: refuse rather than replay across callers.
+                principal = ident.get("sub")
+                if not principal:
+                    abort(401, message="Verified identity has no subject; "
+                                       "cannot scope an Idempotency-Key.")
         # SPRINT-14: under ``enforced``, refused (422) before anything is written.
-        project = sprint_policy.enforce_task_create(slug, data)
+        try:
+            project = sprint_policy.enforce_task_create(slug, data)
+        except SprintUnprocessable as exc:
+            # 6183a460: a re-send of a create that committed before the policy
+            # became ``enforced`` replays instead of 422 (only on this path).
+            if exc.code == sprint_policy.REQUIRED and idempotency_key:
+                replay = current_app.storage.lookup_task_create_replay(
+                    slug, idempotency_key, principal)
+                if replay is not None:
+                    return jsonify(replay.replay_body), replay.replay_status
+            raise
         # 6f8752fc: an explicit client_id, or an epic whose effective client is
         # not the project's, needs billing; storage decides from one snapshot.
         outcome = current_app.storage.create_task_idempotent(
             slug, data, client_change_allowed=client_change_allowed(
                 slug, data, ("client_id", "epic_key")),
             idempotency_key=idempotency_key,
-            idempotency_principal=(current_identity() or {}).get("sub"),
+            idempotency_principal=principal,
             serialize=withhold_money(lambda t: TaskOut().dump(t)))
         if outcome.replay_body is not None:
             # 6183a460: no Jira sync, no sprint advisories for a replay.

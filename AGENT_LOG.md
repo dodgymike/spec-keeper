@@ -18382,6 +18382,29 @@ header). Surprises: 0. Gates: reviewer, security, test-engineer, documentation, 
   pg-lost-race, money, committed-read, sprint-close, copy-backend-id-map → `181 passed, 17 skipped`.
 - Consumer surface: `AGENTS_API.md`, pre-existing section "## Create a task", new paragraph
   "**`Idempotency-Key` makes a re-send safe (6183a460, both backends).**" directly under the "Still ambiguous ... a
-  re-send may create a duplicate" paragraph it resolves; also the route docstring / 422 alt_response in OpenAPI.
+  re-send may create a duplicate" paragraph it resolves; also the route docstring / 422 alt_response in OpenAPI;
+  also AGENTS_API.md 'Make claim/reserve safe to retry (idempotency)' (task create added to the route list, 'six
+  guarded routes') and README.md line ~154.
 - Decision: `DECISIONS.md` 2026-12-05 6183a460 (per-caller scope, body not compared, replay before key 409, after
   sprint-policy enforce). Gate verdicts are recorded in the server task note, naming this commit's sha.
+- Fix round 1 (on 93c0909; CHANGES-REQUESTED from data-reviewer, reliability-reviewer, security, test-engineer):
+  - A (data-reviewer P2, P3): both adapters re-run the idempotency lookup when the task-`key` duplicate check finds
+    the key, and replay if found, else 409 as before. Postgres `except IntegrityError` now replays only for
+    constraint `uq_task_project_key` (via `exc.orig.diag.constraint_name`); other integrity errors re-raise.
+  - B (reliability-reviewer P3): the blueprint catches `SprintUnprocessable` code `sprint_required` from
+    `enforce_task_create` when a key is sent and returns the stored replay if there is one (new
+    `lookup_task_create_replay(slug, key, principal)` on base + both adapters, strong read on DynamoDB), else re-raises.
+  - C (security P2a): a keyed create whose verified identity has no `sub` is 401 (`abort(401)`); keyless unchanged.
+  - D (test-engineer): 12 new test functions (14 cases) in `tests/test_task_create_idempotency.py` (20 `[dynamodb]` collected) (idem-index cancel x3 variants, always
+    cancel 503, task-Put CCF with/without a record, Postgres IntegrityError-on-flush replay via a real racing thread,
+    early-miss replay, change-feed/Jira once, policy flip, empty key, two verified callers, no-`sub` 401); the money
+    test now swaps in a gated schema and asserts the replay has no money key.
+  - E (documentation): AGENTS_API.md (Create a task; idempotency section: six routes), README.md, route docstring,
+    DECISIONS.md; dynamo.py comment on the CCF fallback now says it is a defensive backstop.
+  - Not fixed here (follow-ups): idempotency record retention/TTL; a replay log event; reviewer P3s (the SDK-resend
+    fallback is kept as a defensive backstop; a keyed bare cancel answers 503, nothing written, safe to re-send).
+  - Tests (`runtests.sh`, own PG DB + DynamoDB Local :8611, both backends): the ten-file set
+    (test_task_create_idempotency, test_idempotency, test_idempotency_atomic, test_idempotency_pg_lost_race,
+    test_idempotency_money, test_task_create_committed_read, test_sprint_close_api, test_copy_backend_id_map,
+    test_sprint_policy, test_rates_api) -> `302 passed, 24 skipped, 3 warnings in 219.86s (0:03:39)`;
+    `tests/test_tasks_api.py tests/test_advisories.py -k "create or post"` -> `48 passed, 38 deselected in 16.86s`.

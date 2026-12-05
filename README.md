@@ -151,7 +151,7 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   auto-emitted on claim/complete/reserve/note/chain-run.
 - **Chain-run tracking** — record a task's pass through the mandated agent chain; a skipped step
   needs a justification. List a task's runs or every run in the project (with steps), paginated.
-- **Idempotency-Key** replay on `claim-next`/`reserve`; **lease reaper** (abandoned tasks become
+- **Idempotency-Key** replay on `claim-next`/`reserve`/lock acquire/task create; **lease reaper** (abandoned tasks become
   re-claimable); **pagination** on list endpoints.
 - **Reports** (BILLING-5) — `GET /api/v1/projects/{slug}/reports` and `GET /api/v1/reports`: tracked time
   and time-in-status per client, project, epic, task or person, as JSON or CSV. With billing it adds

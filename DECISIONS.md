@@ -6875,7 +6875,11 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **The body is not compared** (house convention, as rates): the same key with a different body replays the first.
   The plugin already uses a fresh key whenever it changes the body (after `sprint_required`).
 - **The replay check runs before the epic / task-`key` / client / sprint checks** in storage, so a re-send replays
-  instead of 409 on its own task `key`. It runs AFTER the blueprint's `sprint_policy.enforce_task_create`, so a policy
-  flipped to `enforced` between attempts answers a sprint-less re-send 422 instead of replaying (nothing duplicated);
-  accepted, noted as a follow-up candidate.
+  instead of 409 on its own task `key`. When the key dup check still finds the key (the original committed after the
+  early lookup), the lookup is re-run and replays (fix round 1, data-reviewer). It is also checked BEFORE the sprint
+  policy 422 when a key is sent: if `enforce_task_create` raises `sprint_required` the blueprint looks up the stored
+  replay (`lookup_task_create_replay`) and returns it, else re-raises. Reason: after a policy flip a sprint-less re-send
+  would 422 and the plugin would retry with a fresh key + sprint, making a duplicate (reliability-reviewer).
+- **A keyed create from a verified identity with no `sub` is 401** (security): never silently the shared "" scope.
+  No verified identity at all (auth off, shared `API_KEYS`) is still one scope; keyless creates are unchanged.
 - A replay never carries advisories and skips the Jira auto-sync (the original did it).
