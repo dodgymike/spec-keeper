@@ -40,6 +40,17 @@ backends.
   exception: unfinished work appearing after a target-less start committed (a
   reopen racing it, or on DynamoDB a join); that 422 carries ``state``
   (``closing``/``cancelled``) and a re-send with a target finishes it.
+* **Cross-milestone close** (close only, never cancel): a target that is the
+  backlog, or whose milestone is not the closing sprint's (an unknown milestone
+  on either side counts as different), is 409 ``carry_over_cross_milestone``
+  unless the request sends ``confirm_cross_milestone``. It is checked on a fresh
+  close and on every resume (the confirmation is not recorded), after the
+  If-Match and target-validity checks, and before anything is written. Accepted
+  window: the check is per request (re-run on every Restart and 202 re-send),
+  not conditioned inside each chunk transaction, so a PATCH retargeting the
+  planned sprint into another milestone DURING one request is not caught for
+  that request's remaining chunks; that equals the same PATCH landing just
+  after the close finishes, which the server has never refused.
 """
 from __future__ import annotations
 
@@ -228,7 +239,30 @@ class SweepOutcome:
     out_of_budget: bool = False
 
 
-def run(ops, *, action: str, ref, expected_version, budget: Budget) -> CloseResult:
+def cross_milestone(cur, target) -> bool:
+    """True when carrying ``cur``'s tasks into ``target`` leaves ``cur``'s
+    milestone: the backlog, an unknown milestone on either side (two unknown
+    milestones are never "the same"), or a different milestone."""
+    return (target.kind == SP.KIND_BACKLOG or cur.milestone_key is None
+            or target.milestone_key is None
+            or cur.milestone_key != target.milestone_key)
+
+
+def cross_milestone_refused(cur, target) -> SP.SprintConflict:
+    where = "the backlog" if target.kind == SP.KIND_BACKLOG else (
+        f"another milestone ('{target.milestone_key}')" if target.milestone_key
+        else "a sprint outside this milestone")
+    return SP.SprintConflict(
+        "carry_over_cross_milestone",
+        f"Closing into '{target.key}' moves the unfinished tasks into {where}, "
+        "not this sprint's milestone. Re-send with \"confirm_cross_milestone\": "
+        "true to do it.",
+        carry_over_to=target.key, milestone=cur.milestone_key,
+        target_milestone=target.milestone_key)
+
+
+def run(ops, *, action: str, ref, expected_version, budget: Budget,
+        confirm_cross_milestone: bool = False) -> CloseResult:
     """Drive a close or cancel through ``ops`` (one adapter's operations):
 
     * ``read()`` -> SprintDTO (strong);
@@ -256,6 +290,9 @@ def run(ops, *, action: str, ref, expected_version, budget: Budget) -> CloseResu
             cur = ops.read()
             target = _decide(ops, cur, action=action, ref=ref,
                              expected_version=expected_version)
+            if (action == CLOSE and target is not None and not confirm_cross_milestone
+                    and cross_milestone(cur, target)):
+                raise cross_milestone_refused(cur, target)
             if cur.state == (SP.ACTIVE if action == CLOSE else SP.PLANNED):
                 cur = ops.begin(cur, expected_version, target)
             elif target is not None and cur.carry_over_to != target.key:

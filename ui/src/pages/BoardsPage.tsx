@@ -85,6 +85,7 @@ import {
   SPRINT_PARAM,
   pickDefaultSprint,
   closeFailure,
+  isCrossMilestone,
   closeOutcomeAfterReread,
   closedMessage,
   isSprintKey,
@@ -1089,7 +1090,8 @@ export function BoardsPage() {
       // started is what they asked for (the header just stops reporting it).
       for (let round = 0; round < CLOSE_MAX_ROUNDS; round++) {
         try {
-          const r = await closeSprint(slug, sprint, target);
+          const confirm = target !== undefined && isCrossMilestone(sprint, target, sprintList.sprints ?? []);
+          const r = await closeSprint(slug, sprint, target, confirm);
           transient = 0;
           carried += Number.isFinite(r.carried) ? r.carried : 0;
           replaceSprint(sprintOf(r));
@@ -1136,7 +1138,7 @@ export function BoardsPage() {
         reread: false,
       };
     },
-    [slug, replaceSprint, reloadSprints, reloadSprintList, refresh],
+    [slug, replaceSprint, reloadSprints, reloadSprintList, refresh, sprintList.sprints],
   );
   // --- sprint create / edit (SPRINT-22) ----------------------------------------
   const { add: addSprintToList } = sprintList;

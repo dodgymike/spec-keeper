@@ -6893,3 +6893,14 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   or milestone.
 - Current sprint = the iteration sprint in `active` or `closing`; the auto `backlog` sprint never counts. Planned and
   closed sprints are not listed (the JSON export and `GET .../sprints` have them).
+## 2026-12-11 — a7044f66: a cross-milestone sprint close needs an explicit per-request confirmation
+
+- `POST .../sprints/{key}/close` answers **409** `carry_over_cross_milestone` for a target in the backlog or in
+  another milestone, unless the body sends `"confirm_cross_milestone": true`. An unknown milestone on either side
+  counts as different.
+- The confirmation is **per request and not recorded**, so a resume must send it again. A target retargeted into
+  another milestone between 202 re-sends is then refused, which closes the plugin's check-once gap.
+- **Close only.** Cancel keeps carrying into the backlog freely, because the cancel recipe's own example does exactly
+  that.
+- **Not conditioned per chunk.** A mid-request retarget equals one landing just after the close, which is the
+  sanctioned re-plan path.

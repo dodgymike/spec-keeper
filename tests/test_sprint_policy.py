@@ -174,7 +174,8 @@ def test_a_closed_sprint_counts_as_none(app, client, advisory):
     _plan(app, "S1")
     client.post(TASKS, json={"title": "t", "key": "T-1", "sprint": "S1", "status": "done"})
     _call(app, "start_sprint", SLUG, "S1")
-    _call(app, "close_sprint", SLUG, "S1", carry_over_to="backlog")
+    _call(app, "close_sprint", SLUG, "S1", carry_over_to="backlog",
+          confirm_cross_milestone=True)
     # Reopened in a closed sprint (the /status route itself is exempt) ...
     r = client.post(f"{TASKS}/T-1/status", json={"status": "todo", "reopen": True})
     assert r.status_code == 200 and "sprint_missing" not in _codes(r)
@@ -237,7 +238,8 @@ def test_epic_in_only_closed_sprints_counts_as_none(app, client, advisory):
     _plan(app, "S1")
     client.post(EPICS, json={"key": "E1", "title": "E", "sprints": ["S1"]})
     _call(app, "start_sprint", SLUG, "S1")
-    _call(app, "close_sprint", SLUG, "S1", carry_over_to="backlog")
+    _call(app, "close_sprint", SLUG, "S1", carry_over_to="backlog",
+          confirm_cross_milestone=True)
     assert client.get(f"{EPICS}/E1").get_json()["sprints"] == ["S1"]
     assert _missing(client.patch(f"{EPICS}/E1", json={"title": "x"}))
 

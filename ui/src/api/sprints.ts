@@ -222,16 +222,22 @@ export interface SprintCloseResult extends Sprint {
  * re-send the SAME request (same target, same `If-Match`; a resume does not
  * check it). Refusals are typed like task writes: 409 `TaskConflictError`
  * (`sprint_not_active`, `close_in_progress` with `carry_over_to`,
- * `sprint_not_open`, `sprint_is_backlog`), 422 `ApiError` with a string
+ * `sprint_not_open`, `sprint_is_backlog`, `carry_over_cross_milestone`), 422 `ApiError` with a string
  * `code` (`carry_over_target_required`, `carry_over_target_invalid`), 412.
  */
 export async function closeSprint(
   slug: string,
   sprint: Pick<Sprint, "key" | "version">,
   carryOverTo?: string,
+  confirmCrossMilestone?: boolean,
 ): Promise<SprintCloseResult> {
   const path = `/api/v1/projects/${segment(slug)}/sprints/${segment(sprint.key)}/close`;
-  return writeJson<SprintCloseResult>("POST", path, carryOverTo === undefined ? undefined : { carry_over_to: carryOverTo }, ifMatchFor(sprint.version));
+  // A target in another milestone (or Backlog) is 409 `carry_over_cross_milestone` unless confirmed on this send.
+  const body =
+    carryOverTo === undefined && !confirmCrossMilestone
+      ? undefined
+      : { ...(carryOverTo === undefined ? {} : { carry_over_to: carryOverTo }), ...(confirmCrossMilestone ? { confirm_cross_milestone: true } : {}) };
+  return writeJson<SprintCloseResult>("POST", path, body, ifMatchFor(sprint.version));
 }
 
 /** The sprint fields of a close answer, without this request's counts (to store in the sprint list). */

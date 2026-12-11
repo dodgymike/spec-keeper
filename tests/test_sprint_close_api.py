@@ -55,8 +55,10 @@ def _version(client, key):
     return _get(client, f"/sprints/{key}")["version"]
 
 
-def _close(client, key, target=None, if_match=None):
+def _close(client, key, target=None, if_match=None, confirm=None):
     body = {} if target is None else {"carry_over_to": target}
+    if confirm is not None:
+        body["confirm_cross_milestone"] = confirm
     headers = {"If-Match": f'"v{if_match}"'} if if_match is not None else {}
     return client.post(f"{API}/sprints/{key}/close", json=body, headers=headers)
 
@@ -151,7 +153,8 @@ def test_no_target_needed_when_nothing_is_unfinished(client, project):
 def test_backlog_and_other_milestone_targets(client, plan):
     _milestone(client, "M2")
     _sprint(client, "X1", milestone="M2")
-    r = _close(client, "S1", "backlog")
+    # Leaving the milestone needs the confirmation (a7044f66).
+    r = _close(client, "S1", "backlog", confirm=True)
     assert r.status_code == 200, r.get_json()
     assert _titles(client, "sprint=backlog") == ["blocked", "open1", "open2"]
 
@@ -293,7 +296,7 @@ def test_recorded_target_closed_and_no_default_is_422(app, client, plan):
     client.post(f"{API}/sprints/S2/cancel")
     r = _close(client, "S1")
     assert r.status_code == 422 and r.get_json()["code"] == "carry_over_target_required"
-    r = _close(client, "S1", "backlog")
+    r = _close(client, "S1", "backlog", confirm=True)
     assert r.status_code == 200 and r.get_json()["carry_over_to"] == "backlog"
 
 
@@ -743,7 +746,7 @@ def test_target_less_start_then_unfinished_work_is_a_stateful_422(app, client, p
     assert r.status_code == 422, r.get_json()
     assert (r.get_json()["code"], r.get_json()["state"]) == ("carry_over_target_required",
                                                             "closing")
-    r = _close(client, "S1", "backlog")
+    r = _close(client, "S1", "backlog", confirm=True)
     assert r.status_code == 200 and r.get_json()["carried"] == 1
 
 
@@ -775,3 +778,112 @@ def test_postgres_join_lock_timeout_is_503_for_every_join_path(app, client, proj
             conn.close()
     assert client.get(f"{API}/epics/E1").status_code == 404
     assert _titles(client, "sprint=S1") == []
+
+
+# --------------------------------------------------------------------------- #
+# a7044f66: closing OUT of the milestone needs confirm_cross_milestone
+# --------------------------------------------------------------------------- #
+def _refused(r, target, target_milestone):
+    assert r.status_code == 409, r.get_json()
+    body = r.get_json()
+    assert body["code"] == "carry_over_cross_milestone"
+    assert (body["carry_over_to"], body["milestone"], body["target_milestone"]) == (
+        target, "M1", target_milestone)
+    assert "confirm_cross_milestone" in body["message"]
+
+
+def _untouched(client, plan, key="S1", state="active", version=None):
+    got = _get(client, f"/sprints/{key}")
+    assert got["state"] == state
+    if version is not None:
+        assert got["version"] == version
+    assert _titles(client, f"sprint={key}") == ["blocked", "done", "gone", "open1", "open2"]
+    for t in plan.values():
+        assert _get(client, f"/tasks/{t['public_id']}")["version"] == t["version"]
+
+
+def test_close_to_backlog_needs_confirmation(client, plan):
+    v = _version(client, "S1")
+    _refused(_close(client, "S1", "backlog", if_match=v), "backlog", None)
+    _untouched(client, plan, version=v)
+    r = _close(client, "S1", "backlog", if_match=v, confirm=True)
+    assert r.status_code == 200, r.get_json()
+    assert _titles(client, "sprint=backlog") == ["blocked", "open1", "open2"]
+
+
+def test_close_into_another_milestone_needs_confirmation(client, plan):
+    _milestone(client, "M2")
+    _sprint(client, "X1", milestone="M2")
+    v = _version(client, "S1")
+    _refused(_close(client, "S1", "X1", if_match=v), "X1", "M2")
+    _untouched(client, plan, version=v)
+    r = _close(client, "S1", "X1", if_match=v, confirm=True)
+    assert r.status_code == 200, r.get_json()
+    assert _titles(client, "sprint=X1") == ["blocked", "open1", "open2"]
+
+
+def test_same_milestone_target_needs_no_confirmation(client, plan):
+    assert _close(client, "S1", "S2").status_code == 200
+
+
+def test_confirm_false_is_the_same_as_absent(client, plan):
+    _refused(_close(client, "S1", "backlog", confirm=False), "backlog", None)
+
+
+def test_stale_if_match_is_412_before_the_cross_milestone_409(client, plan):
+    v = _version(client, "S1")
+    r = _close(client, "S1", "backlog", if_match=v + 5)
+    assert r.status_code == 412, r.get_json()
+    _untouched(client, plan, version=v)
+
+
+def test_invalid_target_is_422_before_the_cross_milestone_409(client, plan):
+    assert _close(client, "S1", "nope").status_code == 422
+
+
+@pytest.mark.parametrize("bad", ["true", 1, 0, "yes", [], {}])
+def test_non_boolean_confirmation_is_422(client, plan, bad):
+    r = _close(client, "S1", "backlog", confirm=bad)
+    assert r.status_code == 422, r.get_json()
+    _untouched(client, plan)
+
+
+def test_cancel_does_not_take_the_field(client, project):
+    _milestone(client)
+    _sprint(client, "S1")
+    _sprint(client, "S2")
+    _task(client, "a", "S1")
+    r = client.post(f"{API}/sprints/S1/cancel",
+                    json={"carry_over_to": "backlog", "confirm_cross_milestone": True})
+    assert r.status_code == 422, r.get_json()
+    # and a cancel into the backlog never asks.
+    r = client.post(f"{API}/sprints/S1/cancel", json={"carry_over_to": "backlog"})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_resume_into_a_retargeted_sprint_needs_confirmation_again(app, client, plan):
+    _milestone(client, "M2")
+    first = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=0)
+    assert first.sprint.state == "closing" and first.carried == 0
+    v = _version(client, "S1")
+    # The planned target is re-planned into another milestone between re-sends.
+    r = client.patch(f"{API}/sprints/S2", json={"milestone": "M2"},
+                     headers={"If-Match": f'"v{_version(client, "S2")}"'})
+    assert r.status_code == 200, r.get_json()
+    _refused(_close(client, "S1"), "S2", "M2")
+    got = _get(client, "/sprints/S1")
+    assert (got["state"], got["carry_over_to"], got["version"]) == ("closing", "S2", v)
+    assert _titles(client, "sprint=S1") == ["blocked", "done", "gone", "open1", "open2"]
+    r = _close(client, "S1", confirm=True)
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["carry_over_to"] == "S2" and r.get_json()["carried"] == 3
+    assert _titles(client, "sprint=S2") == ["blocked", "open1", "open2"]
+
+
+def test_resume_to_a_replacement_backlog_target_needs_confirmation(app, client, plan):
+    first = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=0)
+    assert first.sprint.state == "closing"
+    client.post(f"{API}/sprints/S2/cancel")   # the recorded target is gone
+    _refused(_close(client, "S1", "backlog"), "backlog", None)
+    got = _get(client, "/sprints/S1")
+    assert (got["state"], got["carry_over_to"]) == ("closing", "S2")

@@ -35,7 +35,8 @@ from ..helpers import (
     verified_actor,
 )
 from ..schemas import (
-    EpicOut, SprintActionIn, SprintCloseIn, SprintCloseOut, SprintHistoryOut, SprintIn,
+    EpicOut, SprintActionIn, SprintCloseIn, SprintCloseOnlyIn, SprintCloseOut,
+    SprintHistoryOut, SprintIn,
     SprintItemsQuery, SprintOut, SprintProgressOut,
     SprintPastMembersQuery, SprintPatch, SprintQuery, TaskListOut,
 )
@@ -165,7 +166,7 @@ _SWEEP_422 = (
 
 @blp.route("/<key>/close")
 class SprintClose(MethodView):
-    @blp.arguments(SprintCloseIn, required=False)
+    @blp.arguments(SprintCloseOnlyIn, required=False)
     @blp.response(200, SprintCloseOut, headers=ETAG_HEADER)
     @blp.alt_response(202, schema=SprintCloseOut, headers=ETAG_HEADER, description=(
         "The sweep ran out of time: the sprint is `closing`. Re-send the same request."))
@@ -174,7 +175,10 @@ class SprintClose(MethodView):
         "`code: sprint_not_active` (only an active sprint closes; also a close re-sent "
         "after it finished: GET it), `sprint_is_backlog`, `sprint_not_open` (the target "
         "is closing, closed or cancelled), `close_in_progress` (a different target than "
-        "the recorded one, which is still open; with `carry_over_to`)."))
+        "the recorded one, which is still open; with `carry_over_to`), "
+        "`carry_over_cross_milestone` (the target is the backlog or in another "
+        "milestone; re-send with `confirm_cross_milestone: true`; carries `carry_over_to`, "
+        "`milestone`, `target_milestone`)."))
     @blp.alt_response(412, description=_STALE)
     @blp.alt_response(422, description=_SWEEP_422)
     @blp.alt_response(503, description=(
@@ -186,11 +190,14 @@ class SprintClose(MethodView):
         chunk by chunk, each bumping its version and writing a history interval;
         finished ones stay. An epic with a carried task joins the target. 202
         (`complete: false`): out of time, re-send the SAME request to resume (also
-        after a 503 or a timeout); `If-Match` is not checked on a resume."""
+        after a 503 or a timeout); `If-Match` is not checked on a resume. A target
+        outside the sprint's milestone (or the backlog) needs
+        `"confirm_cross_milestone": true` on every send, resumes included."""
         require_project_perm(slug, "write")
         expected = parsed_version_from_request()
         res = current_app.storage.close_sprint(
-            slug, key, (body or {}).get("carry_over_to"), expected_version=expected)
+            slug, key, (body or {}).get("carry_over_to"), expected_version=expected,
+            confirm_cross_milestone=bool((body or {}).get("confirm_cross_milestone")))
         return _close_response(res)
 
 

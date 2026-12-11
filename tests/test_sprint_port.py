@@ -50,7 +50,7 @@ def _seed(app, slug=SLUG):
     _call(app, "start_sprint", slug, "S0")
     _call(app, "create_task", slug, {"key": "T-0", "title": "old work", "status": "done",
                                      "sprint": "S0"})
-    _call(app, "close_sprint", slug, "S0", "backlog")
+    _call(app, "close_sprint", slug, "S0", "backlog", confirm_cross_milestone=True)
     _call(app, "update_milestone", slug, "M0", {"state": "closed"})
     _call(app, "start_sprint", slug, "S1")
     _call(app, "create_epic", slug, {"key": "E", "title": "Epic", "sprints": ["S1", "S2"]})
@@ -83,7 +83,7 @@ def test_milestone_and_sprint_writes_are_in_the_change_feed(app, client, project
     _call(app, "update_sprint", SLUG, "S1", {"goal": "ship"})
     _call(app, "ensure_backlog_sprint", SLUG)
     _call(app, "ensure_backlog_sprint", SLUG)   # second call creates nothing
-    _call(app, "close_sprint", SLUG, "S1", "backlog")
+    _call(app, "close_sprint", SLUG, "S1", "backlog", confirm_cross_milestone=True)
     feed = client.get(f"{API}/changes?since={since}&limit=500").get_json()["changes"]
     kinds = [(c["entity_type"], (c["snapshot"] or {}).get("key"),
               (c["snapshot"] or {}).get("state")) for c in feed
@@ -638,7 +638,7 @@ def test_placement_uses_the_sprint_state_at_write_time(app, client, project, mon
         out = real(be, slug, doc, allowed)
         if not fired:
             fired.append(1)
-            be.close_sprint(slug, "S1", "backlog")
+            be.close_sprint(slug, "S1", "backlog", confirm_cross_milestone=True)
         return out
     monkeypatch.setattr(sprint_port, "prepare", racing)
     doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": "Demo"},
@@ -670,7 +670,7 @@ def test_reconcile_repairs_a_task_without_sprint_entered_at(app, client, project
                       UpdateExpression="REMOVE sprint_entered_at")
     assert _reconcile(app, monkeypatch, "--apply") == 0
     assert "missing_task=1/1" in capsys.readouterr().out
-    _call(app, "close_sprint", SLUG, "S1", "backlog")
+    _call(app, "close_sprint", SLUG, "S1", "backlog", confirm_cross_milestone=True)
     assert client.get(f"{API}/tasks/R-1").get_json()["sprint"] == "backlog"
 
 
@@ -697,7 +697,7 @@ def test_an_existing_task_move_re_decides_in_the_same_request(app, client, proje
         out = real(be, slug, d, allowed)
         if not fired:
             fired.append(1)
-            be.close_sprint(slug, "S1", "backlog")
+            be.close_sprint(slug, "S1", "backlog", confirm_cross_milestone=True)
         return out
     monkeypatch.setattr(sprint_port, "prepare", racing)
     row["sprint"] = "S1"

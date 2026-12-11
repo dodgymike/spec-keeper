@@ -18629,3 +18629,33 @@ literal planning-free render with a backlog sprint only (replacing a tautologica
 parametrized over every `str.splitlines()` separator in every rendered field. 8 of 9 targeted mutants are killed; the
 survivor (dropping `_flatten` on the sprint state) is equivalent, since only `active`/`closing` reach the line. No
 product logic changed. Branch tier stays T3, so all six gates re-confirm the new head.
+## 2026-12-11 — feature-runner — a7044f66: the server refuses a cross-milestone sprint close unless the request confirms it (branch `agent/a7044f66-xms-carryover`)
+
+- **Task.** `POST .../sprints/{key}/close` now refuses a carry-over target outside the sprint's milestone (the
+  backlog, a sprint of another milestone, or either milestone unknown) with **409** `carry_over_cross_milestone`
+  (`carry_over_to`, `milestone`, `target_milestone`), unless the body sends `"confirm_cross_milestone": true`. This
+  applies to a fresh close and to every resume of a `closing` sprint. The confirmation is not recorded, so a 202
+  re-send needs it again. Before this, only the plugin checked, and only once before its first request. Cancel is
+  unchanged (the field there is an unknown-field 422).
+- **Where.** The check is in the shared decision code (`app/storage/sprint_close.py` `run()`, after `_decide`). Both
+  adapters run that code, so parity comes by construction. It runs after the If-Match and target-validity checks and
+  before `begin()`/`retarget()`, so nothing is written on a refusal. The adapters only pass the keyword through.
+- **Accepted window** (documented in the module docstring). The check runs per request, not inside each chunk
+  transaction. A PATCH retargeting the planned target DURING one request is therefore not caught for that request's
+  remaining chunks. That case is the same as the PATCH landing just after the close finishes, which was never refused.
+- **UI.** The dashboard's close dialog offers other milestones' sprints and Backlog. It now sends the confirmation
+  when the human picks one of those, and it maps the new 409 (a stale list) to "choose again".
+- **Plugin.** No change. It already refuses cross-milestone client-side, and an unknown 409 surfaces as a conflict.
+- **Out of scope, filed.** Refusing a milestone close while it still has open tasks (the task said only "also
+  consider"): `fb6ac81a`.
+- **Tests changed to pass** (T3 escalator). Ten existing closes into `backlog` in `tests/test_sprint_close_api.py`,
+  `tests/test_sprint_port.py` and `tests/test_sprint_policy.py` now send the confirmation. The new parity tests are in
+  `tests/test_sprint_close_api.py`.
+- **Consumer surface.** `AGENTS_API.md`, the existing "Close a sprint, with carry-over (SPRINT-9)" recipe: added the
+  bullet "Leaving the milestone needs a confirmation (close only)" under "The target.", and added
+  `carry_over_cross_milestone` to the existing "Every sprint 409 carries a string code" list.
+  `.claude/agents/spec-keeper.md`, under the existing rollover 409 handling: added a sub-bullet saying a 409
+  `carry_over_cross_milestone` takes the cross-milestone branch and the agent never sends the confirmation itself.
+  `CLAUDE.md` is unchanged, because a confirmed re-plan makes the target same-milestone.
+- **Measured tier.** T3. Gates: reviewer, security, test-engineer, documentation, data-reviewer, reliability-reviewer
+  and ui-reviewer.

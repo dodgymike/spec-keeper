@@ -209,6 +209,17 @@ export function closeTargets(sprint: Pick<Sprint, "key" | "milestone">, sprints:
   return { targets, preselect: same.length === 1 ? same[0].key : "" };
 }
 
+/**
+ * True when closing `sprint` into `target` leaves its milestone: Backlog, or a
+ * sprint of another milestone (an unknown milestone on either side counts as
+ * different, as on the server). The close then sends `confirm_cross_milestone`.
+ */
+export function isCrossMilestone(sprint: Pick<Sprint, "milestone">, target: string, sprints: ReadonlyArray<Sprint>): boolean {
+  if (target === BACKLOG_SPRINT) return true;
+  const t = sprints.find((s) => s.key === target);
+  return t === undefined || t.kind === "backlog" || sprint.milestone === null || t.milestone === null || t.milestone !== sprint.milestone;
+}
+
 /** Plain-word count: "1 task", "7 tasks". */
 export function tasks(n: number): string {
   return `${n} ${n === 1 ? "task" : "tasks"}`;
@@ -257,6 +268,15 @@ export function closeFailure(err: unknown, key: string, target?: string): CloseO
       return {
         kind: "need_target",
         message: `${targetName(target)} is no longer open. The sprint list has been reloaded: choose another target.`,
+        reread: false,
+        reloadList: true,
+      };
+    }
+    if (err.code === "carry_over_cross_milestone") {
+      // A stale list: the target is now in another milestone (the UI confirms the ones it knew about).
+      return {
+        kind: "need_target",
+        message: `${targetName(target)} is now in another milestone. The sprint list has been reloaded: choose the target again.`,
         reread: false,
         reloadList: true,
       };
