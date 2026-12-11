@@ -17,11 +17,12 @@ that would otherwise look like headings or tasks.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import re
 import uuid as _uuid_mod
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # checkbox glyph -> status
 _CHECKBOX = {" ": "todo", "~": "in_progress", "x": "done", "X": "done", "-": "superseded"}
@@ -594,7 +595,7 @@ def render_spec(title: str, epics: list, tasks: list, *,
 
         # group: epicless tasks first, then per epic
         epicless = sorted(
-            [t for t in sec_tasks if not t.epic_key], key=lambda t: t.position
+            [t for t in sec_tasks if not t.epic_key], key=_render_order
         )
         for t in epicless:
             out.extend(_render_task(t))
@@ -609,7 +610,7 @@ def render_spec(title: str, epics: list, tasks: list, *,
         for epic in rendered_epics:
             etasks = sorted(
                 [t for t in sec_tasks if t.epic_key == epic.key],
-                key=lambda t: t.position,
+                key=_render_order,
             )
             if not etasks and epic.section != sec_key:
                 continue
@@ -730,6 +731,115 @@ def _render_task(t) -> list[str]:
         else:
             lines.append(f"  _Proof: {t.proof_cmd}_")
     return lines
+
+
+def _render_order(t):
+    """850e6222: the order a group's tasks render in: position, then key. The key
+    tiebreak makes tied positions (every API-created task sits at 1000.0) render in
+    the same order on both backends, and is the order ``resolve_import_positions``
+    reads a document against."""
+    return (t.position, t.key or "")
+
+
+def _increasing_run(seq: list) -> set:
+    """Indices of one longest strictly increasing subsequence of ``seq``
+    (O(n log n), deterministic)."""
+    tails: list = []       # index of the smallest tail of each run length
+    tail_vals: list = []
+    prev = [-1] * len(seq)
+    for i, v in enumerate(seq):
+        j = bisect.bisect_left(tail_vals, v)
+        if j:
+            prev[i] = tails[j - 1]
+        if j == len(tails):
+            tails.append(i)
+            tail_vals.append(v)
+        else:
+            tails[j] = i
+            tail_vals[j] = v
+    out = set()
+    i = tails[-1] if tails else -1
+    while i >= 0:
+        out.add(i)
+        i = prev[i]
+    return out
+
+
+def _fill_gaps(rows: list, kept: set):
+    """Positions for one group's rows (document order), or None when a gap has no
+    room (two kept neighbours on the same position) or there is no kept row."""
+    if not kept:
+        return None
+    out: list = [None] * len(rows)
+    for i in kept:
+        out[i] = rows[i][1]
+    i = 0
+    while i < len(rows):
+        if i in kept:
+            i += 1
+            continue
+        j = i
+        while j < len(rows) and j not in kept:
+            j += 1
+        lo = rows[i - 1][1] if i > 0 else None      # kept neighbour before
+        hi = rows[j][1] if j < len(rows) else None  # kept neighbour after
+        k = j - i
+        for n in range(1, k + 1):
+            if lo is None:
+                out[i + n - 1] = float(hi - (k + 1 - n))
+            elif hi is None:
+                out[i + n - 1] = float(lo + n)
+            else:
+                out[i + n - 1] = lo + (hi - lo) * n / (k + 1)
+        seq = ([lo] if lo is not None else []) + out[i:j] + ([hi] if hi is not None else [])
+        if any(a >= b for a, b in zip(seq, seq[1:])):
+            return None   # no room between tied (or float-adjacent) neighbours
+        i = j
+    return out
+
+
+def resolve_import_positions(tasks: dict, stored: dict) -> dict:
+    """850e6222: the position each parsed task is imported with.
+
+    A SPEC.md carries ORDER, not positions. ``parse_spec`` numbers tasks 1.0, 2.0,
+    ... in document order, but a task created over the API sits at 1000.0 and the
+    export renders each group (section, then epic or none) by ``(position, key)``.
+    Comparing the parsed number with the stored position therefore called every
+    API-created task "changed" on its first export-then-import round-trip, bumping
+    its version (and so its ETag) for no real change.
+
+    Per group, the existing tasks already in that group whose stored
+    ``(position, key)`` order agrees with the document (one longest such run)
+    KEEP their stored position: an unchanged round-trip writes nothing. Every other
+    task in the group (reordered, new, or moved in from another section or epic)
+    gets a position strictly between its nearest kept neighbours in document order,
+    so an intentional reorder still applies and rewrites only the tasks that moved.
+    A group with no kept task, or a gap with no room (kept neighbours tied on
+    position), takes the document numbering for the whole group, as before.
+
+    ``tasks``: ``{key: ParsedTask}`` (one per key; ``position`` = document order).
+    ``stored``: ``{key: (section, epic_key, position)}`` for existing keyed tasks.
+    Returns a new ``{key: ParsedTask}`` with ``position`` resolved; the input is
+    not mutated. Shared by both storage adapters, so they resolve identically."""
+    groups: dict = {}
+    for key, pt in sorted(tasks.items(), key=lambda kv: kv[1].position):
+        groups.setdefault((pt.section, pt.epic_key or None), []).append(key)
+    out = {}
+    for group, keys in groups.items():
+        rows = []          # (key, stored position or None, is-anchor)
+        for key in keys:
+            st = stored.get(key)
+            anchor = (st is not None and st[2] is not None
+                      and (st[0], st[1] or None) == group)
+            rows.append((key, st[2] if anchor else None, anchor))
+        idx = [i for i, r in enumerate(rows) if r[2]]
+        run = _increasing_run([(rows[i][1], rows[i][0]) for i in idx])
+        kept = {idx[n] for n in run}
+        positions = _fill_gaps(rows, kept)
+        for n, key in enumerate(keys):
+            pos = tasks[key].position if positions is None else positions[n]
+            out[key] = replace(tasks[key], position=pos)
+    return out
 
 
 def normalize(spec: ParsedSpec) -> list[dict]:

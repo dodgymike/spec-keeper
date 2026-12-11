@@ -2559,6 +2559,16 @@ or `- No sprint is active.`. Planned and closed sprints are not listed. Stored l
 `/export/diff` ignore it, so sprints and milestones travel only in the JSON document (`?format=json`), and
 editing the block in a local `SPEC.md` does nothing.
 
+A SPEC.md carries task **order**, not task `position` numbers. The export lists the tasks of each
+section (and of each epic within it) by `position`, ties broken by key. On import, an existing task keeps
+its stored `position` when the document still lists it in that order, so re-importing an unchanged
+export reports every task `unchanged` and bumps no version (no `If-Match` writer gets a 412), even for
+tasks created over the API at the default position 1000. Reordering lines still works: only the moved
+task gets a new `position`, between its neighbours, and only it is `updated`. A new task, or one moved
+from another section or epic, is placed between its neighbours in the same way. Inserting a task between
+two tasks with the same `position` leaves no room, so that section (or epic) is renumbered instead (the
+Nth task line of the file gets position N) and its renumbered tasks are `updated`. Both backends give the same result and the same versions.
+
 The parser grammar (`app/specmd.py`), line by line:
 
 - `# Title` — the first H1 is the project title.

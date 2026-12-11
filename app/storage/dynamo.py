@@ -9863,7 +9863,7 @@ class DynamoBackend:
         with the Postgres adapter: same counts, same idempotency, same skip-on-
         unchanged (no write, no version bump), and existing owner/lease/status/
         created_at are preserved across an update."""
-        from ..specmd import validate_parsed_task
+        from ..specmd import resolve_import_positions, validate_parsed_task
 
         self._project_item(slug)
         prepared = SPP.prepare_spec(self, slug)   # SPRINT-15 placement
@@ -9926,6 +9926,12 @@ class DynamoBackend:
                                "error": str(exc)})
                 continue
             deduped[pt.key] = pt
+        # 850e6222: a SPEC.md carries order, not positions -- keep each stored
+        # position the document's order agrees with (shared with Postgres).
+        deduped = resolve_import_positions(deduped, {
+            k: (it.get("section", "backlog"), it.get("epic_key"),
+                _pyify(it.get("position")))
+            for k, it in existing_tasks.items()})
 
         task_writes = []
         task_updates = []

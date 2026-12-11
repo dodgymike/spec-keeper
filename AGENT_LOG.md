@@ -18629,3 +18629,35 @@ literal planning-free render with a backlog sprint only (replacing a tautologica
 parametrized over every `str.splitlines()` separator in every rendered field. 8 of 9 targeted mutants are killed; the
 survivor (dropping `_flatten` on the sprint state) is equivalent, since only `active`/`closing` reach the line. No
 product logic changed. Branch tier stays T3, so all six gates re-confirm the new head.
+
+## 2026-12-11 — feature-runner — 850e6222: an unchanged SPEC.md round-trip is a no-op for API-created tasks
+
+- **Task.** The first export-then-import of tasks created over the API reported each one `updated` and bumped its
+  version 1 to 2 (parse numbers 1.0, 2.0, ...; API tasks sit at 1000.0; the unchanged check compared position).
+- **Change.** New pure `specmd.resolve_import_positions`, called by both adapters right after dedup (Postgres
+  `services.import_spec`, DynamoDB `DynamoStorage.import_spec`): per group (section, epic), existing tasks in one
+  longest run whose stored `(position, key)` order agrees with the document keep their stored position; every other
+  task in the group gets a position strictly between its kept neighbours; a group with no kept task, or a gap between
+  two tied kept neighbours, falls back to the document numbering. The existing unchanged checks then compare against
+  the resolved position, so nothing else in either adapter changed. `render_spec` now orders a group's tasks by
+  `(position, key)` instead of `position` alone, so tied positions export in one order on both backends.
+- **Decision.** `DECISIONS.md` → "850e6222: a SPEC.md import reads task order, not task positions" (why position is
+  still compared, the two rejected options, the fallback, the render tiebreak).
+- **Tests.** New `tests/test_import_positions.py`: 3 API tests x 2 backends (unchanged round-trip of API-created
+  tasks is all `unchanged` at version 1 and the re-export is byte-identical; moving one line in the markdown updates
+  only that task and the export follows the new order; a new task lands between its neighbours) plus 6 unit tests of
+  the resolver and the render tiebreak. With the resolver neutralised (returns its input), all 6 API cases and one
+  unit test fail on both backends. Slice run with `TEST_BACKENDS=postgres,dynamodb` in isolated containers
+  (no host ports): test_import_positions, test_ports, test_parity, test_import_public_id, test_sprint_port,
+  test_export_planning, test_epic_markers, test_client_import_export, test_import_client_x_sprint,
+  test_task_tag_caps, test_task_patch_tags, test_status_intervals, test_sprint_policy, test_sprint_backfill:
+  594 passed, 30 skipped. dynamodb params collected in the new file: 3.
+- **Measured tier.** T3 (`app/storage/dynamo.py`, `app/services.py`; the export tie order is a consumer-visible
+  output change). Surprises: 1 (the export's order among tied positions was backend fetch order, an unordered
+  SELECT on Postgres and UUID sort-key order on DynamoDB, so the brief's "compare document order" needed a defined
+  tiebreak first; `app/storage/postgres.py` `render_spec_text`). Gates: reviewer, security, test-engineer,
+  documentation, data-reviewer, reliability-reviewer.
+- **Docs.** Consumer surface: `AGENTS_API.md`, existing section "Migrate a SPEC.md in and out (round-trip)": added the
+  paragraph "A SPEC.md carries task **order**, not task `position` numbers. ..." after the planning-block paragraph.
+- **Not fixed (follow-up candidate).** Epic positions are still renumbered and every epic is counted `epics_updated`
+  on each SPEC.md import (epics carry no version, so no 412 results).

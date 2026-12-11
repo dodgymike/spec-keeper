@@ -6893,3 +6893,27 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   or milestone.
 - Current sprint = the iteration sprint in `active` or `closing`; the auto `backlog` sprint never counts. Planned and
   closed sprints are not listed (the JSON export and `GET .../sprints` have them).
+
+## 2026-12-11 — 850e6222: a SPEC.md import reads task order, not task positions
+
+- **Problem.** `parse_spec` numbers tasks 1.0, 2.0, ... in document order; a task created over the API sits at
+  position 1000.0. The import compared the two, so the first export-then-import round-trip of API-created tasks
+  reported every one `updated` and bumped its version, failing other agents' `If-Match` writes with 412.
+- **Choice.** Position is still compared, but against a *resolved* position, not the raw document number. A SPEC.md
+  says only where each task sits relative to the other tasks of its group (section, then epic or none), because
+  that is all the export renders. `specmd.resolve_import_positions` (shared by both adapters, so parity holds by
+  construction) keeps the stored position of every existing task in one longest run whose stored
+  `(position, key)` order agrees with the document. Every other task in the group (reordered, new, or moved in
+  from another section or epic) is given a position strictly between its nearest kept neighbours. An unchanged
+  round-trip therefore writes nothing, and a reorder rewrites only the tasks that moved.
+- **Rejected.** (a) Not comparing or writing position at all: a reorder in the markdown would be silently lost.
+  (b) Renumbering the whole document when anything moved (the old behaviour, applied only on a change): one moved
+  line would bump every task's ETag.
+- **Fallback.** A group with no kept task (a fresh import), or a gap between two kept neighbours on the same position
+  (no room between them), takes the document numbering for that whole group, as before this change.
+- **Render tiebreak.** The export now orders tasks by `(position, key)`; ties used to follow backend fetch order
+  (Postgres heap order, DynamoDB sort-key UUID order). Without a known tiebreak, the import could not tell a reorder
+  among tied tasks (every API-created task is tied at 1000.0) from an unchanged document, and the two backends could
+  export tied tasks in different orders.
+- **Not changed.** Epic positions are still renumbered on import (epics carry no version); the JSON document import
+  compares explicit positions and is unaffected.
