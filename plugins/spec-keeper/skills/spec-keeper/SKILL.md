@@ -103,9 +103,12 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
   backlog work. A blocked rollover ends the catch-up: report it once (an overdue `active` sprint keeps taking new
   work; a `closing` one cannot take any, so place new work in an active or planned sprint), then continue with other
   work. A session cron dies with its session and is only a reminder; this check is the durable rule.
-- **The plugin's CLI has no milestone or sprint verbs yet**, so these calls go through an authenticated client
-  (see "The plugin" below). The exact request shapes are in `<api>/docs` and in AGENTS_API.md: "Milestones —
-  versioned, unlike epics", "Sprints — versioned, one active per project" and its "Close a sprint" recipe.
+- **The plugin's CLI has milestone and sprint verbs** (`speckeeper milestone create|list|close|progress`,
+  `speckeeper sprint create|list|start|close|progress|rollover`, CCPLUGIN-68). Run `sprint rollover --dry-run` first,
+  then `sprint rollover`: it reports a cross-milestone carry-over as blocked (exit 8) and never closes across
+  milestones (no override flag; a confirmed re-plan is applied first, then it rolls over normally). A backlog-owner
+  agent still owns the rollover where the project names one. Request shapes: `<api>/docs` and AGENTS_API.md:
+  "Milestones — versioned, unlike epics", "Sprints — versioned, one active per project" and "Close a sprint".
 - **Never choose a number.** Migration numbers, task keys and other sequence numbers come from
   `POST /projects/{slug}/reservations` with a `namespace`. Never read the highest number and add one.
 - **Always send your agent slug** as `agent` on every task mutation: `claim-next`, `renew`, `complete`, `release`

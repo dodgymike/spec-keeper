@@ -18,6 +18,8 @@
     speckeeper lock acquire <resource> [--ttl S] [--note-file F]
     speckeeper lock renew <resource> --fence N [--ttl S]
     speckeeper lock release <resource> --fence N
+    speckeeper milestone create|list|close|progress ...      (CCPLUGIN-68; see cmd_milestone.py)
+    speckeeper sprint create|list|start|close|progress|rollover ...   (CCPLUGIN-68; see cmd_sprint.py, rollover.py; exit 8 = blocked)
 
 * ``--agent`` (or ``$SPECKEEPER_AGENT``, else ``$AGENT_USERNAME``) is ALWAYS sent, on every task mutation
   (claim-next, renew, complete, release, status): on the deployed server the verified identity is a namespaced alias,
@@ -30,7 +32,8 @@
 * Output: one JSON object on stdout, plus, for task-scoped verbs, a final machine line
   ``speckeeper-event: <nonce>`` on stdout AND stderr for the binder (CCPLUGIN-8; stderr survives a stdout
   redirect, DECISIONS CCPLUGIN-2 row 5). Exit codes: 0 ok, 3 nothing to claim (204), 4 conflict (409/412),
-  5 WAF block, 6 unavailable (503), 1 any other error, 2 usage.
+  5 WAF block, 6 unavailable (503), 7 check before re-running (maybe_applied), 8 blocked or stuck
+  (milestone/sprint verbs; planning.BLOCKED), 1 any other error, 2 usage.
 """
 from __future__ import annotations
 
@@ -348,6 +351,9 @@ def _parser() -> argparse.ArgumentParser:
     lx = lk.add_parser("release"); lx.add_argument("resource"); lx.add_argument("--fence", type=int, required=True)
     from speckeeper import cmd_task_create  # ``task create`` (CCPLUGIN-80), in the shared ``task`` group (cmd_task.py)
     cmd_task_create.register(sub)
+    from speckeeper import cmd_milestone, cmd_sprint  # ``milestone`` and ``sprint`` verbs (CCPLUGIN-68)
+    cmd_milestone.register(sub)
+    cmd_sprint.register(sub)
     return p
 
 
@@ -529,6 +535,8 @@ def run(argv: list[str]) -> int:
                     sys.stderr.write("speckeeper: could not write the export to stdout\n")
                     return EXIT["error"]
             return 0
+        if getattr(args, "plan_run", None):  # milestone / sprint verbs (CCPLUGIN-68): no agent field is sent
+            return args.plan_run(args, cfg, c)
         agent = _agent(args)
         if args.verb == "reserve":
             key = args.idempotency_key or secrets.token_hex(16)

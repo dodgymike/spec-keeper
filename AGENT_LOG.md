@@ -18518,3 +18518,77 @@ sweep was done.
 
 **Gate verdicts** are recorded in a server task note on 1db572ce, naming the reviewed head sha (no commit after the
 gates).
+## 2026-12-11 — feature-runner — f84266e0 (CCPLUGIN-68): plugin `milestone` and `sprint` verbs, with `sprint rollover` (branch `agent/f84266e0-sprint-verbs`)
+
+**Task.** Add milestone and sprint verbs to the spec-keeper plugin CLI, including `speckeeper sprint rollover
+[--dry-run] [--today]`, which implements the Friday rollover under CLAUDE.md "Planning cadence" and
+`.claude/agents/spec-keeper.md` "Friday rollover is your duty". The edge cases from CCPLUGIN-78 and the closing-sprint
+handling from CCPLUGIN-76 are built in. CCPLUGIN-68 is this task's own key, so no other merged work covers it.
+
+**Change.** Four new modules under `plugins/spec-keeper/lib/speckeeper/`:
+- `planning.py`: shared paging, whitelisted views, sprint start, and the resumable close engine.
+- `cmd_milestone.py` and `cmd_sprint.py`: the verbs.
+- `rollover.py`: the rollover itself.
+
+`cli.py` gains two register calls, one dispatch line placed before the agent check (these verbs send no agent field), and
+two docstring lines. `cmd_task_create.py` and `api.py` are untouched, to avoid a conflict with f0378209. The new exit code
+is 8, meaning blocked or stuck.
+
+**Cross-milestone decision.** When open work has no same-milestone planned sprint, the rollover reports blocked (exit 8)
+and writes nothing. `sprint close --carry-over-to` likewise refuses `backlog` and other milestones' sprints. There is no
+override flag. The confirmation has to come from the user through the session, and every confirmed re-plan leaves a
+same-milestone target behind it, so after one a normal run works.
+
+**Not simulated by `--dry-run`.** The dry run does not simulate the milestone sweep or the later catch-up steps; it says
+so in its notes.
+
+**Tier.** Measured T3. The diff has `If-Match`/version handling and the implementer reported 6 surprises. Gates:
+reviewer, security, test-engineer, documentation, data-reviewer and reliability-reviewer.
+
+**Tests.** `tests/plugin/test_cli_planning.py` (55 tests, 16 `[dynamodb]` params) runs against the real app on Postgres
+and DynamoDB Local in per-run containers, plus a scripted opener for the 202, 503, 409, 412 and 422 branches. The
+production server is never called.
+
+**Consumer docs.**
+- `plugins/spec-keeper/README.md`, section "The `speckeeper` CLI": six usage lines added under the existing `notes list`
+  line. The stale "no milestone or sprint verbs" sentence is replaced by a rollover and exit 8 paragraph.
+- `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, Rules: the bullet "The plugin's CLI has no milestone or sprint verbs
+  yet" now names the verbs, says to run `--dry-run` first, and covers the blocked exit 8.
+
+**Follow-ups.** The rollover does not check the maintenance-sprint share (every 3rd sprint) at the start of a sprint. The
+plugin version is not bumped.
+
+**Fix round 1 (gates on `ec0f8a2`).** Security and data-reviewer approved. Reviewer, reliability-reviewer,
+documentation and test-engineer requested changes.
+- **P1 (reviewer and reliability-reviewer, reproduced).** Resuming a sprint already `closing` re-sent its recorded
+  `carry_over_to` with no cross-milestone check. When that target was `backlog` or another milestone's sprint, the
+  resume carried work across milestones, and the sweep could then close the source milestone as done. Now a closing
+  sprint is read fresh, and a recorded target that crosses milestones is blocked before any POST (exit 8,
+  `cross_milestone`, `needs_user_confirmation`). The block applies to `sprint rollover`, its dry run, and `sprint close`
+  with no flag. Security had rated the same path an optional P2; the stricter fix satisfies both views.
+- **Also fixed.**
+  - A missing milestone no longer compares equal to another missing one (`unknown_milestone`).
+  - A closed milestone is reported as `milestone_closed`.
+  - A failure after completed steps prints ONE rollover object with `interrupted` and `error`, for any exception, not
+    only `ApiError`.
+  - A second 409 on a sprint still `closing` is reported stuck (exit 8).
+  - A start that answers 412 or 409 `sprint_not_planned` is settled by reading the sprint back; `active` means
+    `already_started`.
+  - The duplicate-create check compares every field that was sent.
+  - A close resolved by a read reports the target the server recorded (`resolved_by_read`).
+  - Exit 8 is now in the README "Exit codes" list and in the `cli.py` docstring.
+- **Tests.** Mutation-driven tests were added for the sweep, the boundaries, the bounds, auto-create duplicates, the
+  close and start branches, and the Retry-After cap. Two existing assertions were changed on purpose to match the new
+  behaviour (stuck when `closing`; one output object). Four fake scripts gained a GET route for the resume cross-check.
+- **Measured tier.** T3.
+
+**Fix round 2 (gates on `9cae397`).** Reviewer, security, documentation, data-reviewer and reliability-reviewer
+approved `9cae397`. Test-engineer requested changes: its mutation run found surviving mutants in the sweep (the dry-run
+guard, the sibling state filter, error propagation, the trigger), the tie-break in `earliest()`, auto-create duplicate
+adoption, the `close_sprint` 409 and back-off branches, `resume_check`, the `_error_record` mapping and the
+cross-milestone options.
+- **Tests.** Tests were added that kill 36 of the 38 mutants. The 2 survivors are equivalent (`seen_cip` is set only
+  together with `cip`). No existing assertion changed.
+- **One code line** (reliability P3). The closing branch of a real rollover no longer passes the discovery read's
+  `carry_over_to`. Only the target the server recorded, read fresh, is used.
+- **Branch tier.** Stays T3, so all six gates re-confirm the new head.
