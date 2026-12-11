@@ -18476,3 +18476,45 @@ plan file and the plan/apply logs (all containing the account id) were deleted a
 default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
 
 **Still open.** Nothing new from this wave. The wave 29–36 items are unchanged.
+
+## 2026-12-11 — feature-runner — 1db572ce: cap task tags alike on create, PATCH and import (branch `agent/1db572ce-tag-caps`)
+
+**Task.** `1db572ce-b785-465c-9b43-c8fc1bf89c09` (P2, S3). Task tags are now capped at **50 per task, each 1-64
+characters**, enforced the same way on create, PATCH and the JSON import, on both backends.
+
+**Change.** One shared field factory, `_task_tags_field` in `app/schemas.py`, is used by `TaskIn.tags`,
+`TaskPatch.tags` and `ExportTaskOut.tags` (the JSON import load boundary). The numbers are defined once, as
+`TASK_TAGS_MAX_ITEMS` and `TASK_TAG_MAX_LEN` in `app/specmd.py`, and `validate_parsed_task` (the SPEC.md import
+validator both adapters call) applies them too. A violation returns **422** on create and PATCH (nothing is written and
+`version` is not bumped). On the JSON import it is a **whole-document 422**, as the SEC-FIX-7 title/description caps
+already are. Validation happens at the schema layer, before any adapter runs, so both backends give the same status and
+the same body. It also closes the Postgres-only 500 on a tag over about 2.7 KB (`uq_tag_project_key` btree).
+Whitespace-only tags are still accepted (only `""` is rejected), and no charset rule was added.
+
+**Tier.** T2: a request field's accepted values change, a new 422 appears, and the OpenAPI document gains
+`maxItems`/`maxLength`. The diff touches no `app/storage/**`, models, services, migrations, auth or concurrency
+primitive. Surprises: 1. The SPEC.md parser never produces a tag (`app/specmd.py` `_classify_meta` is reached only for
+priority/component/status tokens), so the markdown cap is defence in depth and is tested directly. AGENTS_API now says
+the SPEC.md import does not read tags. Gates: reviewer, security, test-engineer, documentation.
+
+**Pre-check of the deployed data (read-only JSON exports of every project visible to the agent).** The longest tag is
+30 characters and the most tags on one task is 7, so export→re-import round trips are not affected by the caps.
+
+**Tests.** New file `tests/test_task_tag_caps.py`. The narrow run covered it together with
+`tests/test_task_patch_tags.py` and `tests/test_ports.py`, with `TEST_BACKENDS=postgres,dynamodb` and an own Postgres
+database and DynamoDB Local port: `156 passed, 1 skipped`, with 40 `[dynamodb]` params collected.
+
+**Consumer surface (AGENTS_API.md).**
+- "## Create a task": the `tags` line of the create example now says "at most 50 tags, each 1-64 chars, else 422".
+- "## Optimistic locking", in the existing "Change a task's tags" paragraph: the PATCH validation sentence now gives the
+  limits and the 422.
+- "## Migrate a SPEC.md in and out": SPEC.md import does not read tags, and its validator applies the same caps.
+- "### Lossless full-fidelity JSON transport (PORT-8)": tags follow the create limits, and one violation 422s the whole
+  document.
+
+**Overlap.** `43552548` (TaskIn has no bound on tags/component/created_by) is covered only for `tags`. `component` and
+`created_by` are still uncapped and stay with that task. `b997b5fe` and `88de22ac` are not touched. No orphaned-tags
+sweep was done.
+
+**Gate verdicts** are recorded in a server task note on 1db572ce, naming the reviewed head sha (no commit after the
+gates).

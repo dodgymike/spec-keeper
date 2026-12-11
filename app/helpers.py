@@ -1813,8 +1813,8 @@ def list_page_response(schema, items, flt, *, total=None):
     LIST projection (``TaskListOut``) removes the DOMINANT unbounded per-row
     cost (``notes``/``commits``), but it is NOT bounded overall — ``proof_cmd``,
     ``component``, ``key``, and ``epic_key`` are uncapped strings and ``tags``
-    is an uncapped list of uncapped strings (see ``app/schemas.py``; adding
-    length caps to those is tracked separately), so the real per-row ceiling
+    is capped at 50 tags of 64 characters on write (``TASK_TAGS_MAX_ITEMS`` /
+    ``TASK_TAG_MAX_LEN`` in ``app/specmd.py``), so the real per-row ceiling
     is ``MAX_CONTENT_LENGTH``/DynamoDB's 400 KB item limit on the write side,
     not this projection. ``EventOut.payload`` is an UNBOUNDED dict and
     ``GET /events`` still carries it whole per row, so a single outsize event

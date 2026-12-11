@@ -88,6 +88,21 @@ SECTION_VALUES = ["backlog", "to_do", "in_progress", "completed"]
 MAX_TITLE_LEN = 512
 MAX_TEXT_LEN = 16384
 
+from .specmd import TASK_TAG_MAX_LEN, TASK_TAGS_MAX_ITEMS  # noqa: E402  (one source, shared with SPEC.md import)
+
+
+def _task_tags_field(**kw):
+    """The ONE task-tags field (1db572ce): at most ``TASK_TAGS_MAX_ITEMS`` tags, each
+    1..``TASK_TAG_MAX_LEN`` chars. Used by TaskIn, TaskPatch and the JSON import
+    document so create, PATCH and import reject identically on both backends."""
+    limits = (f"At most {TASK_TAGS_MAX_ITEMS} tags, each 1-{TASK_TAG_MAX_LEN} "
+              "characters; otherwise 422.")
+    md = dict(kw.pop("metadata", None) or {})
+    md["description"] = f"{md['description']} {limits}" if md.get("description") else limits
+    return fields.List(
+        fields.Str(validate=validate.Length(min=1, max=TASK_TAG_MAX_LEN)),
+        validate=validate.Length(max=TASK_TAGS_MAX_ITEMS), metadata=md, **kw)
+
 #: Cap on the dev-only resource-lease ``holder`` body field (LOCK-4). Short: it
 #: names one agent, and when auth is on the field is ignored entirely. (The
 #: task-lease ``TaskRenewIn.agent`` used to borrow this constant; it now carries
@@ -1575,7 +1590,7 @@ class TaskIn(Schema):
     section = fields.Str(load_default="backlog", validate=validate.OneOf(SECTION_VALUES))
     position = fields.Float(load_default=1000.0)
     created_by = fields.Str(allow_none=True)
-    tags = fields.List(fields.Str(), load_default=list)
+    tags = _task_tags_field(load_default=list)
     client_id = _client_override_field()
     sprint = _sprint_ref_field()
 
@@ -1746,7 +1761,7 @@ class TaskPatch(Schema):
     sprint = _sprint_ref_field()
     # d0aacd6f: validated like ``TaskIn.tags``. REPLACE semantics, as import
     # has: the list sent becomes the task's whole tag set (de-duped, sorted).
-    tags = fields.List(fields.Str(), metadata={"description": (
+    tags = _task_tags_field(metadata={"description": (
         "REPLACES the task's tags with this list (`[]` clears them; omit to keep "
         "them). Duplicates are dropped and tags are stored and returned sorted, "
         "as on create and import. To add one tag, "
@@ -2546,7 +2561,7 @@ class ExportTaskOut(Schema):
     status_note = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))
     section = fields.Str(validate=validate.OneOf(SECTION_VALUES))
     position = fields.Float()
-    tags = fields.List(fields.Str())
+    tags = _task_tags_field()
     created_at = fields.DateTime(allow_none=True)
     updated_at = fields.DateTime(allow_none=True)
     completed_at = fields.DateTime(allow_none=True)
