@@ -18629,3 +18629,62 @@ literal planning-free render with a backlog sprint only (replacing a tautologica
 parametrized over every `str.splitlines()` separator in every rendered field. 8 of 9 targeted mutants are killed; the
 survivor (dropping `_flatten` on the sprint state) is equivalent, since only `active`/`closing` reach the line. No
 product logic changed. Branch tier stays T3, so all six gates re-confirm the new head.
+
+## 2026-12-11 — feature-runner — 850e6222: an unchanged SPEC.md round-trip is a no-op for API-created tasks
+
+- **Task.** The first export-then-import of tasks created over the API reported each one `updated` and bumped its
+  version 1 to 2 (parse numbers 1.0, 2.0, ...; API tasks sit at 1000.0; the unchanged check compared position).
+- **Change.** New pure `specmd.resolve_import_positions`, called by both adapters right after dedup (Postgres
+  `services.import_spec`, DynamoDB `DynamoStorage.import_spec`): per group (section, epic), existing tasks in one
+  longest run whose stored `(position, key)` order agrees with the document keep their stored position; every other
+  task in the group gets a position strictly between its kept neighbours; a group with no kept task, or a gap between
+  two tied kept neighbours, falls back to the document numbering. The existing unchanged checks then compare against
+  the resolved position, so nothing else in either adapter changed. `render_spec` now orders a group's tasks by
+  `(position, key)` instead of `position` alone, so tied positions export in one order on both backends.
+- **Decision.** `DECISIONS.md` → "850e6222: a SPEC.md import reads task order, not task positions" (why position is
+  still compared, the two rejected options, the fallback, the render tiebreak).
+- **Tests.** New `tests/test_import_positions.py`: 3 API tests x 2 backends (unchanged round-trip of API-created
+  tasks is all `unchanged` at version 1 and the re-export is byte-identical; moving one line in the markdown updates
+  only that task and the export follows the new order; a new task lands between its neighbours) plus 6 unit tests of
+  the resolver and the render tiebreak. With the resolver neutralised (returns its input), all 6 API cases and one
+  unit test fail on both backends. Slice run with `TEST_BACKENDS=postgres,dynamodb` in isolated containers
+  (no host ports): test_import_positions, test_ports, test_parity, test_import_public_id, test_sprint_port,
+  test_export_planning, test_epic_markers, test_client_import_export, test_import_client_x_sprint,
+  test_task_tag_caps, test_task_patch_tags, test_status_intervals, test_sprint_policy, test_sprint_backfill:
+  594 passed, 30 skipped. dynamodb params collected in the new file: 3.
+- **Measured tier.** T3 (`app/storage/dynamo.py`, `app/services.py`; the export tie order is a consumer-visible
+  output change). Surprises: 1 (the export's order among tied positions was backend fetch order, an unordered
+  SELECT on Postgres and UUID sort-key order on DynamoDB, so the brief's "compare document order" needed a defined
+  tiebreak first; `app/storage/postgres.py` `render_spec_text`). Gates: reviewer, security, test-engineer,
+  documentation, data-reviewer, reliability-reviewer.
+- **Docs.** Consumer surface: `AGENTS_API.md`, existing section "Migrate a SPEC.md in and out (round-trip)": added the
+  paragraph "A SPEC.md carries task **order**, not task `position` numbers. ..." after the planning-block paragraph.
+- **Not fixed (follow-up candidate).** Epic positions are still renumbered and every epic is counted `epics_updated`
+  on each SPEC.md import (epics carry no version, so no 412 results).
+
+**850e6222 fix round 1 (gates on `e874d3c`).** Reviewer, security, documentation and reliability-reviewer approved
+`e874d3c`. Data-reviewer requested changes (P1): a task prepended above the first kept task got `hi - 1, hi - 2, ...`,
+which over a group imported at 1.0, 2.0 is 0 and below; `keys.gsi1_sk` formats positions as `{:020.4f}`, which
+mis-sorts negatives, so DynamoDB claim-next order would differ from Postgres. Its P2-1 (GSI1SK keeps 4 decimal places,
+so close interpolated positions tie) was introduced by the same code. Fixed in `_fill_gaps`: a prepend spreads over
+(0, hi), placed positions are rounded to 4 decimal places, a non-positive placed position or a gap not strictly
+increasing at 4 decimal places is "no room" (group fallback). Test-engineer requested changes: the anchor group check
+(moves between epics or sections) and the k>1 append/prepend branches were unpinned. Added unit tests for moves out
+of an epic, between epics, `''` vs no epic, between sections between kept neighbours, k>1 append/prepend/insert,
+all-new group, non-positive and grid fallbacks, NaN/inf stored positions (reliability P3-1: `math.isfinite` anchor
+guard added); API tests on both backends for moving a task into an epic and between sections (integer positions, so
+DynamoDB `_pyify` ints are exercised), inserting between tied tasks (fallback versions), and claim-next order after a
+prepend (fails on both backends with the old prepend formula). Docs: documentation gate's wording suggestions applied
+to the AGENTS_API.md paragraph (fewest tasks moved, every renumber trigger) and to the import/export docstrings in
+`app/blueprints/ports.py` (OpenAPI). Not taken here, filed as follow-ups: GSI1SK encoding of negative and
+high-precision positions set over the API (pre-existing), epic tie order in the export, keyless tie order, DynamoDB
+epic UpdateItem on unchanged epics, a schema bound on `position`. Tier stays T3; all six gates re-confirm the new head.
+
+**850e6222 fix round 2 (gates on `aa45c2a`).** Reviewer, security, documentation, data-reviewer and
+reliability-reviewer approved `aa45c2a`. Test-engineer requested changes: two guards in `_fill_gaps` survived mutation
+(the `v <= 0` check, and comparing the gap on the 4-decimal grid rather than raw values), because the existing cases
+were also caught by the other check. Added unit cases only each guard catches: an append after a kept task at -5.0
+(placed -4.0 is increasing but negative), and kept neighbours 0.99996 and 1.00006 (the placed 1.0 is raw-increasing
+but equals 0.99996 at 4 decimal places). Each mutant now fails its test. The reviewer's P3 doc nit is applied in the
+same commit: the AGENTS_API.md paragraph names any placed position at or below 0 as a renumber trigger. No product
+code changed; tests and docs only. Branch tier stays T3, so all six gates re-confirm the new head.

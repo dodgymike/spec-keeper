@@ -190,7 +190,10 @@ class ImportSpec(MethodView):
         Two body formats are dispatched on ``Content-Type``:
 
         * ``text/markdown`` (default) — a SPEC.md file; tasks dedup on their human
-          ``key`` (keyless tasks get a synthetic key). Behaviour unchanged.
+          ``key`` (keyless tasks get a synthetic key). Task order is read from the
+          document, not position numbers, so an unchanged export re-imports as a
+          no-op and a reordered line rewrites only the moved task (see
+          AGENTS_API.md, "Migrate a SPEC.md in and out").
         * ``application/json`` — the full-fidelity JSON document (PORT-8); tasks
           dedup on their stable ``public_id`` so KEYLESS tasks round-trip
           losslessly and a re-export -> re-import is a genuine no-op.
@@ -218,7 +221,8 @@ class ExportSpec(MethodView):
         """Export the project's backlog.
 
         Default (``text/markdown``): the human-readable SPEC.md mirror (keyed
-        tasks only), plus a read-only "## Milestones" / "## Current sprint"
+        tasks only; within a section and epic, ordered by ``(position, key)``),
+        plus a read-only "## Milestones" / "## Current sprint"
         planning block that import and /export/diff ignore (see AGENTS_API.md,
         "Migrate a SPEC.md in and out"). Request the full-fidelity JSON
         migration document (PORT-8) — EVERY task, keyed AND keyless, on its stable

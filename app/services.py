@@ -41,7 +41,8 @@ from .models import (
     _uuid,
     utcnow,
 )
-from .specmd import ParsedSpec, validate_doc_task, validate_parsed_task
+from .specmd import (ParsedSpec, resolve_import_positions, validate_doc_task,
+                     validate_parsed_task)
 from .storage.base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
 from .storage import authorship as AUTH
 from .storage.changelog import CHANGELOG_NAMESPACE
@@ -633,6 +634,12 @@ def import_spec(project_id: int, parsed: ParsedSpec, sprints=None) -> dict:
                            "error": str(exc)})
             continue
         deduped[pt.key] = pt
+    # 850e6222: a SPEC.md carries order, not positions -- keep each stored
+    # position the document's order agrees with (shared with DynamoDB).
+    epic_key_by_id = {e.id: e.key for e in existing_epics.values()}
+    deduped = resolve_import_positions(deduped, {
+        k: (t.section, epic_key_by_id.get(t.epic_id), t.position)
+        for k, t in existing_tasks.items()})
 
     # Parity with DynamoDB's re-read-and-rebuild (data-reviewer, STATUSLOG-2):
     # lock the rows this import will CHANGE (as judged on the unlocked read),

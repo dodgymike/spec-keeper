@@ -6893,3 +6893,37 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   or milestone.
 - Current sprint = the iteration sprint in `active` or `closing`; the auto `backlog` sprint never counts. Planned and
   closed sprints are not listed (the JSON export and `GET .../sprints` have them).
+
+## 2026-12-11 — 850e6222: a SPEC.md import reads task order, not task positions
+
+- **Problem.** `parse_spec` numbers tasks 1.0, 2.0, ... in document order; a task created over the API sits at
+  position 1000.0. The import compared the two, so the first export-then-import round-trip of API-created tasks
+  reported every one `updated` and bumped its version, failing other agents' `If-Match` writes with 412.
+- **Choice.** Position is still compared, but against a *resolved* position, not the raw document number. A SPEC.md
+  says only where each task sits relative to the other tasks of its group (section, then epic or none), because
+  that is all the export renders. `specmd.resolve_import_positions` (shared by both adapters, so parity holds by
+  construction) keeps the stored position of every existing task in one longest run whose stored
+  `(position, key)` order agrees with the document. Every other task in the group (reordered, new, or moved in
+  from another section or epic) is given a position strictly between its nearest kept neighbours. An unchanged
+  round-trip therefore writes nothing, and a reorder rewrites only the tasks that moved.
+- **Rejected.** (a) Not comparing or writing position at all: a reorder in the markdown would be silently lost.
+  (b) Renumbering the whole document when anything moved (the old behaviour, applied only on a change): one moved
+  line would bump every task's ETag.
+- **Placed positions are positive and on the claim index's grid** (data-reviewer on e874d3c). DynamoDB's claim-next
+  walks GSI1, whose sort key formats the position as `{position:020.4f}`: that string mis-sorts negatives and ties
+  values closer than 1e-4, while Postgres orders by the true float. So a task placed above the first kept task goes
+  between 0 and it (not `hi - 1`, which reached 0 and below over a group imported at 1.0, 2.0, ...), every placed
+  position is rounded to 4 decimal places, and a gap whose positions would not stay strictly increasing at 4 decimal
+  places has no room.
+- **Fallback.** A group with no kept task (a fresh import), or a gap with no room (kept neighbours tied or equal to 4
+  decimal places, or a first kept task at or below 0), takes the document numbering for that whole group, as before
+  this change. A stored non-finite position is never kept (it would spread to its neighbours).
+- **Accepted (reliability-reviewer on e874d3c, P3).** Placed positions depend on stored state, so a DynamoDB import
+  re-sent after a partial failure can rewrite a few tasks the first attempt already settled. Order stays right and a
+  third import is a no-op; Postgres imports in one transaction and cannot be partly applied.
+- **Render tiebreak.** The export now orders tasks by `(position, key)`; ties used to follow backend fetch order
+  (Postgres heap order, DynamoDB sort-key UUID order). Without a known tiebreak, the import could not tell a reorder
+  among tied tasks (every API-created task is tied at 1000.0) from an unchanged document, and the two backends could
+  export tied tasks in different orders.
+- **Not changed.** Epic positions are still renumbered on import (epics carry no version); the JSON document import
+  compares explicit positions and is unaffected.
