@@ -53,6 +53,13 @@ VALID_STATUSES = frozenset({
 VALID_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
 
 
+# Task-tag caps (1db572ce), the ONE source of the numbers: ``app/schemas.py`` imports
+# them for the JSON create/PATCH/import schemas, and ``validate_parsed_task`` applies
+# them to SPEC.md imports. A whitespace-only tag is not rejected (only "" is).
+TASK_TAGS_MAX_ITEMS = 50
+TASK_TAG_MAX_LEN = 64
+
+
 class TaskValidationError(ValueError):
     """A single parsed task is not importable (empty title/key, bad enum). Raised
     per task so the import handler can report it in ``failed`` rather than 500 the
@@ -75,6 +82,17 @@ def validate_parsed_task(pt: "ParsedTask") -> None:
         raise TaskValidationError(
             f"task {pt.key!r} has invalid priority {pt.priority!r}"
         )
+    tags = pt.tags or []
+    if len(tags) > TASK_TAGS_MAX_ITEMS:
+        raise TaskValidationError(
+            f"task {pt.key!r} has {len(tags)} tags (max {TASK_TAGS_MAX_ITEMS})"
+        )
+    for tag in tags:
+        if not (1 <= len(tag) <= TASK_TAG_MAX_LEN):
+            raise TaskValidationError(
+                f"task {pt.key!r} has a tag of {len(tag)} characters "
+                f"({tag[:64]!r}...); each tag must be 1-{TASK_TAG_MAX_LEN} characters"
+            )
 
 
 def canonical_public_id(pid) -> str:

@@ -1679,7 +1679,7 @@ curl -s -H 'Content-Type: application/json' \
     "priority":"P1",              // P0..P3 or omit
     "component":"BE",             // FE/BE/ML/AWS/... free text
     "proof_cmd":"pytest -k preview_cache",
-    "tags":["needs-approval"],   // replaceable later with PATCH {"tags":[...]} (see "Optimistic locking")
+    "tags":["needs-approval"],   // replaceable later with PATCH {"tags":[...]} (see "Optimistic locking"); at most 50 tags, each 1-64 chars, else 422
     "client_id":"<uuid>",         // optional override; any value needs billing (see "Clients")
     "sprint":"S12"                // the delivered milestone's sprint, or "backlog" if unplanned (SPRINT-5)
   }'
@@ -1789,7 +1789,8 @@ Every task PATCH bumps `version`, a `client_id` change included (CLIENT-4). The 
 deployed before it 422s the field as unknown). The list **replaces** the whole tag set, the same as
 import's tag handling: `[]` clears it, omitting `tags` keeps it, and duplicates are dropped. Tags are
 stored and returned **sorted** on both backends (create and import too), so order carries no meaning. It
-is validated like create (a list of strings; `null` or a non-string is 422, nothing written) and bumps
+is validated like create (a list of at most 50 strings, each 1-64 characters; `null`, a non-string, an
+over-long list or an over-long/empty tag is 422, nothing written) and bumps
 `version` like any PATCH. To add one tag, read the task, append, and send the whole list with `If-Match`,
 so a concurrent tag edit gets 412 instead of being overwritten. `GET .../tasks?tag=<t>` filters on the
 stored set, so it lists the task under its new tags (on DynamoDB list and plain GET reads are eventually
@@ -2517,7 +2518,10 @@ curl -s "$B/projects/corsearch/tasks/EC2-PROD-SCALE/status-history?limit=200"
 ## Migrate a SPEC.md in and out (round-trip)
 
 Adopt incrementally: import an existing `SPEC.md`, run file-and-server in parallel, then go
-server-only. Bodies are raw `text/markdown`.
+server-only. Bodies are raw `text/markdown`. The SPEC.md import does not read tags today (export
+writes them; the parser keeps only priority/component/status tokens), so carry tags with the JSON
+transport below. The import's per-task validator still applies the tag caps (at most 50 per task,
+each 1-64 characters) and would report a violating task in `failed` (HTTP 207).
 Claude Code plugin users: `speckeeper import <file|-> [--dry-run]` and `speckeeper export [--json] [-o PATH]` wrap
 these endpoints (see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI").
 
@@ -2642,6 +2646,9 @@ structured so an agent can self-verify:
   with the **same** token — no fresh enrollment needed.
 
 ### Lossless full-fidelity JSON transport (PORT-8)
+
+A task's `tags` in the JSON document follow the create limits (at most 50, each 1-64 characters); one
+violation 422s the **whole document** and nothing is written.
 
 The `text/markdown` round-trip above is the **human-readable** mirror: it lists only tasks that have
 a human `key` (the checkbox anchor `- [ ] EPIC-N · title`). A task with **no key has no line**, so
