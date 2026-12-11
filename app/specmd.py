@@ -521,17 +521,66 @@ def _flatten(s) -> str:
     return " ".join(str(s).splitlines())
 
 
-def render_spec(title: str, epics: list, tasks: list) -> str:
+def _render_planning(milestones, sprints) -> list[str]:
+    """Render the read-only ``## Milestones`` / ``## Current sprint`` block.
+
+    INFORMATIONAL ONLY: ``parse_spec`` (the SPEC.md import) ignores this block
+    entirely, so a re-import creates/changes no milestone or sprint. Sprints and
+    milestones travel through the JSON document (``export?format=json``). Every
+    line starts with a fixed ``- Milestone `` / ``- Sprint `` / ``- No `` prefix
+    (never a checkbox, never indented, never ``###``) and every stored value goes
+    through ``_flatten``, so nothing stored can forge a task or heading.
+
+    ``milestones``/``sprints`` are MilestoneDTO/SprintDTO-like objects. Milestones
+    are listed in every state; only iteration sprints count (the auto backlog
+    sprint is never listed), and only active/closing ones are shown."""
+    out: list[str] = []
+    if milestones:
+        out.append("## Milestones")
+        out.append("")
+        ordered = sorted(milestones, key=lambda m: (
+            m.due_date is None, m.due_date.isoformat() if m.due_date else "", m.key))
+        for m in ordered:
+            line = f"- Milestone {_flatten(m.key)} · {_flatten(m.title)} — {_flatten(m.state)}"
+            if m.due_date:
+                line += f", due {m.due_date.isoformat()}"
+            out.append(line)
+        out.append("")
+    iteration = [s for s in (sprints or []) if s.kind == "iteration"]
+    if iteration:
+        out.append("## Current sprint")
+        out.append("")
+        live = sorted((s for s in iteration if s.state in ("active", "closing")),
+                      key=lambda s: s.key)
+        for s in live:
+            line = f"- Sprint {_flatten(s.key)} · {_flatten(s.name)} — {_flatten(s.state)}"
+            if s.milestone_key:
+                line += f", milestone {_flatten(s.milestone_key)}"
+            if s.start_date and s.end_date:
+                line += f", {s.start_date.isoformat()} to {s.end_date.isoformat()}"
+            if s.goal:
+                line += f", goal: {_flatten(s.goal)}"
+            out.append(line)
+        if not live:
+            out.append("- No sprint is active.")
+        out.append("")
+    return out
+
+
+def render_spec(title: str, epics: list, tasks: list, *,
+                milestones=None, sprints=None) -> str:
     """Render a project to canonical SPEC.md.
 
     ``epics`` is a list of objects with .key/.title/.section/.position.
     ``tasks`` is a list of objects with the task fields plus ``.epic_key`` and
-    ``.section`` resolved by the caller.
+    ``.section`` resolved by the caller. ``milestones``/``sprints`` (optional,
+    default None = omitted) add the informational planning block.
     """
     out: list[str] = [f"# {_flatten(title)}", ""]
     out.append("> Checkbox legend: `[ ]` todo · `[~]` in progress · `[x]` done · "
                "`[-]` superseded/cancelled.")
     out.append("")
+    out.extend(_render_planning(milestones, sprints))
 
     epics_by_key = {e.key: e for e in epics}
 

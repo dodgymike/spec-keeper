@@ -10480,7 +10480,9 @@ class DynamoBackend:
             position=_pyify(t.get("position", 1000.0)),
             epic_key=t.get("epic_key"), tag_keys=sorted(t.get("tags") or []),
         ) for t in tasks]
-        return render_spec(project.get("name") or slug, epic_views, task_views)
+        return render_spec(project.get("name") or slug, epic_views, task_views,
+                           milestones=self.list_milestones(slug),
+                           sprints=self.list_sprints(slug))
 
     # ----- agent runs (TELEM-2) ------------------------------------------- #
     # Contract "agent-run v1" (DECISIONS.md, TELEM-1). Update-first, never a

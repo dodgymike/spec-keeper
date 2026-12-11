@@ -2550,6 +2550,15 @@ curl -s -X POST $B/projects/corsearch/export/diff \
 #     "warnings":[],"warnings_total":0}   # = unrecognised `### ` headings in the posted file, as for import
 ```
 
+The export also carries a read-only planning block between the checkbox legend and the task sections
+(a project with no milestones or sprints exports exactly as before). `## Milestones` lists every
+milestone, sorted by due date (none last) then key: `- Milestone <key> · <title> — <state>[, due YYYY-MM-DD]`;
+it is omitted when the project has no milestones. `## Current sprint` appears once the project has any
+iteration sprint (the auto `backlog` sprint never counts): `- Sprint <key> · <name> — <active|closing>[, milestone <key>][, <start> to <end>][, goal: <goal>]`,
+or `- No sprint is active.`. Planned and closed sprints are not listed. Stored line breaks are flattened to spaces. The block is a mirror only: import and
+`/export/diff` ignore it, so sprints and milestones travel only in the JSON document (`?format=json`), and
+editing the block in a local `SPEC.md` does nothing.
+
 The parser grammar (`app/specmd.py`), line by line:
 
 - `# Title` — the first H1 is the project title.
@@ -2585,6 +2594,9 @@ The parser grammar (`app/specmd.py`), line by line:
 - Indented lines below a task that are not themselves checkbox lines are its `description` (see the
   escaping notes below). Unindented lines that are neither tasks nor headings (prose, the `>` legend)
   are ignored, and indented lines before any task are dropped.
+- `## Milestones` / `## Current sprint` and their `- Milestone …` / `- Sprint …` lines are export-only:
+  the lines are unindented non-checkbox lines, so import and `/export/diff` ignore them and create, change
+  or place no milestone or sprint (use the JSON document for those).
 
 Observed dialects such as `**KEY · Title**` are therefore accepted. For a `proof_cmd` containing
 embedded newlines, a fenced `_Proof:_` block replaces the single-line form (a `### ` line inside it
