@@ -63,7 +63,8 @@ def _seed(app):
             d["goal"] = g
         _call(app, "create_sprint", SLUG, d)
     _call(app, "start_sprint", SLUG, "S0")
-    _call(app, "close_sprint", SLUG, "S0", "backlog")
+    # Setup: closing into the backlog leaves M0, so it needs the a7044f66 confirmation.
+    _call(app, "close_sprint", SLUG, "S0", "backlog", confirm_cross_milestone=True)
     _call(app, "update_milestone", SLUG, "M0", {"state": "closed"})
     _call(app, "start_sprint", SLUG, "S1")
     _call(app, "ensure_backlog_sprint", SLUG)

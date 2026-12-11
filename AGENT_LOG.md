@@ -18711,3 +18711,7 @@ the coordinator.
   The pre-flight refused the commit, so the branch was rebased onto `main` cleanly, with no conflicts.
 - **Tests.** Because of the rebase, the full suite re-runs on the new head after the gates, even though this
   round's own diff is docs and agent text. All seven gates re-confirm the new head.
+- **After the rebase: one more setup close.** `main`'s new `tests/test_export_planning.py` (e2d97384) closes S0 into
+  `backlog` without the confirmation, and that file did not exist when this branch was tested. Its setup now sends
+  `confirm_cross_milestone=True`. Result: `tests/test_export_planning.py` plus `tests/test_sprint_close_api.py` on both
+  backends gave 136 passed, 10 skipped.
