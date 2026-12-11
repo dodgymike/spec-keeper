@@ -1375,7 +1375,8 @@ class StorageBackend(Protocol):
     # Postgres maps a deadlock / lock timeout to ``BackendUnavailable``.
     def close_sprint(self, slug: str, ident: str, carry_over_to=None,
                      expected_version: str | None = None, *,
-                     max_chunks: int | None = None): ...
+                     max_chunks: int | None = None,
+                     confirm_cross_milestone: bool = False): ...
     def cancel_sprint(self, slug: str, ident: str,
                       expected_version: str | None = None, *, carry_over_to=None,
                       max_chunks: int | None = None): ...

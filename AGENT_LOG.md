@@ -18688,3 +18688,116 @@ were also caught by the other check. Added unit cases only each guard catches: a
 but equals 0.99996 at 4 decimal places). Each mutant now fails its test. The reviewer's P3 doc nit is applied in the
 same commit: the AGENTS_API.md paragraph names any placed position at or below 0 as a renumber trigger. No product
 code changed; tests and docs only. Branch tier stays T3, so all six gates re-confirm the new head.
+## 2026-12-11 — feature-runner — a7044f66: the server refuses a cross-milestone sprint close unless the request confirms it (branch `agent/a7044f66-xms-carryover`)
+
+- **Task.** `POST .../sprints/{key}/close` now refuses a carry-over target outside the sprint's milestone (the
+  backlog, a sprint of another milestone, or either milestone unknown) with **409** `carry_over_cross_milestone`
+  (`carry_over_to`, `milestone`, `target_milestone`), unless the body sends `"confirm_cross_milestone": true`. This
+  applies to a fresh close and to every resume of a `closing` sprint. The confirmation is not recorded, so a 202
+  re-send needs it again. Before this, only the plugin checked, and only once before its first request. Cancel is
+  unchanged (the field there is an unknown-field 422).
+- **Where.** The check is in the shared decision code (`app/storage/sprint_close.py` `run()`, after `_decide`). Both
+  adapters run that code, so parity comes by construction. It runs after the If-Match and target-validity checks and
+  before `begin()`/`retarget()`, so nothing is written on a refusal. The adapters only pass the keyword through.
+- **Accepted window** (documented in the module docstring). The check runs per request, not inside each chunk
+  transaction. A PATCH retargeting the planned target DURING one request is therefore not caught for that request's
+  remaining chunks. That case is the same as the PATCH landing just after the close finishes, which was never refused.
+- **UI.** The dashboard's close dialog offers other milestones' sprints and Backlog. It now sends the confirmation
+  when the human picks one of those, and it maps the new 409 (a stale list) to "choose again".
+- **Plugin.** No change. It already refuses cross-milestone client-side, and an unknown 409 surfaces as a conflict.
+- **Out of scope, filed.** Refusing a milestone close while it still has open tasks (the task said only "also
+  consider"): `fb6ac81a`.
+- **Tests changed to pass** (T3 escalator). Ten existing closes into `backlog` in `tests/test_sprint_close_api.py`,
+  `tests/test_sprint_port.py` and `tests/test_sprint_policy.py` now send the confirmation. The new parity tests are in
+  `tests/test_sprint_close_api.py`.
+- **Consumer surface.** `AGENTS_API.md`, the existing "Close a sprint, with carry-over (SPRINT-9)" recipe: added the
+  bullet "Leaving the milestone needs a confirmation (close only)" under "The target.", and added
+  `carry_over_cross_milestone` to the existing "Every sprint 409 carries a string code" list.
+  `.claude/agents/spec-keeper.md`, under the existing rollover 409 handling: added a sub-bullet saying a 409
+  `carry_over_cross_milestone` takes the cross-milestone branch and the agent never sends the confirmation itself.
+  `CLAUDE.md` is unchanged, because a confirmed re-plan makes the target same-milestone.
+- **Measured tier.** T3. Gates: reviewer, security, test-engineer, documentation, data-reviewer, reliability-reviewer
+  and ui-reviewer.
+
+**Fix round 1 (gates on `638d08a`).** Approved: reviewer, security, data-reviewer and ui-reviewer. Changes requested:
+documentation (the P2 body-fields contradiction), reliability (P2 UI auto-confirmed a cross-milestone resume the human
+never chose) and test-engineer (3 test gaps). What changed: (A) `SprintHeader` shows "Leaves milestone M1: S2 is in
+milestone M2." (or "tasks go to Backlog") before the confirming click, in the target select and the "Finish closing"
+view, linked from the select's `aria-describedby`; `isCrossMilestone` is false for a target missing from the list or a
+list not loaded (the server 409 drives the picker); `closeFailure` for `carry_over_cross_milestone` names the target
+from the body, keeps it selected and uses the new copy. (B) `AGENTS_API.md` body-fields sentence, the `close` body
+example, and the cross-milestone bullet (unknown milestone counts as different, check order, not checked with no target,
+same-milestone default never triggers it); `.claude/agents/spec-keeper.md` drops "on your own". Correction to the
+`638d08a` entries above: "nothing is written" on a refused close means no task or sprint-close state is written;
+resolving `backlog` may create the backlog sprint, as any reference to it does, on both backends (the `sprint_close.py`
+docstring says so too). (C) `default_target` returns None for a sprint with no milestone. (D) New tests: `close_in_progress`
+beats the cross-milestone 409, direct `cross_milestone()` and `default_target()` units, an OpenAPI assertion, JSON null
+as a non-boolean 422, per-task versions asserted on the resume refusals, `closeSprint(..., "S2", false)` body, and the UI
+tests for the line, `closeFailure` and `isCrossMilestone`. Consumer surfaces added: `ui/README.md` close-dialog paragraph
+(the line, the confirmation, the new 409) and its `closeSprint` line; `AGENTS_API.md` body-fields bullet. P3s not fixed
+were filed as follow-ups: plugin mapping of the new 409 to Blocked; an alarm for a sprint stuck closing; binding the
+confirmation to the target milestone. The branch stays T3, so all seven gates re-confirm the new head.
+
+**Fix round 2 (gates on `d38e8e2`).** Six gates approved; reviewer returned CHANGES-REQUESTED (P2): the close dialog's wiring was pinned by no test (rendering `{false && crossNote && ...}` and hard-coding `confirm = false` in BoardsPage left every UI test green). Changed: `closeConfirmation(sprint, chosen, sprints): {confirm, note}` in `ui/src/lib/sprintBoard.ts` is now the one decision (`confirm === (note !== null)` by construction); SprintHeader computes it once per render, renders `note`, and passes `confirm` up as the new trailing `onClose` argument (via the pure `closeCallArgs`); BoardsPage.onCloseSprint forwards it to `closeSprint` on every round and no longer computes `isCrossMilestone` itself. A test seam, SprintHeader prop `initialPhase?: "close"`, lets the SSR harness render the open close panel; new SSR tests cover a closing sprint whose recorded target is in another milestone (line + "Finish closing S1"), a recorded Backlog target, a same-milestone target (no line), and an active sprint's select (no line, no `-cross` describedby). `closeConfirmation` is tested for backlog, other/same milestone, unknown target, unloaded list, undefined chosen. Polish: a refused cross-milestone target is kept selected only if the select still offers it; the duplicate `setTarget` in the need_target path is removed; the carry_over_cross_milestone copy now reads "Reloading the sprint list:". Corrections to round 1: "the UI tests for the line" meant the helper only; and "isCrossMilestone is false for a list not loaded" holds except for Backlog, which stays true and still shows the line. Decision on reviewer's unfiled P3 (the 409 fires even when nothing would be carried): KEEP it. The request named a target outside the milestone, the outcome is identical and harmless, and omitting the target is the documented way to close with nothing unfinished; AGENTS_API.md already says the check needs a target. Still unpinned (follow-up "jsdom-backed interaction test for the close dialog", filed by the orchestrator): the click handler calling `onClose(sprint, ...closeCallArgs(...))` with the real `confirmation` (a mutant passing `{confirm:false}` survives), BoardsPage forwarding `confirm` to `closeSprint`, and the `aria-describedby` link to the line for a user-chosen cross-milestone target (the preselect is always same-milestone, so SSR cannot reach it).
+
+**Full suite on `1d5b9b2` (after all seven gates approved).**
+- **Result.** Half A passed: 5287 passed, 243 skipped. Half B failed: 16 failed, 4030 passed, 267 skipped. Every
+  failure is in `tests/test_sprint_enforce.py`, on both backends.
+- **Cause.** Its setup helper `_close` closes into `backlog` without the new confirmation, so the guard answered 409
+  `carry_over_cross_milestone`. That file was not in the gate slice, so the gates did not see it.
+- **Fix (test only).** The helper now sends `confirm_cross_milestone=True`, because the close there is setup and the
+  guard is tested elsewhere. This is the same change made to the other ten backlog closes in `638d08a`.
+  `tests/test_sprint_enforce.py` now has 74 passing tests on both backends.
+- **Re-checks.** Because this is a commit after the gates, every gate re-confirms the new head, and both halves of the
+  suite are re-run on it.
+
+**Round 4 (user decision on the agent rule).** The user chose "Allow on your confirmation (Recommended)", relayed by
+the coordinator.
+- **`.claude/agents/spec-keeper.md`, the existing 409 `carry_over_cross_milestone` sub-bullet.** It no longer says
+  "never send". It now says:
+  - spec-keeper sends `confirm_cross_milestone: true` only when the user has confirmed that specific carry-over in
+    the orchestrating session, naming the source sprint, the target and the fate of the emptied milestone;
+  - the confirmation is quoted in a task note;
+  - never for `backlog`;
+  - the flag is re-sent on every 202 resume;
+  - otherwise the rollover is reported blocked.
+- **The cross-milestone branch.** It now lists that confirmed carry-over beside retarget and slip.
+- **Corrections.** This supersedes the earlier entries above that say the agent never sends the confirmation.
+- **CLAUDE.md "Planning cadence" is not edited, because it is not union-merged.** It still names only "retarget the
+  planned sprint or slip the due date" as the re-plan. It is flagged for the coordinator.
+- **Recorded in `DECISIONS.md`.**
+- **Rebase.** `main` had moved (e2d97384, CCPLUGIN-69, merged at 22b14a8, which also touches both storage adapters).
+  The pre-flight refused the commit, so the branch was rebased onto `main` cleanly, with no conflicts.
+- **Tests.** Because of the rebase, the full suite re-runs on the new head after the gates, even though this
+  round's own diff is docs and agent text. All seven gates re-confirm the new head.
+- **After the rebase: one more setup close.** `main`'s new `tests/test_export_planning.py` (e2d97384) closes S0 into
+  `backlog` without the confirmation, and that file did not exist when this branch was tested. Its setup now sends
+  `confirm_cross_milestone=True`. Result: `tests/test_export_planning.py` plus `tests/test_sprint_close_api.py` on both
+  backends gave 136 passed, 10 skipped.
+
+**Round 5 (gates on `4cad74e`; CLAUDE.md approved by the user).** On `4cad74e`, five gates approved and two
+requested changes. The user approved the CLAUDE.md edit ("Yes, edit CLAUDE.md (Recommended)"), relayed by the
+coordinator.
+
+What the gates asked for:
+- **reviewer:** CLAUDE.md "Planning cadence" listed only retarget or slip, so it forbade the confirmed carry-over.
+- **reliability-reviewer (P2):** a later dispatch could have read the task note as permission to re-send the flag.
+
+What changed:
+- **`CLAUDE.md`, the existing "Every Friday" rollover line of "Planning cadence".** The re-plan parenthetical now
+  reads "(retarget the planned sprint, slip the due date, or, on the user's confirmation of that specific carry-over
+  and never into backlog, close with confirm_cross_milestone)". Nothing else in CLAUDE.md changed.
+- **`.claude/agents/spec-keeper.md`, the 409 `carry_over_cross_milestone` sub-bullet:**
+  - the flag is re-sent only within the dispatch that received the confirmation;
+  - a later dispatch needs the confirmation relayed again;
+  - the note is the audit record only;
+  - otherwise the close is reported stuck `closing`.
+- **The P3s, all small:**
+  - the note is written before the close, and a failed note write means no close;
+  - before each re-send, GET the target and stop if its milestone changed;
+  - the null-target resume path now mentions the flag;
+  - a pointer was added at the stuck-close resume line.
+- `DECISIONS.md` has an entry.
+
+Tests: docs and agent text only. The full suite runs on this head after the gates, because round 4's rebase has
+not been suite-tested yet.

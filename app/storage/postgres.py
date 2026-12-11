@@ -4793,9 +4793,11 @@ class PostgresBackend:
     # request is resumable.
     def close_sprint(self, slug: str, ident: str, carry_over_to=None,
                      expected_version: str | None = None, *,
-                     max_chunks: int | None = None) -> SC_.CloseResult:
+                     max_chunks: int | None = None,
+                     confirm_cross_milestone: bool = False) -> SC_.CloseResult:
         return self._sweep_sprint(slug, ident, SC_.CLOSE, carry_over_to,
-                                  expected_version, max_chunks)
+                                  expected_version, max_chunks,
+                                  confirm_cross_milestone)
 
     def cancel_sprint(self, slug: str, ident: str,
                       expected_version: str | None = None, *, carry_over_to=None,
@@ -4804,12 +4806,13 @@ class PostgresBackend:
                                   expected_version, max_chunks)
 
     def _sweep_sprint(self, slug, ident, action, carry_over_to, expected_version,
-                      max_chunks) -> SC_.CloseResult:
+                      max_chunks, confirm_cross_milestone=False) -> SC_.CloseResult:
         ref = SC_.parse_target(carry_over_to)
         try:
             ops = _PgSweep(self, slug, ident, action)
             return SC_.run(ops, action=action, ref=ref, expected_version=expected_version,
-                           budget=SC_.Budget(max_chunks=max_chunks))
+                           budget=SC_.Budget(max_chunks=max_chunks),
+                           confirm_cross_milestone=confirm_cross_milestone)
         except OperationalError as exc:
             db.session.rollback()
             code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)

@@ -163,7 +163,8 @@ Regenerate the `SPEC.md` mirror from `GET .../export` after backlog changes.
   sprint with `carry_over_to` (prefer a planned sprint of the SAME milestone), start the next with `If-Match`, and
   close any milestone with nothing open and no open sprint. A `closing` sprint counts as current and its
   unfinished close (202, re-sent until 200) is finished first. If carry-over would cross milestones, re-plan explicitly (retarget the
-  planned sprint or slip the due date) once the user confirms — the confirmation comes from the user in the
+  planned sprint, slip the due date, or, on the user's confirmation of that specific carry-over and never into
+  backlog, close with confirm_cross_milestone) once the user confirms — the confirmation comes from the user in the
   orchestrating session and names the specific re-plan (a retarget names the fate of the milestone it empties:
   close it now, or keep it open with a new planned sprint, dates stated, created before the retarget), and a task
   note says why, names who relayed it and quotes it; otherwise the sprint stays active and the rollover is

@@ -65,7 +65,10 @@ def _required(r):
 
 def _close(app, key, to="backlog"):
     _call(app, "start_sprint", SLUG, key)
-    _call(app, "close_sprint", SLUG, key, carry_over_to=to)
+    # Setup only: closing into the backlog leaves the milestone, so it needs the
+    # a7044f66 confirmation (the cross-milestone guard is tested elsewhere).
+    _call(app, "close_sprint", SLUG, key, carry_over_to=to,
+          confirm_cross_milestone=True)
 
 
 def _reopen_in_closed(app, client, key, sprint="S1"):

@@ -470,7 +470,11 @@ the backlog. A target is preselected only when there is exactly one other
 planned sprint of the same milestone (the server's own default); when nothing
 is unfinished no target is needed. It sends
 `POST /projects/{slug}/sprints/{key}/close` with `If-Match` and
-`{"carry_over_to"}`. While the server answers 202 ("out of time") the board
+`{"carry_over_to"}`. When the human picks another milestone's sprint or Backlog,
+or finishes a close whose recorded target now lies outside the milestone, the
+dialog first shows "Leaves milestone M1: S2 is in milestone M2." (or "tasks go
+to Backlog"), and the close also sends `confirm_cross_milestone: true`; a
+target missing from the loaded list never sends it. While the server answers 202 ("out of time") the board
 re-sends the SAME request, showing "Moving unfinished tasks to <target>… N
 moved so far", up to 30 rounds (`CLOSE_MAX_ROUNDS`); a 5xx or a lost answer is
 re-sent up to twice (`CLOSE_MAX_TRANSIENT`), after a 1 s then 2 s pause, then
@@ -479,7 +483,9 @@ the recorded target while it can still take tasks; if it has closed meanwhile
 the target select comes back and the new choice replaces it. Refusals: a 422
 `carry_over_target_required` or `carry_over_target_invalid`, and a 409
 `sprint_not_open` (the target closed meanwhile; the sprint list is reloaded),
-return to the target select; a 409 `close_in_progress` offers to finish with
+return to the target select; a 409 `carry_over_cross_milestone` (the target
+moved milestone since the list loaded) reloads the list, keeps that target
+selected and shows the line above for the next click; a 409 `close_in_progress` offers to finish with
 the recorded target; `sprint_not_active`, a 412 and a lost answer re-read the
 sprint and report its state now. On success it says what moved and what
 stayed, and the board reloads (the moved tasks leave it).
@@ -1428,8 +1434,8 @@ backlog included) and `state=planned`; `addEpicSprint(slug, key, sprint)` and
 `removeEpicSprint(slug, key, sprint)` write the epic's sprint set. `getSprint(slug, key)` reads one sprint, and
 `startSprint(slug, sprint)` posts `.../sprints/{key}/start` with `If-Match`
 from the sprint's `version` and no body (SPRINT-18). `closeSprint(slug,
-sprint, carryOverTo?)` posts `.../sprints/{key}/close` with `If-Match` and
-`{"carry_over_to"}` (no body when `carryOverTo` is omitted); `sprintOf(result)`
+sprint, carryOverTo?, confirmCrossMilestone?)` posts `.../sprints/{key}/close` with `If-Match` and
+`{"carry_over_to"}` plus `"confirm_cross_milestone": true` only when the flag is true (no body when both are omitted); `sprintOf(result)`
 strips a close answer's per-request counts to leave the `Sprint` to store.
 `createSprint(slug, body)` (no `If-Match`: nothing to match yet) and
 `updateSprint(slug, {key, version}, patch)` (always `If-Match`) write a sprint (SPRINT-22).

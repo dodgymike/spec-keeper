@@ -1999,10 +1999,10 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   returns the project's backlog sprint with **200**, creating it on first use; every call returns the same one.
 - `PATCH /sprints/{key}` takes `name`, `goal`, `start_date`, `end_date`, `milestone`; `key`, `kind`, `state` and anything
   else are 422. State changes only through `POST /sprints/{key}/start` (no body), `POST /sprints/{key}/cancel` and
-  `POST /sprints/{key}/close` (optional body `{"carry_over_to": ...}`); send `If-Match`.
+  `POST /sprints/{key}/close` (optional body `{"carry_over_to": ..., "confirm_cross_milestone": true}`); send `If-Match`.
 - Every sprint 409 carries a **string** `code`: `sprint_active_exists` (with `active_sprint`, the active sprint's key),
   `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, and from close/cancel
-  `sprint_not_active` and `close_in_progress`; their 422s carry `carry_over_target_required` or
+  `sprint_not_active`, `close_in_progress` and `carry_over_cross_milestone`; their 422s carry `carry_over_target_required` or
   `carry_over_target_invalid`. A duplicate key is the plain numeric-`code` 409.
 - `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
   `start_date`, then key. **The current sprint is the iteration in state `active` or `closing`**; `?state=active`
@@ -2025,9 +2025,9 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
 - **A start is undone only by closing.** Cancel works only on a planned sprint; an active sprint holds the project's
   single active slot until it is closed (below). Start deliberately, with `If-Match`.
 - Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
-  bidi-override, zero-width and line-separator characters. `start` takes no body, and `cancel`/`close` take only
-  `carry_over_to`: an absent body or `{}` is fine, any other JSON field (such as `version`) or a JSON `null` is 422,
-  and a non-JSON body is ignored. Use `If-Match`.
+  bidi-override, zero-width and line-separator characters. `start` takes no body, `cancel` takes only
+  `carry_over_to`, and `close` takes only `carry_over_to` and `confirm_cross_milestone` (a JSON boolean): an absent body
+  or `{}` is fine, any other JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
 
 **Close a sprint, with carry-over (SPRINT-9).** Close ends an active sprint and moves its UNFINISHED tasks to the
 next sprint; cancel does the same for a planned sprint (decision H-S10 A; `SPRINTS_DEEPDIVE.md` §5.3).
@@ -2055,6 +2055,15 @@ curl -s -X POST "$API/sprints/S14/cancel" -H "$AUTH" -H 'If-Match: "v1"' \
   joined, at the same moment), the same 422 carries `"state": "closing"` (or `"cancelled"`): the sprint did change, and a
   re-send with `carry_over_to` finishes it.
   Unknown target, or the sprint itself: **422** `carry_over_target_invalid`.
+- **Leaving the milestone needs a confirmation (close only).** A `close` whose target is the backlog or a sprint of
+  another milestone (an unknown milestone on either side counts as different, then `milestone` or `target_milestone` is null) is **409**
+  `{"code": "carry_over_cross_milestone", "carry_over_to": "<target>", "milestone": "<this>", "target_milestone": "<its>"}`
+  and no task or sprint-close state is written (a fresh close stays `active`; a resume stays `closing` with its recorded target; resolving `backlog` may create the backlog sprint, as any reference to it does). Send
+  `{"carry_over_to": "backlog", "confirm_cross_milestone": true}` (JSON boolean only; anything else is 422) to do it.
+  It applies to a fresh close AND to every re-send of a resume (the confirmation is not recorded), checked after
+  the `If-Match` (412, fresh close only) and target checks (422/409 above). It is not checked when no target applies, and
+  the same-milestone default never triggers it. **Cancel** does not take the field (422: unknown field) and
+  never asks.
 - **Close** is `active → closing → closed` and bumps `version` twice (`closed_at` set). While `closing` nothing can
   join the sprint (409 `sprint_not_open`), it still holds the project's active slot and its milestone cannot close.
   At `closed` the slot is free: `?sprint=active` is empty and another sprint can start, on both backends. Only an

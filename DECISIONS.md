@@ -6927,3 +6927,42 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   export tied tasks in different orders.
 - **Not changed.** Epic positions are still renumbered on import (epics carry no version); the JSON document import
   compares explicit positions and is unaffected.
+## 2026-12-11 — a7044f66: a cross-milestone sprint close needs an explicit per-request confirmation
+
+- `POST .../sprints/{key}/close` answers **409** `carry_over_cross_milestone` for a target in the backlog or in
+  another milestone, unless the body sends `"confirm_cross_milestone": true`. An unknown milestone on either side
+  counts as different.
+- The confirmation is **per request and not recorded**, so a resume must send it again. A target retargeted into
+  another milestone between 202 re-sends is then refused, which closes the plugin's check-once gap.
+- **Close only.** Cancel keeps carrying into the backlog freely, because the cancel recipe's own example does exactly
+  that.
+- **Not conditioned per chunk.** A mid-request retarget equals one landing just after the close, which is the
+  sanctioned re-plan path.
+
+## 2026-12-11 — a7044f66: spec-keeper may send `confirm_cross_milestone`, only on the user's confirmation of that carry-over
+
+- **The user's decision**, given in the orchestrating session and relayed by the coordinator:
+  "Allow on your confirmation (Recommended)".
+- **Why.** It keeps a confirmed cross-milestone carry-over available, like the S1 to S2 carry-over the user confirmed
+  on 2026-12-04.
+- **When spec-keeper sends the flag.** Only when the user has confirmed that specific carry-over, naming the source
+  sprint, the target sprint, and the fate of the milestone it empties. The confirmation must be quoted in a task note,
+  as the planning-cadence rule requires.
+- **Limits.** Never for `backlog`. The flag is re-sent on every 202 resume of that close.
+- **Without that confirmation** the rollover is reported blocked.
+- **Supersedes** the round-1 wording "never send `confirm_cross_milestone`" in `.claude/agents/spec-keeper.md`.
+
+## 2026-12-11 — a7044f66: a confirmed cross-milestone close is confirmed per dispatch; CLAUDE.md lists it
+
+The user approved this on 2026-12-11, choosing "Yes, edit CLAUDE.md (Recommended)", relayed by the coordinator.
+
+- **CLAUDE.md "Planning cadence".** The re-plan list now reads "(retarget the planned sprint, slip the due date,
+  or, on the user's confirmation of that specific carry-over and never into backlog, close with
+  confirm_cross_milestone)".
+- **One dispatch only.** Only the dispatch that received the confirmation re-sends `confirm_cross_milestone` on 202
+  resumes. A later dispatch re-sends it only if the orchestrating session relays the user's confirmation of the same
+  close again. The task note is the audit record, never the confirmation; without a re-relayed confirmation the
+  close is reported stuck `closing`.
+- **The note.** It is written before the close; if that write fails, the close is not sent.
+- **Before each re-send.** spec-keeper checks that the target is still in the milestone the user confirmed. If it is
+  not, spec-keeper stops and re-proposes.

@@ -1143,6 +1143,26 @@ class SprintCloseIn(Schema):
                        "target is open is 409 `close_in_progress`."})
 
 
+class _JsonBool(fields.Boolean):
+    """JSON ``true``/``false`` only: ``1``/``0`` hash equal to ``True``/``False``,
+    so the ``truthy``/``falsy`` sets alone would accept them."""
+
+    def _deserialize(self, value, attr, data, **kwargs):
+        if not isinstance(value, bool):
+            raise self.make_error("invalid", input=value)
+        return value
+
+
+class SprintCloseOnlyIn(SprintCloseIn):
+    """The body of ``close`` only: ``cancel`` keeps ``SprintCloseIn``, so the
+    field is an unknown-field 422 there."""
+    confirm_cross_milestone = _JsonBool(metadata={
+        "description": "Send `true` to carry unfinished tasks into the backlog or "
+                       "another milestone's sprint; without it that target is 409 "
+                       "`carry_over_cross_milestone`. JSON booleans only. Not "
+                       "recorded: a resume (202 re-send) needs it again."})
+
+
 class SprintCloseOut(SprintOut):
     """SPRINT-9: the sprint after this request plus what the sweep did."""
     carried = fields.Int(metadata={"description": "Tasks THIS request moved to the target."})

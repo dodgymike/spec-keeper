@@ -1081,7 +1081,7 @@ export function BoardsPage() {
 
   // --- sprint close (SPRINT-9 server) -----------------------------------------
   const onCloseSprint = useCallback(
-    async (sprint: Sprint, target: string | undefined, progress: (text: string) => void): Promise<CloseOutcome> => {
+    async (sprint: Sprint, target: string | undefined, progress: (text: string) => void, confirm: boolean): Promise<CloseOutcome> => {
       let carried = 0;
       let transient = 0;
       // Each request sweeps for ~8 s; `complete: false` (202), a 5xx or a lost answer means re-send the SAME request.
@@ -1089,7 +1089,7 @@ export function BoardsPage() {
       // started is what they asked for (the header just stops reporting it).
       for (let round = 0; round < CLOSE_MAX_ROUNDS; round++) {
         try {
-          const r = await closeSprint(slug, sprint, target);
+          const r = await closeSprint(slug, sprint, target, confirm);
           transient = 0;
           carried += Number.isFinite(r.carried) ? r.carried : 0;
           replaceSprint(sprintOf(r));
