@@ -18679,3 +18679,12 @@ to the AGENTS_API.md paragraph (fewest tasks moved, every renumber trigger) and 
 `app/blueprints/ports.py` (OpenAPI). Not taken here, filed as follow-ups: GSI1SK encoding of negative and
 high-precision positions set over the API (pre-existing), epic tie order in the export, keyless tie order, DynamoDB
 epic UpdateItem on unchanged epics, a schema bound on `position`. Tier stays T3; all six gates re-confirm the new head.
+
+**850e6222 fix round 2 (gates on `aa45c2a`).** Reviewer, security, documentation, data-reviewer and
+reliability-reviewer approved `aa45c2a`. Test-engineer requested changes: two guards in `_fill_gaps` survived mutation
+(the `v <= 0` check, and comparing the gap on the 4-decimal grid rather than raw values), because the existing cases
+were also caught by the other check. Added unit cases only each guard catches: an append after a kept task at -5.0
+(placed -4.0 is increasing but negative), and kept neighbours 0.99996 and 1.00006 (the placed 1.0 is raw-increasing
+but equals 0.99996 at 4 decimal places). Each mutant now fails its test. The reviewer's P3 doc nit is applied in the
+same commit: the AGENTS_API.md paragraph names any placed position at or below 0 as a renumber trigger. No product
+code changed; tests and docs only. Branch tier stays T3, so all six gates re-confirm the new head.

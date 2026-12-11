@@ -211,12 +211,20 @@ def test_resolver_never_places_a_non_positive_position():
     # a first kept task at or below 0 leaves no positive room: fallback
     stored = {"A": ("backlog", None, -3.0), "B": ("backlog", None, 2.0)}
     assert _resolve(["N1", "A", "B"], stored) == {"N1": 1.0, "A": 2.0, "B": 3.0}
+    # an append after a negative kept task would be -4.0: increasing, but a
+    # negative claim-index key; only the positivity check stops it (test gate)
+    stored = {"A": ("backlog", None, -5.0)}
+    assert _resolve(["A", "N"], stored) == {"A": 1.0, "N": 2.0}
 
 
 def test_resolver_gap_narrower_than_the_claim_index_grid_falls_back():
     # 1.0 and 1.00004 differ, but both are 1.0000 on gsi1_sk's 4 decimal
     # places, so a task between them could claim out of order on DynamoDB.
     stored = {"A": ("backlog", None, 1.0), "B": ("backlog", None, 1.00004)}
+    assert _resolve(["A", "N", "B"], stored) == {"A": 1.0, "N": 2.0, "B": 3.0}
+    # raw 0.99996 < 1.0 < 1.00006, but the placed 1.0 equals 0.99996 at 4
+    # decimal places: only the on-grid comparison sees the tie (test gate)
+    stored = {"A": ("backlog", None, 0.99996), "B": ("backlog", None, 1.00006)}
     assert _resolve(["A", "N", "B"], stored) == {"A": 1.0, "N": 2.0, "B": 3.0}
     stored = {"A": ("backlog", None, 1.0), "B": ("backlog", None, 1.0003)}
     assert _resolve(["A", "N", "B"], stored) == {"A": 1.0, "N": 1.0002, "B": 1.0003}
