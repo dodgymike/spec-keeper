@@ -18476,3 +18476,43 @@ plan file and the plan/apply logs (all containing the account id) were deleted a
 default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
 
 **Still open.** Nothing new from this wave. The wave 29–36 items are unchanged.
+
+## 2026-12-11 — feature-runner — f84266e0 (CCPLUGIN-68): plugin `milestone` and `sprint` verbs, with `sprint rollover` (branch `agent/f84266e0-sprint-verbs`)
+
+**Task.** Add milestone and sprint verbs to the spec-keeper plugin CLI, including `speckeeper sprint rollover
+[--dry-run] [--today]`, which implements the Friday rollover under CLAUDE.md "Planning cadence" and
+`.claude/agents/spec-keeper.md` "Friday rollover is your duty". The edge cases from CCPLUGIN-78 and the closing-sprint
+handling from CCPLUGIN-76 are built in. CCPLUGIN-68 is this task's own key, so no other merged work covers it.
+
+**Change.** Four new modules under `plugins/spec-keeper/lib/speckeeper/`:
+- `planning.py`: shared paging, whitelisted views, sprint start, and the resumable close engine.
+- `cmd_milestone.py` and `cmd_sprint.py`: the verbs.
+- `rollover.py`: the rollover itself.
+
+`cli.py` gains two register calls, one dispatch line placed before the agent check (these verbs send no agent field), and
+two docstring lines. `cmd_task_create.py` and `api.py` are untouched, to avoid a conflict with f0378209. The new exit code
+is 8, meaning blocked or stuck.
+
+**Cross-milestone decision.** When open work has no same-milestone planned sprint, the rollover reports blocked (exit 8)
+and writes nothing. `sprint close --carry-over-to` likewise refuses `backlog` and other milestones' sprints. There is no
+override flag. The confirmation has to come from the user through the session, and every confirmed re-plan leaves a
+same-milestone target behind it, so after one a normal run works.
+
+**Not simulated by `--dry-run`.** The dry run does not simulate the milestone sweep or the later catch-up steps; it says
+so in its notes.
+
+**Tier.** Measured T3. The diff has `If-Match`/version handling and the implementer reported 6 surprises. Gates:
+reviewer, security, test-engineer, documentation, data-reviewer and reliability-reviewer.
+
+**Tests.** `tests/plugin/test_cli_planning.py` (55 tests, 16 `[dynamodb]` params) runs against the real app on Postgres
+and DynamoDB Local in per-run containers, plus a scripted opener for the 202, 503, 409, 412 and 422 branches. The
+production server is never called.
+
+**Consumer docs.**
+- `plugins/spec-keeper/README.md`, section "The `speckeeper` CLI": six usage lines added under the existing `notes list`
+  line. The stale "no milestone or sprint verbs" sentence is replaced by a rollover and exit 8 paragraph.
+- `plugins/spec-keeper/skills/spec-keeper/SKILL.md`, Rules: the bullet "The plugin's CLI has no milestone or sprint verbs
+  yet" now names the verbs, says to run `--dry-run` first, and covers the blocked exit 8.
+
+**Follow-ups.** The rollover does not check the maintenance-sprint share (every 3rd sprint) at the start of a sprint. The
+plugin version is not bumped.

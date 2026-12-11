@@ -533,6 +533,12 @@ speckeeper [--agent SLUG] note <task> --body-file F        # F may be "-" for st
 speckeeper task list [--status S] [--sprint KEY|active|backlog|none] [--owner SLUG] [--epic KEY] [--json]   # read-only
 speckeeper task show <id-or-key> [--json]                  # read-only: one task with its notes and commits
 speckeeper notes list <task> [--json]                      # read-only: the task's notes journal, oldest first
+speckeeper milestone create --key K --title T [--due D] [--description-file F|-]   # CCPLUGIN-68; no --agent needed
+speckeeper milestone list [--state open|closed] | close <key> | progress <key>
+speckeeper sprint create --key K --name N --milestone M --start D --end D [--goal-file F|-]
+speckeeper sprint list [--state S[,S...]] [--kind iteration|backlog] [--milestone M] | progress <key>
+speckeeper sprint start <key> [--if-match '"vN"'] | close <key> [--carry-over-to SAME-MILESTONE-SPRINT]
+speckeeper sprint rollover [--dry-run] [--today YYYY-MM-DD]   # the Friday rollover; run --dry-run first
 speckeeper [--agent SLUG] bind <task>                      # bind THIS context to a task claimed elsewhere
 speckeeper [--agent SLUG] reserve <namespace>
 speckeeper [--agent SLUG] task create --title T --body-file F|- [--priority P0-P3] [--epic KEY] [--tag X ...]
@@ -588,8 +594,18 @@ with no task in it (exit 7, `maybe_applied`; on DynamoDB each of these can follo
 and look for the title before re-sending, because a re-send, even with `--idempotency-key`, can create a
 duplicate. It never retries on its own except for that one 422.
 
-The CLI has no milestone or sprint verbs (so no rollover verb), so the Friday rollover is made with an
-authenticated client.
+The `milestone` and `sprint` verbs (CCPLUGIN-68) send no agent field (the token attributes the write) and print only
+keys, states, dates, versions and counts, never names, goals or descriptions. `sprint rollover` follows the planning
+cadence: it finds the current iteration by state, finishes a `closing` close first, closes an overdue `active` sprint
+carrying its unfinished tasks to the earliest planned sprint of the SAME milestone (re-sending a 202 with the first
+`If-Match`, backing off on a 503), starts the next due sprint only after the close is 200, repeats once per missed
+Friday (at most 8), then closes an open milestone with no open sprint and no open work. With open work and no
+same-milestone planned sprint it creates the next `S<n+1>` only when nothing is planned and it fits the milestone's
+`due_date`; a carry-over that would cross milestones is **blocked, exit 8**: nothing is closed, the output names the
+sprint, milestone, open count and the candidate re-plans, and there is no override flag (the user confirms the
+re-plan, after which a normal run works). `sprint close --carry-over-to` likewise refuses `backlog` or another
+milestone's sprint (exit 2). Exit 8 also means a close stuck `closing` or a refused due-date creation: a later run
+resumes it. `--dry-run` sends only GETs.
 The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 
