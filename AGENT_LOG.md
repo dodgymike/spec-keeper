@@ -18661,3 +18661,21 @@ product logic changed. Branch tier stays T3, so all six gates re-confirm the new
   paragraph "A SPEC.md carries task **order**, not task `position` numbers. ..." after the planning-block paragraph.
 - **Not fixed (follow-up candidate).** Epic positions are still renumbered and every epic is counted `epics_updated`
   on each SPEC.md import (epics carry no version, so no 412 results).
+
+**850e6222 fix round 1 (gates on `e874d3c`).** Reviewer, security, documentation and reliability-reviewer approved
+`e874d3c`. Data-reviewer requested changes (P1): a task prepended above the first kept task got `hi - 1, hi - 2, ...`,
+which over a group imported at 1.0, 2.0 is 0 and below; `keys.gsi1_sk` formats positions as `{:020.4f}`, which
+mis-sorts negatives, so DynamoDB claim-next order would differ from Postgres. Its P2-1 (GSI1SK keeps 4 decimal places,
+so close interpolated positions tie) was introduced by the same code. Fixed in `_fill_gaps`: a prepend spreads over
+(0, hi), placed positions are rounded to 4 decimal places, a non-positive placed position or a gap not strictly
+increasing at 4 decimal places is "no room" (group fallback). Test-engineer requested changes: the anchor group check
+(moves between epics or sections) and the k>1 append/prepend branches were unpinned. Added unit tests for moves out
+of an epic, between epics, `''` vs no epic, between sections between kept neighbours, k>1 append/prepend/insert,
+all-new group, non-positive and grid fallbacks, NaN/inf stored positions (reliability P3-1: `math.isfinite` anchor
+guard added); API tests on both backends for moving a task into an epic and between sections (integer positions, so
+DynamoDB `_pyify` ints are exercised), inserting between tied tasks (fallback versions), and claim-next order after a
+prepend (fails on both backends with the old prepend formula). Docs: documentation gate's wording suggestions applied
+to the AGENTS_API.md paragraph (fewest tasks moved, every renumber trigger) and to the import/export docstrings in
+`app/blueprints/ports.py` (OpenAPI). Not taken here, filed as follow-ups: GSI1SK encoding of negative and
+high-precision positions set over the API (pre-existing), epic tie order in the export, keyless tie order, DynamoDB
+epic UpdateItem on unchanged epics, a schema bound on `position`. Tier stays T3; all six gates re-confirm the new head.

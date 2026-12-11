@@ -6909,8 +6909,18 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **Rejected.** (a) Not comparing or writing position at all: a reorder in the markdown would be silently lost.
   (b) Renumbering the whole document when anything moved (the old behaviour, applied only on a change): one moved
   line would bump every task's ETag.
-- **Fallback.** A group with no kept task (a fresh import), or a gap between two kept neighbours on the same position
-  (no room between them), takes the document numbering for that whole group, as before this change.
+- **Placed positions are positive and on the claim index's grid** (data-reviewer on e874d3c). DynamoDB's claim-next
+  walks GSI1, whose sort key formats the position as `{position:020.4f}`: that string mis-sorts negatives and ties
+  values closer than 1e-4, while Postgres orders by the true float. So a task placed above the first kept task goes
+  between 0 and it (not `hi - 1`, which reached 0 and below over a group imported at 1.0, 2.0, ...), every placed
+  position is rounded to 4 decimal places, and a gap whose positions would not stay strictly increasing at 4 decimal
+  places has no room.
+- **Fallback.** A group with no kept task (a fresh import), or a gap with no room (kept neighbours tied or equal to 4
+  decimal places, or a first kept task at or below 0), takes the document numbering for that whole group, as before
+  this change. A stored non-finite position is never kept (it would spread to its neighbours).
+- **Accepted (reliability-reviewer on e874d3c, P3).** Placed positions depend on stored state, so a DynamoDB import
+  re-sent after a partial failure can rewrite a few tasks the first attempt already settled. Order stays right and a
+  third import is a no-op; Postgres imports in one transaction and cannot be partly applied.
 - **Render tiebreak.** The export now orders tasks by `(position, key)`; ties used to follow backend fetch order
   (Postgres heap order, DynamoDB sort-key UUID order). Without a known tiebreak, the import could not tell a reorder
   among tied tasks (every API-created task is tied at 1000.0) from an unchanged document, and the two backends could

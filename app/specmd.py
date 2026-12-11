@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import math
 import re
 import uuid as _uuid_mod
 from collections import deque
@@ -765,9 +766,24 @@ def _increasing_run(seq: list) -> set:
     return out
 
 
+def _grid(v) -> float:
+    """``v`` at the 4 decimal places DynamoDB's claim index keeps
+    (``keys.gsi1_sk`` formats ``{position:020.4f}``)."""
+    return float(f"{v:.4f}")
+
+
 def _fill_gaps(rows: list, kept: set):
-    """Positions for one group's rows (document order), or None when a gap has no
-    room (two kept neighbours on the same position) or there is no kept row."""
+    """Positions for one group's rows (document order), or None when there is no
+    kept row or a gap has no room.
+
+    A placed position is always positive and on the 4-decimal grid of
+    ``keys.gsi1_sk``, and every gap must stay strictly increasing ON that grid
+    (data-reviewer, e874d3c): the claim index orders positions by that
+    zero-padded string, which mis-sorts negatives and ties values closer than
+    1e-4, so anything else would make DynamoDB's claim-next order differ from
+    Postgres's ``ORDER BY position``. So: a gap between neighbours equal on the
+    grid, a gap too narrow for its tasks, or a prepend above a kept task at or
+    below 0 has no room."""
     if not kept:
         return None
     out: list = [None] * len(rows)
@@ -785,15 +801,18 @@ def _fill_gaps(rows: list, kept: set):
         hi = rows[j][1] if j < len(rows) else None  # kept neighbour after
         k = j - i
         for n in range(1, k + 1):
-            if lo is None:
-                out[i + n - 1] = float(hi - (k + 1 - n))
-            elif hi is None:
-                out[i + n - 1] = float(lo + n)
+            if lo is None:      # prepend: spread over (0, hi), never negative
+                v = hi * n / (k + 1)
+            elif hi is None:    # append
+                v = lo + n
             else:
-                out[i + n - 1] = lo + (hi - lo) * n / (k + 1)
+                v = lo + (hi - lo) * n / (k + 1)
+            out[i + n - 1] = _grid(v)
+        if any(v <= 0 for v in out[i:j]):
+            return None
         seq = ([lo] if lo is not None else []) + out[i:j] + ([hi] if hi is not None else [])
-        if any(a >= b for a, b in zip(seq, seq[1:])):
-            return None   # no room between tied (or float-adjacent) neighbours
+        if any(_grid(a) >= _grid(b) for a, b in zip(seq, seq[1:])):
+            return None   # no room: tied or grid-adjacent neighbours
         i = j
     return out
 
@@ -812,10 +831,11 @@ def resolve_import_positions(tasks: dict, stored: dict) -> dict:
     ``(position, key)`` order agrees with the document (one longest such run)
     KEEP their stored position: an unchanged round-trip writes nothing. Every other
     task in the group (reordered, new, or moved in from another section or epic)
-    gets a position strictly between its nearest kept neighbours in document order,
-    so an intentional reorder still applies and rewrites only the tasks that moved.
-    A group with no kept task, or a gap with no room (kept neighbours tied on
-    position), takes the document numbering for the whole group, as before.
+    gets a position strictly between its nearest kept neighbours in document order
+    (above the first kept task: between 0 and it), so an intentional reorder still
+    applies and rewrites only the tasks that moved. A group with no kept task, or
+    a gap with no room (see ``_fill_gaps``), takes the document numbering for the
+    whole group, as before.
 
     ``tasks``: ``{key: ParsedTask}`` (one per key; ``position`` = document order).
     ``stored``: ``{key: (section, epic_key, position)}`` for existing keyed tasks.
@@ -830,6 +850,7 @@ def resolve_import_positions(tasks: dict, stored: dict) -> dict:
         for key in keys:
             st = stored.get(key)
             anchor = (st is not None and st[2] is not None
+                      and math.isfinite(st[2])        # never spread a NaN/inf
                       and (st[0], st[1] or None) == group)
             rows.append((key, st[2] if anchor else None, anchor))
         idx = [i for i, r in enumerate(rows) if r[2]]

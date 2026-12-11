@@ -146,3 +146,175 @@ def test_render_breaks_position_ties_by_key():
     ts = [ParsedTask(key=k, title=k, position=1000.0) for k in ("Z-1", "A-1", "M-1")]
     text = render_spec("T", [], ts)
     assert _order(text, ["A-1", "M-1", "Z-1"]) == ["A-1", "M-1", "Z-1"]
+
+
+# --- fix round 1 (test-engineer on e874d3c): group moves, k>1 gaps, all-new --- #
+
+def _resolve_rows(rows, stored):
+    """rows: (key, section, epic) in document order."""
+    tasks = {k: _pt(k, float(i + 1), section=s, epic=e) for i, (k, s, e) in enumerate(rows)}
+    return {k: t.position for k, t in resolve_import_positions(tasks, stored).items()}
+
+
+def test_resolver_task_moved_out_of_an_epic_is_placed_not_kept():
+    stored = {"A": ("backlog", None, 5.0), "X": ("backlog", "EP", 6.0),
+              "B": ("backlog", None, 7.0)}
+    got = _resolve_rows([("A", "backlog", None), ("B", "backlog", None),
+                         ("X", "backlog", None)], stored)
+    # X's stored 6.0 would fit between A and B; moved out of EP it is placed
+    # after B, where the document puts it.
+    assert (got["A"], got["B"]) == (5.0, 7.0) and got["X"] > 7.0
+
+
+def test_resolver_task_moved_between_epics_is_placed_not_kept():
+    stored = {"A": ("backlog", "E2", 5.0), "X": ("backlog", "E1", 6.0),
+              "B": ("backlog", "E2", 7.0)}
+    got = _resolve_rows([("A", "backlog", "E2"), ("B", "backlog", "E2"),
+                         ("X", "backlog", "E2")], stored)
+    assert (got["A"], got["B"]) == (5.0, 7.0) and got["X"] > 7.0
+
+
+def test_resolver_empty_stored_epic_matches_no_epic():
+    stored = {"A": ("backlog", "", 5.0), "B": ("backlog", None, 7.0)}
+    got = _resolve_rows([("A", "backlog", None), ("B", "backlog", None)], stored)
+    assert got == {"A": 5.0, "B": 7.0}
+
+
+def test_resolver_task_moved_between_sections_sits_between_neighbours():
+    stored = {"A": ("backlog", None, 5.0), "X": ("done", None, 6.0),
+              "B": ("backlog", None, 9.0)}
+    got = _resolve_rows([("A", "backlog", None), ("B", "backlog", None),
+                         ("X", "backlog", None)], stored)
+    assert (got["A"], got["B"]) == (5.0, 9.0) and got["X"] == 10.0
+    got = _resolve_rows([("A", "backlog", None), ("X", "backlog", None),
+                         ("B", "backlog", None)],
+                        {**stored, "X": ("done", None, 1.0)})
+    assert got == {"A": 5.0, "X": 7.0, "B": 9.0}
+
+
+def test_resolver_appends_and_prepends_several():
+    stored = {"A": ("backlog", None, 5.0), "B": ("backlog", None, 7.0)}
+    assert _resolve(["A", "B", "N1", "N2"], stored) == \
+        {"A": 5.0, "B": 7.0, "N1": 8.0, "N2": 9.0}
+    # prepend: spread over (0, first kept), never negative (claim-index order)
+    assert _resolve(["N1", "N2", "A", "B"], stored) == \
+        {"N1": 1.6667, "N2": 3.3333, "A": 5.0, "B": 7.0}
+    # placed positions sit on the 4-decimal grid keys.gsi1_sk keeps
+    assert _resolve(["A", "N1", "N2", "B"], stored) == \
+        {"A": 5.0, "N1": 5.6667, "N2": 6.3333, "B": 7.0}
+
+
+def test_resolver_never_places_a_non_positive_position():
+    stored = {"A": ("backlog", None, 1.0), "B": ("backlog", None, 2.0)}
+    got = _resolve(["N1", "N2", "N3", "A", "B"], stored)
+    assert got == {"N1": 0.25, "N2": 0.5, "N3": 0.75, "A": 1.0, "B": 2.0}
+    # a first kept task at or below 0 leaves no positive room: fallback
+    stored = {"A": ("backlog", None, -3.0), "B": ("backlog", None, 2.0)}
+    assert _resolve(["N1", "A", "B"], stored) == {"N1": 1.0, "A": 2.0, "B": 3.0}
+
+
+def test_resolver_gap_narrower_than_the_claim_index_grid_falls_back():
+    # 1.0 and 1.00004 differ, but both are 1.0000 on gsi1_sk's 4 decimal
+    # places, so a task between them could claim out of order on DynamoDB.
+    stored = {"A": ("backlog", None, 1.0), "B": ("backlog", None, 1.00004)}
+    assert _resolve(["A", "N", "B"], stored) == {"A": 1.0, "N": 2.0, "B": 3.0}
+    stored = {"A": ("backlog", None, 1.0), "B": ("backlog", None, 1.0003)}
+    assert _resolve(["A", "N", "B"], stored) == {"A": 1.0, "N": 1.0002, "B": 1.0003}
+
+
+def test_resolver_all_new_group_takes_document_numbering():
+    assert _resolve(["X", "Y", "Z"], {}) == {"X": 1.0, "Y": 2.0, "Z": 3.0}
+
+
+def _move_line(text, key, line_prefix, after=False):
+    lines = text.splitlines(keepends=True)
+    i = next(i for i, l in enumerate(lines) if f"] {key} · " in l)
+    moved = lines.pop(i)
+    j = next(i for i, l in enumerate(lines) if l.startswith(line_prefix))
+    lines.insert(j + 1 if after else j, moved)
+    return "".join(lines)
+
+
+def test_moving_a_task_into_an_epic_in_markdown(client, project):
+    _seed(client)
+    text = client.get(f"{B}/export").get_data(as_text=True)
+    moved = _move_line(text, "RT-2", "- [ ] EP-2 · ", after=True)   # into EP, last
+    body = client.post(f"{B}/import", data=moved, headers=MD).get_json()
+    assert (body["created"], body["updated"], body["unchanged"]) == (0, 1, 4), body
+    after = _tasks(client)
+    assert after["RT-2"]["epic_key"] == "EP" and after["RT-2"]["version"] == 2
+    for key in ("RT-1", "RT-3", "EP-1", "EP-2"):
+        assert after[key]["version"] == 1, key
+    exported = client.get(f"{B}/export").get_data(as_text=True)
+    assert _order(exported, ["EP-1", "EP-2", "RT-2"]) == ["EP-1", "EP-2", "RT-2"]
+    again = client.post(f"{B}/import", data=exported, headers=MD).get_json()
+    assert (again["updated"], again["unchanged"]) == (0, 5), again
+
+
+def test_moving_a_task_between_sections_in_markdown(client, project):
+    for key, pos in (("SC-1", 10), ("SC-2", 20), ("SC-3", 30)):   # integer positions
+        assert client.post(f"{B}/tasks", json={
+            "key": key, "title": key, "position": pos}).status_code == 201
+    assert client.post(f"{B}/tasks", json={
+        "key": "DN-1", "title": "DN-1", "position": 5, "section": "completed",
+        }).status_code == 201
+    text = client.get(f"{B}/export").get_data(as_text=True)
+    noop = client.post(f"{B}/import", data=text, headers=MD).get_json()
+    assert (noop["updated"], noop["unchanged"]) == (0, 4), noop
+
+    moved = _move_line(text, "DN-1", "- [ ] SC-3 · ")    # completed -> backlog
+    body = client.post(f"{B}/import", data=moved, headers=MD).get_json()
+    assert (body["created"], body["updated"], body["unchanged"]) == (0, 1, 3), body
+    after = _tasks(client)
+    assert after["DN-1"]["section"] == "backlog" and after["DN-1"]["version"] == 2
+    assert 20 < after["DN-1"]["position"] < 30
+    assert [after[k]["version"] for k in ("SC-1", "SC-2", "SC-3")] == [1, 1, 1]
+    exported = client.get(f"{B}/export").get_data(as_text=True)
+    assert _order(exported, ["SC-1", "SC-2", "DN-1", "SC-3"]) == \
+        ["SC-1", "SC-2", "DN-1", "SC-3"]
+    again = client.post(f"{B}/import", data=exported, headers=MD).get_json()
+    assert (again["updated"], again["unchanged"]) == (0, 4), again
+
+
+def test_insert_between_tied_tasks_renumbers_that_group(client, project):
+    _seed(client)
+    text = client.get(f"{B}/export").get_data(as_text=True)
+    lines = text.splitlines(keepends=True)
+    i = next(i for i, l in enumerate(lines) if "] RT-2 · " in l)
+    lines.insert(i, "- [ ] RT-9 · Inserted\n")
+    body = client.post(f"{B}/import", data="".join(lines), headers=MD).get_json()
+    assert (body["created"], body["updated"], body["unchanged"]) == (1, 3, 2), body
+    after = _tasks(client)
+    assert [after[k]["version"] for k in ("RT-1", "RT-2", "RT-3")] == [2, 2, 2]
+    assert [after[k]["version"] for k in ("EP-1", "EP-2")] == [1, 1]
+    exported = client.get(f"{B}/export").get_data(as_text=True)
+    keys = ["RT-1", "RT-9", "RT-2", "RT-3"]
+    assert _order(exported, keys) == keys
+    again = client.post(f"{B}/import", data=exported, headers=MD).get_json()
+    assert (again["updated"], again["unchanged"]) == (0, 6), again
+
+
+def test_prepended_tasks_claim_in_document_order(client, project):
+    """data-reviewer (e874d3c): tasks prepended above a group imported at 1.0,
+    2.0 get positive positions, so claim-next (DynamoDB: the zero-padded GSI1 sort
+    key) hands them out in document order, the same as Postgres."""
+    doc = "## Backlog\n\n- [ ] CL-A · A\n- [ ] CL-B · B\n"
+    assert client.post(f"{B}/import", data=doc, headers=MD).status_code == 200
+    doc = ("## Backlog\n\n- [ ] CL-1 · 1\n- [ ] CL-2 · 2\n- [ ] CL-3 · 3\n"
+           "- [ ] CL-A · A\n- [ ] CL-B · B\n")
+    body = client.post(f"{B}/import", data=doc, headers=MD).get_json()
+    assert (body["created"], body["updated"], body["unchanged"]) == (3, 0, 2), body
+    assert all(t["position"] > 0 for t in _tasks(client).values())
+    got = []
+    for _ in range(5):
+        r = client.post(f"{B}/tasks/claim-next", json={"agent": "claimer"})
+        assert r.status_code == 200, r.get_data(as_text=True)
+        got.append(r.get_json()["key"])
+    assert got == ["CL-1", "CL-2", "CL-3", "CL-A", "CL-B"]
+
+
+def test_resolver_non_finite_stored_position_is_placed_not_kept():
+    for bad in (float("nan"), float("inf")):
+        stored = {"A": ("backlog", None, 1.0), "B": ("backlog", None, bad)}
+        got = _resolve(["A", "B", "N"], stored)
+        assert got == {"A": 1.0, "B": 2.0, "N": 3.0}, bad
