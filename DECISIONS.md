@@ -6904,3 +6904,16 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
   that.
 - **Not conditioned per chunk.** A mid-request retarget equals one landing just after the close, which is the
   sanctioned re-plan path.
+
+## 2026-12-11 — a7044f66: spec-keeper may send `confirm_cross_milestone`, only on the user's confirmation of that carry-over
+
+- **The user's decision**, given in the orchestrating session and relayed by the coordinator:
+  "Allow on your confirmation (Recommended)".
+- **Why.** It keeps a confirmed cross-milestone carry-over available, like the S1 to S2 carry-over the user confirmed
+  on 2026-12-04.
+- **When spec-keeper sends the flag.** Only when the user has confirmed that specific carry-over, naming the source
+  sprint, the target sprint, and the fate of the milestone it empties. The confirmation must be quoted in a task note,
+  as the planning-cadence rule requires.
+- **Limits.** Never for `backlog`. The flag is re-sent on every 202 resume of that close.
+- **Without that confirmation** the rollover is reported blocked.
+- **Supersedes** the round-1 wording "never send `confirm_cross_milestone`" in `.claude/agents/spec-keeper.md`.

@@ -18691,3 +18691,23 @@ confirmation to the target milestone. The branch stays T3, so all seven gates re
   `tests/test_sprint_enforce.py` now has 74 passing tests on both backends.
 - **Re-checks.** Because this is a commit after the gates, every gate re-confirms the new head, and both halves of the
   suite are re-run on it.
+
+**Round 4 (user decision on the agent rule).** The user chose "Allow on your confirmation (Recommended)", relayed by
+the coordinator.
+- **`.claude/agents/spec-keeper.md`, the existing 409 `carry_over_cross_milestone` sub-bullet.** It no longer says
+  "never send". It now says:
+  - spec-keeper sends `confirm_cross_milestone: true` only when the user has confirmed that specific carry-over in
+    the orchestrating session, naming the source sprint, the target and the fate of the emptied milestone;
+  - the confirmation is quoted in a task note;
+  - never for `backlog`;
+  - the flag is re-sent on every 202 resume;
+  - otherwise the rollover is reported blocked.
+- **The cross-milestone branch.** It now lists that confirmed carry-over beside retarget and slip.
+- **Corrections.** This supersedes the earlier entries above that say the agent never sends the confirmation.
+- **CLAUDE.md "Planning cadence" is not edited, because it is not union-merged.** It still names only "retarget the
+  planned sprint or slip the due date" as the re-plan. It is flagged for the coordinator.
+- **Recorded in `DECISIONS.md`.**
+- **Rebase.** `main` had moved (e2d97384, CCPLUGIN-69, merged at 22b14a8, which also touches both storage adapters).
+  The pre-flight refused the commit, so the branch was rebased onto `main` cleanly, with no conflicts.
+- **Tests.** Because of the rebase, the full suite re-runs on the new head after the gates, even though this
+  round's own diff is docs and agent text. All seven gates re-confirm the new head.

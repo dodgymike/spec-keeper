@@ -101,8 +101,11 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
       with the same `carry_over_to`) means report it stuck or blocked; a `close_in_progress` naming a different
       target than last time means another instance retargeted: re-read and stop, and the next dispatch resumes it.
     - A 409 `carry_over_cross_milestone` means the target is the backlog or in another milestone: treat it as the
-      cross-milestone branch below. Never send `confirm_cross_milestone`: a confirmed re-plan makes the
-      target same-milestone, so a rollover never needs it.
+      cross-milestone branch below. Send `confirm_cross_milestone: true` only when the user, in the orchestrating
+      session, has confirmed that specific carry-over (naming the source sprint, the target sprint, and the fate of
+      the milestone it empties) under the cross-milestone rule below, with the confirmation quoted in a task note;
+      never for `backlog`. Re-send the flag on every 202 resume of that confirmed close. Otherwise report the
+      rollover blocked.
   - If the recorded `carry_over_to` is null, re-send the close with no body (omit the field; a JSON `null` is a
     422): 200 means done; a 422 `carry_over_target_required` (with `state: closing`) means unfinished work needs
     a target. With exactly one same-milestone planned sprint the server defaults to it, so this 422 means zero or
@@ -117,7 +120,9 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
     past it; report.
   - If carry-over would cross milestones (the target is another milestone's sprint or `backlog`), do not just move
     the tasks: that would also let the source milestone close as done. Propose the re-plan (retarget the planned
-    sprint, or slip the `due_date`) and apply it only once the user confirms it. The proposal must say what a
+    sprint, or slip the `due_date`; the user may instead confirm carrying the work into the other milestone's
+    sprint as it stands, which is the close with `confirm_cross_milestone` above) and apply it only once the user
+    confirms it. The proposal must say what a
     retarget takes from the other milestone: a retarget moves the tasks placed in that sprint out of its old
     milestone, and may leave that milestone with no sprint. The proposal must also name what happens to a
     milestone the retarget would empty: close it now, or keep it open (a slip of its date alone leaves it with
