@@ -18592,3 +18592,29 @@ cross-milestone options.
 - **One code line** (reliability P3). The closing branch of a real rollover no longer passes the discovery read's
   `carry_over_to`. Only the target the server recorded, read fresh, is used.
 - **Branch tier.** Stays T3, so all six gates re-confirm the new head.
+
+## 2026-12-11 — feature-runner — e2d97384 (CCPLUGIN-69): milestones and the current sprint in the SPEC.md export (branch `agent/e2d97384-export-planning`)
+
+- **Task.** The markdown export (`GET /projects/{slug}/export`, the SPEC.md mirror) omitted milestones and sprints.
+  It now renders a read-only `## Milestones` / `## Current sprint` block between the checkbox legend and the task
+  sections (`app/specmd.py` `_render_planning`; `render_spec` gains keyword-only `milestones`/`sprints`). Both
+  adapters' `render_spec_text` pass `self.list_milestones(slug)` / `self.list_sprints(slug)`, identically, so the
+  output is byte-identical on Postgres and DynamoDB. A project with no milestones and no iteration sprint exports
+  exactly what it did before.
+- **Re-import safety.** Every block line starts with a fixed `- Milestone ` / `- Sprint ` / `- No ` prefix (never a
+  checkbox, never indented, never `###`) and every stored value goes through `_flatten`, so `parse_spec` ignores the
+  block: a SPEC.md import of the new export creates, changes and places no milestone or sprint, and `/export/diff`
+  never reports it. Per-task sprint tags (the task's other option) were rejected: they would change every task line.
+- **Interaction with e7691ed2** (keyless tasks rendered as key `None`): none functionally. The block renders no task
+  line and never renders a `None`; both tasks edit the renderer in `app/specmd.py` (different functions).
+- **Tests.** New `tests/test_export_planning.py` (6 tests x 2 backends + 1 unit): exact block text, no block without
+  planning, no active sprint, re-import into the same and a fresh project is inert, export/diff clean, injection via
+  titles/names/goals with line breaks, checkbox and heading text.
+- **Measured tier.** T3 (`app/storage/**` in the diff; the storage edit is two read-only list calls). Gates: reviewer,
+  security, test-engineer, documentation, data-reviewer, reliability-reviewer.
+- **Docs.** Consumer surface: `AGENTS_API.md`, existing section "Migrate a SPEC.md in and out (round-trip)": added the
+  paragraph "The export also carries a read-only planning block between the checkbox legend and the task sections ..."
+  right after the export recipe, and the parser-grammar bullet "`## Milestones` / `## Current sprint` and their
+  `- Milestone …` / `- Sprint …` lines are export-only ...".
+- **Found, not fixed.** A freshly created task's first SPEC.md round-trip reports it `updated` (version 1 to 2);
+  reproduced with this change stashed, so it predates it. Filed as a follow-up.

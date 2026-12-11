@@ -5157,7 +5157,9 @@ class PostgresBackend:
             sa.select(Task).where(Task.project_id == project.id)
         ).scalars().all()
         render_tasks = [_RenderTask(t, epic_key_by_id.get(t.epic_id)) for t in tasks]
-        return render_spec(project.name or project.slug, epics, render_tasks)
+        return render_spec(project.name or project.slug, epics, render_tasks,
+                           milestones=self.list_milestones(slug),
+                           sprints=self.list_sprints(slug))
 
     # ----- agent runs (TELEM-2) ------------------------------------------- #
     def agent_run_scope(self, slug: str):

@@ -6883,3 +6883,13 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **A keyed create from a verified identity with no `sub` is 401** (security): never silently the shared "" scope.
   No verified identity at all (auth off, shared `API_KEYS`) is still one scope; keyless creates are unchanged.
 - A replay never carries advisories and skips the Jira auto-sync (the original did it).
+
+## 2026-12-11 — e2d97384 (CCPLUGIN-69): the SPEC.md export's planning block is a read-only mirror
+
+- The markdown export renders `## Milestones` and `## Current sprint` as a header block, not per-task sprint tags
+  (which would change every task line). The SPEC.md import and `/export/diff` ignore the block by construction (fixed
+  non-checkbox line prefixes, flattened values); milestones and sprints move between projects only through the JSON
+  document. So editing the block in a local SPEC.md does nothing, and re-importing the mirror never creates a sprint
+  or milestone.
+- Current sprint = the iteration sprint in `active` or `closing`; the auto `backlog` sprint never counts. Planned and
+  closed sprints are not listed (the JSON export and `GET .../sprints` have them).
