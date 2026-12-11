@@ -4,6 +4,8 @@ Runs on both backends via the shared ``app`` fixture."""
 from __future__ import annotations
 
 from datetime import date
+
+import pytest
 from types import SimpleNamespace as NS
 
 from app.specmd import parse_spec, render_spec
@@ -157,21 +159,89 @@ def _dto(**kw):
     return NS(**base)
 
 
-def test_render_parse_unit_injection():
-    evil = "[x] FOO-1 · evil\n- [ ] X-2 · injected\n## Completed\n### EPIC Q — z"
-    ms = [_dto(key="M1", title=evil, due_date=date(2027, 1, 2))]
-    ss = [_dto(key="S1", name=evil, goal=evil, state="closing", milestone_key="M1",
+_SEPS = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+_PREFIXES = ("## ", "- Milestone ", "- Sprint ", "- No ")
+
+
+def _tasks():
+    return [NS(key="T-1", title="real", description=None, status="todo", priority=None,
+               component=None, proof_cmd=None, section="backlog", position=1.0,
+               epic_key=None, tag_keys=[])]
+
+
+@pytest.mark.parametrize("sep", _SEPS, ids=[repr(x) for x in _SEPS])
+def test_render_parse_unit_injection(sep):
+    evil = f"x{sep}- [ ] X-2 · injected{sep}## Completed"
+    ms = [_dto(key=evil, title=evil, state=evil, due_date=date(2027, 1, 2))]
+    ss = [_dto(key=evil, name=evil, goal=evil, state=evil, milestone_key=evil,
                start_date=date(2027, 1, 4), end_date=date(2027, 1, 15)),
+          _dto(key=evil, name=evil, goal=evil, state="active", milestone_key=evil,
+               start_date=date(2027, 1, 4), end_date=date(2027, 1, 15)),
+          _dto(key=evil, name=evil, goal=evil, state="closing", milestone_key=evil),
           _dto(key="backlog", name="Backlog", state="active", kind="backlog")]
-    tasks = [NS(key="T-1", title="real", description=None, status="todo", priority=None,
-                component=None, proof_cmd=None, section="backlog", position=1.0,
-                epic_key=None, tag_keys=[])]
-    text = render_spec("P", [], tasks, milestones=ms, sprints=ss)
+    text = render_spec("P", [], _tasks(), milestones=ms, sprints=ss)
     spec = parse_spec(text)
     assert [t.key for t in spec.tasks] == ["T-1"]
-    assert spec.warnings_total == 0
+    assert spec.warnings_total == 0 and not spec.epics
     assert "Sprint backlog" not in text
-    # default args: byte-identical to the old output
-    assert render_spec("P", [], tasks) == render_spec("P", [], tasks, milestones=None,
-                                                      sprints=None)
-    assert "## Milestones" not in render_spec("P", [], tasks)
+    assert "- Sprint " in text
+    for ln in _planning_lines(text):
+        assert ln == "" or ln.startswith(_PREFIXES), repr(ln)
+
+
+def test_render_state_filter_and_closing():
+    ss = [_dto(key="S1", name="One", state="planned", milestone_key="M1"),
+          _dto(key="S2", name="Two", state="closing", milestone_key="M1",
+               start_date=date(2027, 1, 4), end_date=date(2027, 1, 15)),
+          _dto(key="S3", name="Three", state="closed"),
+          _dto(key="backlog", name="Backlog", state="active", kind="backlog")]
+    lines = _planning_lines(render_spec("P", [], _tasks(), milestones=[], sprints=ss))
+    assert lines == ["## Current sprint", "",
+                     "- Sprint S2 · Two — closing, milestone M1, 2027-01-04 to 2027-01-15", ""]
+
+
+def test_render_sprint_order_by_key():
+    ss = [_dto(key="S9", name="Nine", state="active"), _dto(key="S2", name="Two", state="closing")]
+    lines = _planning_lines(render_spec("P", [], _tasks(), milestones=[], sprints=ss))
+    assert [ln.split(" · ")[0] for ln in lines if ln.startswith("- Sprint")] == [
+        "- Sprint S2", "- Sprint S9"]
+
+
+def test_render_milestone_order_unit():
+    ms = [_dto(key="B", title="b", due_date=date(2027, 1, 1)),
+          _dto(key="A", title="a", due_date=date(2027, 1, 1)),
+          _dto(key="C", title="c", due_date=date(2026, 6, 1)),
+          _dto(key="0", title="n")]
+    lines = _planning_lines(render_spec("P", [], _tasks(), milestones=ms, sprints=[]))
+    assert [ln.split(" · ")[0] for ln in lines if ln.startswith("- Milestone")] == [
+        "- Milestone C", "- Milestone A", "- Milestone B", "- Milestone 0"]
+
+
+def test_milestone_order_endpoint(app, client, project):
+    _call(app, "create_milestone", SLUG, {"key": "A", "title": "NoDue"})
+    _call(app, "create_milestone", SLUG, {"key": "Z", "title": "Early", "due_date": "2026-01-01"})
+    _call(app, "create_milestone", SLUG, {"key": "M", "title": "Later", "due_date": "2027-01-01"})
+    lines = _planning_lines(_export(client))
+    assert [ln.split(" · ")[0] for ln in lines if ln.startswith("- Milestone")] == [
+        "- Milestone Z", "- Milestone M", "- Milestone A"]
+
+
+_LEGEND = "> Checkbox legend: `[ ]` todo · `[~]` in progress · `[x]` done · `[-]` superseded/cancelled."
+
+
+def test_backlog_only_renders_planning_free_literal():
+    backlog = _dto(key="backlog", name="Backlog", state="active", kind="backlog")
+    expected = f"# P\n\n{_LEGEND}\n\n## Backlog\n\n- [ ] T-1 · real\n"
+    plain = render_spec("P", [], _tasks())
+    assert plain == expected
+    assert render_spec("P", [], _tasks(), milestones=[], sprints=[backlog]) == expected
+
+
+def test_backlog_sprint_only_endpoint(app, client, project):
+    _call(app, "ensure_backlog_sprint", SLUG)
+    client.post(f"{API}/tasks", json={"key": "T-1", "title": "real"})
+    text = _export(client)
+    assert "## Milestones" not in text and "## Current sprint" not in text
+    lines = text.splitlines()
+    i = lines.index(_LEGEND)
+    assert lines[i + 1] == "" and lines[i + 2].startswith("## ")

@@ -18618,3 +18618,14 @@ cross-milestone options.
   `- Milestone …` / `- Sprint …` lines are export-only ...".
 - **Found, not fixed.** A freshly created task's first SPEC.md round-trip reports it `updated` (version 1 to 2);
   reproduced with this change stashed, so it predates it. Filed as a follow-up.
+
+**Fix round 1 (gates on `b732d15`).** Reviewer, security, data-reviewer and reliability-reviewer approved `b732d15`.
+Documentation requested a change: the `ExportSpec.get` docstring (OpenAPI) still said the markdown export was
+unchanged. It now describes the planning block, and the AGENTS_API.md paragraph says planned and closed sprints are
+not listed. Test-engineer requested changes for surviving mutants; the reviewer's P2s overlapped. Tests were added:
+a closing sprint is shown (unit only, because `closing` is reached only by a partial chunk-limited close), milestone
+order by due date where it differs from key order (both backends), key tie-breaks for milestones and sprints, a
+literal planning-free render with a backlog sprint only (replacing a tautological assertion), and an injection test
+parametrized over every `str.splitlines()` separator in every rendered field. 8 of 9 targeted mutants are killed; the
+survivor (dropping `_flatten` on the sprint state) is equivalent, since only `active`/`closing` reach the line. No
+product logic changed. Branch tier stays T3, so all six gates re-confirm the new head.

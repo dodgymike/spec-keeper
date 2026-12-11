@@ -2555,7 +2555,7 @@ The export also carries a read-only planning block between the checkbox legend a
 milestone, sorted by due date (none last) then key: `- Milestone <key> · <title> — <state>[, due YYYY-MM-DD]`;
 it is omitted when the project has no milestones. `## Current sprint` appears once the project has any
 iteration sprint (the auto `backlog` sprint never counts): `- Sprint <key> · <name> — <active|closing>[, milestone <key>][, <start> to <end>][, goal: <goal>]`,
-or `- No sprint is active.`. Stored line breaks are flattened to spaces. The block is a mirror only: import and
+or `- No sprint is active.`. Planned and closed sprints are not listed. Stored line breaks are flattened to spaces. The block is a mirror only: import and
 `/export/diff` ignore it, so sprints and milestones travel only in the JSON document (`?format=json`), and
 editing the block in a local `SPEC.md` does nothing.
 

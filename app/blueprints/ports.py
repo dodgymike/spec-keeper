@@ -218,7 +218,9 @@ class ExportSpec(MethodView):
         """Export the project's backlog.
 
         Default (``text/markdown``): the human-readable SPEC.md mirror (keyed
-        tasks only) — behaviour unchanged. Request the full-fidelity JSON
+        tasks only), plus a read-only "## Milestones" / "## Current sprint"
+        planning block that import and /export/diff ignore (see AGENTS_API.md,
+        "Migrate a SPEC.md in and out"). Request the full-fidelity JSON
         migration document (PORT-8) — EVERY task, keyed AND keyless, on its stable
         ``public_id`` — with ``?format=json`` or ``Accept: application/json``."""
         require_project_perm(slug, "read")
