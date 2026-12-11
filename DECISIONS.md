@@ -6917,3 +6917,18 @@ The user decided (2026-11-29): "add a new rule that every 3rd sprint includes a 
 - **Limits.** Never for `backlog`. The flag is re-sent on every 202 resume of that close.
 - **Without that confirmation** the rollover is reported blocked.
 - **Supersedes** the round-1 wording "never send `confirm_cross_milestone`" in `.claude/agents/spec-keeper.md`.
+
+## 2026-12-11 — a7044f66: a confirmed cross-milestone close is confirmed per dispatch; CLAUDE.md lists it
+
+The user approved this on 2026-12-11, choosing "Yes, edit CLAUDE.md (Recommended)", relayed by the coordinator.
+
+- **CLAUDE.md "Planning cadence".** The re-plan list now reads "(retarget the planned sprint, slip the due date,
+  or, on the user's confirmation of that specific carry-over and never into backlog, close with
+  confirm_cross_milestone)".
+- **One dispatch only.** Only the dispatch that received the confirmation re-sends `confirm_cross_milestone` on 202
+  resumes. A later dispatch re-sends it only if the orchestrating session relays the user's confirmation of the same
+  close again. The task note is the audit record, never the confirmation; without a re-relayed confirmation the
+  close is reported stuck `closing`.
+- **The note.** It is written before the close; if that write fails, the close is not sent.
+- **Before each re-send.** spec-keeper checks that the target is still in the milestone the user confirmed. If it is
+  not, spec-keeper stops and re-proposes.

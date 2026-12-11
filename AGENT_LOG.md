@@ -18715,3 +18715,30 @@ the coordinator.
   `backlog` without the confirmation, and that file did not exist when this branch was tested. Its setup now sends
   `confirm_cross_milestone=True`. Result: `tests/test_export_planning.py` plus `tests/test_sprint_close_api.py` on both
   backends gave 136 passed, 10 skipped.
+
+**Round 5 (gates on `4cad74e`; CLAUDE.md approved by the user).** On `4cad74e`, five gates approved and two
+requested changes. The user approved the CLAUDE.md edit ("Yes, edit CLAUDE.md (Recommended)"), relayed by the
+coordinator.
+
+What the gates asked for:
+- **reviewer:** CLAUDE.md "Planning cadence" listed only retarget or slip, so it forbade the confirmed carry-over.
+- **reliability-reviewer (P2):** a later dispatch could have read the task note as permission to re-send the flag.
+
+What changed:
+- **`CLAUDE.md`, the existing "Every Friday" rollover line of "Planning cadence".** The re-plan parenthetical now
+  reads "(retarget the planned sprint, slip the due date, or, on the user's confirmation of that specific carry-over
+  and never into backlog, close with confirm_cross_milestone)". Nothing else in CLAUDE.md changed.
+- **`.claude/agents/spec-keeper.md`, the 409 `carry_over_cross_milestone` sub-bullet:**
+  - the flag is re-sent only within the dispatch that received the confirmation;
+  - a later dispatch needs the confirmation relayed again;
+  - the note is the audit record only;
+  - otherwise the close is reported stuck `closing`.
+- **The P3s, all small:**
+  - the note is written before the close, and a failed note write means no close;
+  - before each re-send, GET the target and stop if its milestone changed;
+  - the null-target resume path now mentions the flag;
+  - a pointer was added at the stuck-close resume line.
+- `DECISIONS.md` has an entry.
+
+Tests: docs and agent text only. The full suite runs on this head after the gates, because round 4's rebase has
+not been suite-tested yet.

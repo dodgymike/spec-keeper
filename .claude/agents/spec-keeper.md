@@ -92,7 +92,8 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
     still `active`: that would hide a concurrent change. Resume from the sprint's recorded `carry_over_to` (GET the sprint; a fresh
     session cannot know it otherwise). Stop and report the sprint stuck `closing` if two consecutive 202s show
     `carried: 0` and the sprint's unfinished task count did not fall. On a 503 or a timeout back off (honour `Retry-After` if sent) and make at most 3 attempts, then
-    report it stuck `closing`; the next dispatch's missed-Friday check resumes it. Nothing can join a `closing`
+    report it stuck `closing`; the next dispatch's missed-Friday check resumes it (a confirmed cross-milestone close
+    needs the user's confirmation relayed again: see the 409 `carry_over_cross_milestone` bullet). Nothing can join a `closing`
     sprint, so while a close is stuck place new tasks in an active or planned sprint.
     - A 409 `close_in_progress` (a different target than recorded): re-send once with the recorded `carry_over_to`
       it returns. A 409 `sprint_not_open` on a resume (recorded target closed or cancelled): re-send once naming
@@ -103,15 +104,19 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
     - A 409 `carry_over_cross_milestone` means the target is the backlog or in another milestone: treat it as the
       cross-milestone branch below. Send `confirm_cross_milestone: true` only when the user, in the orchestrating
       session, has confirmed that specific carry-over (naming the source sprint, the target sprint, and the fate of
-      the milestone it empties) under the cross-milestone rule below, with the confirmation quoted in a task note;
-      never for `backlog`. Re-send the flag on every 202 resume of that confirmed close. Otherwise report the
-      rollover blocked.
+      the milestone it empties) under the cross-milestone rule below, with the confirmation quoted in a task note
+      written before the close (if that note write fails, do not close); never for `backlog`. Re-send the flag on
+      every 202 resume of that confirmed close, within the dispatch that received the confirmation only, and
+      before each re-send GET the target and stop and re-propose if its milestone is no longer the one confirmed.
+      A later dispatch that finds that close still `closing` re-sends the flag only if the orchestrating session
+      relays the user's confirmation of this same close again; the task note is the audit record, never the
+      confirmation. Otherwise report it stuck `closing` (or, on a fresh close, the rollover blocked).
   - If the recorded `carry_over_to` is null, re-send the close with no body (omit the field; a JSON `null` is a
     422): 200 means done; a 422 `carry_over_target_required` (with `state: closing`) means unfinished work needs
     a target. With exactly one same-milestone planned sprint the server defaults to it, so this 422 means zero or
     two or more: with two or more, re-send naming the one that starts next (earliest `start_date`); with none it
     is cross-milestone: apply a re-plan only under the user-confirmed cross-milestone rule below, then re-send
-    naming the agreed target; otherwise report it blocked as stuck `closing` (it cannot be left active, and
+    naming the agreed target (with `confirm_cross_milestone` if the user confirmed carrying it there); otherwise report it blocked as stuck `closing` (it cannot be left active, and
     nothing can join it). Never `backlog`. A 202 means the server recorded a default target (the single
     same-milestone planned sprint): continue as above.
   - A 409 `sprint_not_active` whose GET shows `closed` means the close already finished. Never start the next
