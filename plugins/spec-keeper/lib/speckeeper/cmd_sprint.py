@@ -9,13 +9,14 @@
 
 * No agent slug: the server attributes the write to the token (an unknown body field is a 422).
 * ``start`` without ``--if-match`` reads the sprint and sends its own ``"v<version>"``. A 503 or a lost answer is
-  retried with the SAME If-Match, at most 3 attempts; a 412 after such a retry is settled by reading the sprint
-  (``active`` ⇒ success, ``"already_started": true``), anything else is exit 4.
+  retried with the SAME If-Match, at most 3 attempts; any 412 (or 409 ``sprint_not_planned``) is settled by reading
+  the sprint (``active`` ⇒ success, ``"already_started": true``), anything else is exit 4.
 * ``close`` shares the engine of the rollover (planning.close_sprint): 202 is re-sent until 200, 503s back off, a
   stuck close is exit 8. It REFUSES (exit 2, nothing sent) a target outside the sprint's own milestone, ``backlog``
   included: a cross-milestone carry-over also lets the source milestone close as done, and happens only after the
   user confirms a re-plan, which always leaves a same-milestone target. Without ``--carry-over-to`` the field is
-  omitted and the server defaults to the one same-milestone planned sprint.
+  omitted and the server defaults to the one same-milestone planned sprint. A ``closing`` sprint is read fresh first: a recorded target that crosses
+  milestones (or a null milestone) is exit 8 (``cross_milestone`` / ``unknown_milestone``) before any POST.
 * Exit codes: the CLI's (0, 1, 2, 4 conflict, 5, 6, 7) and 8 = blocked or stuck: a human or a later run is needed.
 """
 from __future__ import annotations

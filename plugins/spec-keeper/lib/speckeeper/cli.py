@@ -32,7 +32,8 @@
 * Output: one JSON object on stdout, plus, for task-scoped verbs, a final machine line
   ``speckeeper-event: <nonce>`` on stdout AND stderr for the binder (CCPLUGIN-8; stderr survives a stdout
   redirect, DECISIONS CCPLUGIN-2 row 5). Exit codes: 0 ok, 3 nothing to claim (204), 4 conflict (409/412),
-  5 WAF block, 6 unavailable (503), 1 any other error, 2 usage.
+  5 WAF block, 6 unavailable (503), 7 check before re-running (maybe_applied), 8 blocked or stuck
+  (milestone/sprint verbs; planning.BLOCKED), 1 any other error, 2 usage.
 """
 from __future__ import annotations
 

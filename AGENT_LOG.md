@@ -18516,3 +18516,27 @@ production server is never called.
 
 **Follow-ups.** The rollover does not check the maintenance-sprint share (every 3rd sprint) at the start of a sprint. The
 plugin version is not bumped.
+
+**Fix round 1 (gates on `ec0f8a2`).** Security and data-reviewer approved. Reviewer, reliability-reviewer,
+documentation and test-engineer requested changes.
+- **P1 (reviewer and reliability-reviewer, reproduced).** Resuming a sprint already `closing` re-sent its recorded
+  `carry_over_to` with no cross-milestone check. When that target was `backlog` or another milestone's sprint, the
+  resume carried work across milestones, and the sweep could then close the source milestone as done. Now a closing
+  sprint is read fresh, and a recorded target that crosses milestones is blocked before any POST (exit 8,
+  `cross_milestone`, `needs_user_confirmation`). The block applies to `sprint rollover`, its dry run, and `sprint close`
+  with no flag. Security had rated the same path an optional P2; the stricter fix satisfies both views.
+- **Also fixed.**
+  - A missing milestone no longer compares equal to another missing one (`unknown_milestone`).
+  - A closed milestone is reported as `milestone_closed`.
+  - A failure after completed steps prints ONE rollover object with `interrupted` and `error`, for any exception, not
+    only `ApiError`.
+  - A second 409 on a sprint still `closing` is reported stuck (exit 8).
+  - A start that answers 412 or 409 `sprint_not_planned` is settled by reading the sprint back; `active` means
+    `already_started`.
+  - The duplicate-create check compares every field that was sent.
+  - A close resolved by a read reports the target the server recorded (`resolved_by_read`).
+  - Exit 8 is now in the README "Exit codes" list and in the `cli.py` docstring.
+- **Tests.** Mutation-driven tests were added for the sweep, the boundaries, the bounds, auto-create duplicates, the
+  close and start branches, and the Retry-After cap. Two existing assertions were changed on purpose to match the new
+  behaviour (stuck when `closing`; one output object). Four fake scripts gained a GET route for the resume cross-check.
+- **Measured tier.** T3.

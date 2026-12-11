@@ -599,13 +599,15 @@ keys, states, dates, versions and counts, never names, goals or descriptions. `s
 cadence: it finds the current iteration by state, finishes a `closing` close first, closes an overdue `active` sprint
 carrying its unfinished tasks to the earliest planned sprint of the SAME milestone (re-sending a 202 with the first
 `If-Match`, backing off on a 503), starts the next due sprint only after the close is 200, repeats once per missed
-Friday (at most 8), then closes an open milestone with no open sprint and no open work. With open work and no
+Friday (at most 8), then closes an open milestone that has no planned, active or closing sprint and whose work is all finished (some work, none open). With open work and no
 same-milestone planned sprint it creates the next `S<n+1>` only when nothing is planned and it fits the milestone's
 `due_date`; a carry-over that would cross milestones is **blocked, exit 8**: nothing is closed, the output names the
 sprint, milestone, open count and the candidate re-plans, and there is no override flag (the user confirms the
 re-plan, after which a normal run works). `sprint close --carry-over-to` likewise refuses `backlog` or another
 milestone's sprint (exit 2). Exit 8 also means a close stuck `closing` or a refused due-date creation: a later run
-resumes it. `--dry-run` sends only GETs.
+resumes it, except that a `closing` sprint whose recorded target crosses milestones (or whose milestone is unknown) stays `closing`
+and is blocked. A failure after some steps finished prints one `rollover` object with `interrupted` and `error`. `--dry-run` sends only GETs.
+
 The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 
@@ -682,7 +684,7 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   (`code: "maybe_applied"`), or it was applied but its intent could not be written (`intent_error`). Re-send
   `claim-next` or `reserve` only with the `--idempotency-key` they printed, and re-read the task before re-running
   anything else. A re-run `complete` that already landed with the same `--commit` (409 `already_complete`, or 412
-  when it carried `--if-match`) is exit 0 with `replayed: true`.
+  when it carried `--if-match`) is exit 0 with `replayed: true`. **8 blocked or stuck** (`milestone`/`sprint` verbs, CCPLUGIN-68): `sprint rollover` or `sprint close` needs a human or a later run — a carry-over would cross milestones, a close is stuck `closing`, or the next sprint would end after the milestone's `due_date`. Nothing was closed across milestones; read the `blocked` object in the output, and a later run resumes a stuck close.
 - **`enrol` (CCPLUGIN-59, `enrol.py`)** redeems an agent enrollment token (AGENTS_API.md → "Agent self-enrollment")
   and writes the default credentials file, so a new agent needs no hand-copied secrets. Put the enrollment URL (or
   the bare token) in a file, or pipe it to `-`, and run `speckeeper enrol <file>`; **prefer that to a URL argument,

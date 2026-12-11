@@ -209,27 +209,26 @@ def _backoff(e, n: int) -> float:
 # ------------------------------------------------------------------------------------------- start
 def start_sprint(c, key: str, if_match: str | None = None):
     """``(sprint view, already_started)``. Without ``if_match`` the sprint is read first and started with its own
-    ``"v<version>"``. On a 503 or a lost answer the SAME If-Match is re-sent (at most 3 attempts); a 412 after such a
-    retry is settled by reading the sprint: ``active`` means the start landed."""
+    ``"v<version>"``. On a 503 or a lost answer the SAME If-Match is re-sent (at most 3 attempts); any 412 (or a 409
+    ``sprint_not_planned``) is settled by reading the sprint: ``active`` means the start landed, anything else is a
+    conflict. A 409 ``sprint_active_exists`` stays a conflict."""
     from speckeeper import api
     if if_match is None:
         v = get_sprint(c, key)
         if v["version"] is None:
             raise TypeError("the sprint has no version")
         if_match = '"v%d"' % v["version"]
-    retried = False
     for attempt in range(1, 4):
         try:
             _, d, _ = c.request("POST", f"/sprints/{q(key)}/start", headers={"If-Match": if_match})
             return sprint_view(d) if isinstance(d, dict) else get_sprint(c, key), False
         except api.ApiError as e:
-            if e.status == 412 and retried:
-                g = get_sprint(c, key)
+            if e.status == 412 or (e.status == 409 and e.code == "sprint_not_planned"):
+                g = get_sprint(c, key)  # AGENTS_API "Retrying a start": reading it active means the start landed
                 if g["state"] == "active":
                     return g, True
-                raise
+                raise  # still planned at a newer version, cancelled, ...: a conflict, re-run to re-read
             if transient(e) and attempt < 3:
-                retried = True
                 sleep(_backoff(e, attempt))
                 continue
             raise
@@ -238,16 +237,45 @@ def start_sprint(c, key: str, if_match: str | None = None):
 
 # -------------------------------------------------------------------------------------------- close
 def _same_milestone_target(c, sv: dict, exclude: set) -> str | None:
+    if sv["milestone"] is None:  # two unknown milestones are not "the same milestone"
+        return None
     cands = [s for s in list_sprints(c, kind="iteration", state="planned", milestone=sv["milestone"])
-             if s["milestone"] == sv["milestone"] and s["key"] not in exclude and s["key"] != sv["key"]]
+             if s["milestone"] is not None and s["milestone"] == sv["milestone"] and s["key"] not in exclude
+             and s["key"] != sv["key"]]
     return earliest(cands)[0]["key"] if cands else None
 
 
 def _crosses(c, sv: dict, target: str) -> bool:
-    if target.lower() == "backlog":
+    """True when carrying to ``target`` leaves the sprint's milestone. An unknown milestone (None) on either side
+    counts as crossing: two Nones are never "the same"."""
+    if sv["milestone"] is None or target.lower() == "backlog":
         return True
     t = get_sprint(c, target)
-    return t["kind"] == "backlog" or t["milestone"] != sv["milestone"]
+    return t["kind"] == "backlog" or t["milestone"] is None or t["milestone"] != sv["milestone"]
+
+
+def _blocked(sv: dict, reason: str, detail: str, **extra) -> Blocked:
+    return Blocked(reason, detail, sprint=sv["key"], milestone=sv["milestone"], state=sv["state"], **extra)
+
+
+def resume_check(c, sv: dict) -> dict:
+    """Read a ``closing`` sprint fresh and refuse (``Blocked``, before any POST) a resume that would carry across
+    milestones: the server keeps the recorded ``carry_over_to`` (it may be ``backlog``, or a sprint PATCHed into
+    another milestone since), and a cross-milestone carry-over lets the sweep close the source milestone as done.
+    A null recorded target is fine: it is re-sent with no body and the server defaults to the one same-milestone
+    planned sprint. Returns the fresh view (whatever its state)."""
+    g = get_sprint(c, sv["key"])
+    if g["state"] != "closing":
+        return g
+    if g["milestone"] is None:
+        raise _blocked(g, "unknown_milestone", "the sprint's milestone is unknown, so a carry-over cannot be "
+                       "checked; nothing was closed")
+    rec = g["carry_over_to"]
+    if rec is not None and _crosses(c, g, rec):
+        raise _blocked(g, "cross_milestone", "the sprint is closing toward a target outside its milestone; it "
+                       "stays closing until a user-confirmed re-plan", carry_over_to=rec,
+                       needs_user_confirmation=True)
+    return g
 
 
 def close_sprint(c, sv: dict, target: str | None = None) -> dict:
@@ -259,13 +287,22 @@ def close_sprint(c, sv: dict, target: str | None = None) -> dict:
     key = sv["key"]
     if sv["state"] == "closed":
         return {"state": "closed", "carry_over_to": sv["carry_over_to"], "carried": 0, "sends": 0,
-                "already_closed": True}
+                "already_closed": True, "resolved_by_read": False}
     if sv["state"] == "closing":
+        sv = resume_check(c, sv)  # a fresh read; blocks a cross-milestone recorded target before any POST
+        if sv["state"] == "closed":
+            return {"state": "closed", "carry_over_to": sv["carry_over_to"], "carried": 0, "sends": 0,
+                    "already_closed": True, "resolved_by_read": False}
+        if sv["state"] != "closing":
+            raise ValueError(f"the sprint is {sv['state']}; only an active or closing sprint can close")
         target = sv["carry_over_to"] or target  # the server holds the recorded target; a resume must use it
         headers = None                           # ignored once closing (AGENTS_API "Close a sprint")
     elif sv["state"] == "active":
         if sv["version"] is None:
             raise TypeError("the sprint has no version")
+        if sv["milestone"] is None:
+            raise _blocked(sv, "unknown_milestone", "the sprint's milestone is unknown, so a carry-over cannot "
+                           "be checked; nothing was closed")
         headers = {"If-Match": '"v%d"' % sv["version"]}  # the FIRST close's header, re-sent unchanged
     else:
         raise ValueError(f"the sprint is {sv['state']}; only an active or closing sprint can close")
@@ -275,12 +312,19 @@ def close_sprint(c, sv: dict, target: str | None = None) -> dict:
     cip = required = False
     seen_cip = None
 
-    def done(already=False, carried=0):
+    def done(carried=0):
         return {"state": "closed", "carry_over_to": target, "carried": carried_total + carried, "sends": sends,
-                "already_closed": already}
+                "already_closed": False, "resolved_by_read": False}
+
+    def resolved(g):
+        """The sprint reads closed after a refusal or a lost answer. The server's recorded target is reported, never
+        ours; ``already_closed`` only when none of OUR sends preceded this one (it may have been ours that landed)."""
+        return {"state": "closed", "carry_over_to": g["carry_over_to"], "carried": carried_total, "sends": sends,
+                "already_closed": sends <= 1, "resolved_by_read": True}
 
     def stuck(reason, detail, **extra):
-        return Blocked(reason, detail, sprint=key, milestone=sv["milestone"], state="closing", **extra)
+        return Blocked(reason, detail, sprint=key, milestone=sv["milestone"], state="closing",
+                       carried_so_far=carried_total, sends=sends, **extra)
 
     while True:
         if sends >= MAX_RESENDS:
@@ -302,27 +346,34 @@ def close_sprint(c, sv: dict, target: str | None = None) -> dict:
             if e.status == 412 or (e.status == 409 and code == "sprint_not_active"):
                 g = get_sprint(c, key)
                 if g["state"] == "closed":
-                    return done(already=True)
+                    return resolved(g)
                 raise  # someone changed it: stop; re-run to re-read
             if e.status == 409 and code == "close_in_progress":
                 g = get_sprint(c, key)
                 if g["state"] == "closed":
-                    return done(already=True)
+                    return resolved(g)
                 rec = g["carry_over_to"]
                 if cip or rec is None or rec == seen_cip:  # a second one: another instance retargeted
+                    if g["state"] == "closing":
+                        raise stuck("stuck_closing", "another close keeps answering close_in_progress; run it "
+                                    "again later") from None
                     raise
                 cip, seen_cip = True, rec
                 if _crosses(c, sv, rec):
                     raise stuck("cross_milestone", "the recorded carry-over target is outside this milestone; a "
-                                "user-confirmed re-plan is required", carry_over_to=rec) from None
+                                "user-confirmed re-plan is required", carry_over_to=rec,
+                                needs_user_confirmation=True) from None
                 target = rec
                 continue
             if e.status == 409 and code == "sprint_not_open":
                 g = get_sprint(c, key)
                 if g["state"] == "closed":
-                    return done(already=True)
+                    return resolved(g)
                 tried_not_open.add(target or g["carry_over_to"] or "")
                 if len(tried_not_open) > 1:
+                    if g["state"] == "closing":
+                        raise stuck("stuck_closing", "the carry-over target is still not open after a retarget; "
+                                    "plan one, then run it again") from None
                     raise
                 nxt = _same_milestone_target(c, sv, tried_not_open)
                 if nxt is None:
@@ -334,7 +385,7 @@ def close_sprint(c, sv: dict, target: str | None = None) -> dict:
             if e.status == 422 and code == "carry_over_target_required":
                 g = get_sprint(c, key)
                 if g["state"] == "closed":
-                    return done(already=True)
+                    return resolved(g)
                 if g["state"] != "closing":
                     raise Blocked("target_required", "the sprint has unfinished work and needs a carry-over "
                                   "target; name a same-milestone planned sprint with --carry-over-to",

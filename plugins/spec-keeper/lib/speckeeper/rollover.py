@@ -9,8 +9,10 @@ The rules are CLAUDE.md "Planning cadence" and ``.claude/agents/spec-keeper.md``
 * **Carry-over goes to the earliest planned sprint of the SAME milestone.** With none and no open work the sprint
   closes with no target. With open work and no planned iteration at all, and an open milestone, the next numeric
   sprint ``S<n+1>`` is created (the Friday on or before today, seven days), unless it would end after the milestone's
-  ``due_date`` (blocked: that needs a user-confirmed re-plan). With open work and another milestone's planned sprint
-  (or a closed milestone) the rollover is BLOCKED, exit 8: the sprint stays active, nothing is closed, and the output
+  ``due_date`` (blocked: that needs a user-confirmed re-plan). A sprint whose milestone is unknown (``null``) is
+  BLOCKED ``unknown_milestone``: two unknowns are never "the same milestone". A ``closing`` sprint whose recorded
+  target crosses milestones stays ``closing`` and is BLOCKED ``cross_milestone`` (also in ``--dry-run``). With open work, nothing planned and a CLOSED milestone it is
+  BLOCKED ``milestone_closed``. With open work and another milestone's planned sprint the rollover is BLOCKED, exit 8: the sprint stays active, nothing is closed, and the output
   names the sprint, milestone, open count and the candidate re-plans. There is deliberately no flag to override it:
   the confirmation comes from the user, after which the target is a same-milestone sprint and a normal run works.
 * **After a 200 (or a sprint read as ``closed``) the next sprint starts:** the earliest planned iteration with
@@ -21,8 +23,9 @@ The rules are CLAUDE.md "Planning cadence" and ``.claude/agents/spec-keeper.md``
 * ``--dry-run`` sends only GETs and prints the first step it would take (later catch-up steps and the milestone
   sweep are computed after applying it). Re-running after a rollover is a no-op.
 * Exit: 0 done or nothing due, 8 blocked or stuck, the CLI's own codes otherwise (4 conflict, 6 unavailable, 7 maybe
-  applied). A failure after some steps completed prints the ``rollover`` object (``"interrupted": true``) before the
-  error line, so the finished steps are never lost.
+  applied). A failure after some (real) steps completed prints ONE ``rollover`` object with ``"interrupted": true``
+  and an ``error`` object, and exits with the code the CLI maps that error to (a ValueError is 1), so the finished
+  steps are never lost.
 """
 from __future__ import annotations
 
@@ -96,8 +99,13 @@ def _auto_create(c, cur: dict, today: datetime.date, dry: bool):
     except api.ApiError as e:
         if e.status != 409 or isinstance(e.code, str):
             raise
-        g = pl.get_sprint(c, key)  # a plain duplicate: ours (a lost answer) only if every field matches
-        if (g["milestone"], g["start_date"], g["end_date"]) != (cur["milestone"], step["start_date"], step["end_date"]):
+        # A plain duplicate: ours (a lost answer) only if every field we sent matches and it is still planned. The
+        # raw answer is compared locally and never echoed.
+        _, g, _ = c.request("GET", f"/sprints/{pl.q(key)}")
+        g = g if isinstance(g, dict) else {}
+        if (g.get("name"), g.get("goal"), g.get("kind"), g.get("milestone"), g.get("start_date"),
+                g.get("end_date"), g.get("state")) != (body["name"], None, "iteration", cur["milestone"],
+                                                       step["start_date"], step["end_date"], "planned"):
             raise
         step["existed"] = True
     return step, key
@@ -110,8 +118,19 @@ def _close_step(c, cur, target, dry, steps):
         return True
     r = pl.close_sprint(c, cur, target)
     steps.append({**step, "carry_over_to": r["carry_over_to"], "carried": r["carried"], "sends": r["sends"],
-                  "already_closed": r["already_closed"]})
+                  "already_closed": r["already_closed"], "resolved_by_read": r["resolved_by_read"]})
     return True
+
+
+def _milestone_state(c, cur: dict, open_count: int):
+    """The current sprint's milestone state; a CLOSED one with open work and nothing planned is its own block."""
+    st = pl.get_milestone(c, cur["milestone"])["state"]
+    if st == "closed":
+        raise pl.Blocked("milestone_closed", "the milestone is closed and nothing is planned, but the sprint has "
+                         "open work; reopening it or choosing another milestone needs a user-confirmed re-plan",
+                         sprint=cur["key"], milestone=cur["milestone"], open=open_count,
+                         needs_user_confirmation=True)
+    return st
 
 
 def _round(c, cur, planned, today: datetime.date, dry: bool, steps: list, notes: list):
@@ -119,6 +138,10 @@ def _round(c, cur, planned, today: datetime.date, dry: bool, steps: list, notes:
     t = today.isoformat()
     planned = list(planned)
     if cur is not None:
+        if cur["milestone"] is None:  # two unknown milestones are never "the same milestone"
+            raise pl.Blocked("unknown_milestone", "the current sprint's milestone is unknown, so a carry-over "
+                             "cannot be checked; nothing was closed", sprint=cur["key"], milestone=None,
+                             state=cur["state"])
         if cur["state"] == "active":
             same = [p for p in planned if p["milestone"] == cur["milestone"]]
             if same:
@@ -127,7 +150,7 @@ def _round(c, cur, planned, today: datetime.date, dry: bool, steps: list, notes:
                 n = _open_count(c, cur["key"])
                 if n == 0:
                     target = None
-                elif not planned and pl.get_milestone(c, cur["milestone"])["state"] == "open":
+                elif not planned and _milestone_state(c, cur, n) == "open":
                     step, target = _auto_create(c, cur, today, dry)
                     steps.append(step if dry else {**step, "done": True})
                     planned.append({"key": target, "state": "planned", "kind": "iteration",
@@ -142,6 +165,8 @@ def _round(c, cur, planned, today: datetime.date, dry: bool, steps: list, notes:
                                   "into_milestone": cur["milestone"]} for p in others]
                         + [{"action": "slip_due_date_and_create_sprint", "milestone": cur["milestone"]}])
         else:
+            if dry:  # the same refusal a real run makes before its first POST (a cross-milestone recorded target)
+                cur = pl.resume_check(c, cur)
             target = cur["carry_over_to"]  # closing: the recorded target (None: no body)
         _close_step(c, cur, target, dry, steps)
     # The close is 200 or the sprint reads closed: now the earliest planned sprint that is due starts.
@@ -194,8 +219,33 @@ def _sweep(c, steps: list, notes: list) -> None:
         steps.append({"action": "close_milestone", "milestone": m["key"], "done": True})
 
 
+def _error_record(e):
+    """``(error object, exit code)`` the way ``cli.run`` maps the same exception, except that a ValueError after
+    completed steps is exit 1 (it must not read as a usage error)."""
+    from speckeeper import api, auth, cli
+    if isinstance(e, auth.AuthError):
+        return {"status": None, "code": "auth", "message": str(e), "retry_after": None}, cli.EXIT["error"]
+    if isinstance(e, api.ApiError):
+        err = {"status": e.status, "code": e.code, "message": e.message, "retry_after": e.retry_after}
+        if e.waf:
+            return err, cli.EXIT["waf"]
+        if e.status in (409, 412):
+            return err, cli.EXIT["conflict"]
+        if e.status == 503:
+            return err, cli.EXIT["unavailable"]
+        if e.code == "maybe_applied":
+            return err, cli.EXIT["check"]
+        return err, cli.EXIT["error"]
+    if isinstance(e, cli._Usage):
+        return {"status": None, "code": "usage", "message": str(e)[:200], "retry_after": None}, cli.EXIT["usage"]
+    if isinstance(e, ValueError):
+        return {"status": None, "code": "invalid", "message": str(e)[:200], "retry_after": None}, cli.EXIT["error"]
+    return {"status": None, "code": "bad_response", "message": "unexpected response from the server",
+            "retry_after": None}, cli.EXIT["error"]
+
+
 def run(args, cfg, c) -> int:
-    from speckeeper import api, cli
+    from speckeeper import api, auth, cli
     if args.today is not None:
         today = pl.need_date(args.today, "--today")
     else:
@@ -228,9 +278,11 @@ def run(args, cfg, c) -> int:
             notes.append("nothing due")
         elif not dry and any(s["action"] in ("close", "start") and s.get("sprint") for s in steps):
             _sweep(c, steps, notes)
-    except api.ApiError:
-        if steps:
-            cli._emit({"rollover": {**out, "interrupted": True}})
-        raise
+    except (api.ApiError, auth.AuthError, cli._Usage, TypeError, ValueError, KeyError, AttributeError) as e:
+        if not steps or dry:  # nothing completed: the CLI's own error path
+            raise
+        err, code = _error_record(e)
+        cli._emit({"rollover": {**out, "interrupted": True, "error": err}})  # ONE object; the finished steps survive
+        return code
     cli._emit({"rollover": out})
     return code
