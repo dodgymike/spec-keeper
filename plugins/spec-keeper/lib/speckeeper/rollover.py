@@ -167,7 +167,7 @@ def _round(c, cur, planned, today: datetime.date, dry: bool, steps: list, notes:
         else:
             if dry:  # the same refusal a real run makes before its first POST (a cross-milestone recorded target)
                 cur = pl.resume_check(c, cur)
-            target = cur["carry_over_to"]  # closing: the recorded target (None: no body)
+            target = cur["carry_over_to"] if dry else None  # closing: close_sprint reads the recorded target fresh
         _close_step(c, cur, target, dry, steps)
     # The close is 200 or the sprint reads closed: now the earliest planned sprint that is due starts.
     if not dry:

@@ -999,3 +999,348 @@ def test_the_retry_after_back_off_is_capped_at_30_seconds(fake_cli, no_sleep):
                                                          (200, _s("S2", "active", version=2))]}))
     rc, _, _ = fake_cli("sprint", "start", "S2")
     assert rc == 0 and no_sleep == [30.0]
+
+
+# ------------------------------------------------------------ fix round 2: mutation-testing survivors
+def _client(script):
+    return api.Client("https://api.example.test", "proj", None, script)
+
+
+class _SiblingScript(Script):
+    """A Script whose milestone-filtered ``GET /sprints`` (the sweep's sibling check) answers like the server: only
+    the sprints whose state is in the requested ``state`` list."""
+
+    def __init__(self, routes, siblings):
+        super().__init__(routes)
+        self.siblings = siblings
+
+    def __call__(self, req, timeout=None):
+        import urllib.parse
+        path = req.full_url.split("/api/v1/projects/proj", 1)[1].split("?", 1)[0]
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        if req.get_method() == "GET" and path == "/sprints" and "milestone" in qs:
+            self.sent.append({"method": "GET", "path": path, "qs": req.full_url.split("?", 1)[1], "headers": {},
+                              "body": None})
+            states = set(qs.get("state", [""])[0].split(","))
+            return _R(200, [s for s in self.siblings if s["state"] in states])
+        return super().__call__(req, timeout)
+
+
+def _sweep_routes(milestones=("M1",), total=4, open_=0):
+    s = _sweep({}, milestones=milestones, total=total, open_=open_)
+    return s.routes
+
+
+def test_dry_run_never_sweeps_even_a_milestone_that_is_eligible_regardless(fake_cli):
+    # M2 has no sprint at all and all its work is finished; the dry run closes nothing, yet must not PATCH it
+    sc = fake_cli.use(_sweep({}, milestones=("M2",)))
+    rc, out, _ = fake_cli("sprint", "rollover", "--dry-run", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert rc == 0 and d["dry_run"] is True and d["steps"][0] == {"action": "close", "sprint": "S1",
+                                                                  "carry_over_to": None, "planned": True}
+    _no_writes(sc)
+    assert not [s for s in sc.sent if s["path"].startswith("/milestones")]  # not even the sweep's reads
+
+
+@pytest.mark.parametrize("state", ["planned", "active", "closing"])
+def test_the_sweep_leaves_a_milestone_with_a_sibling_sprint_in_any_open_state(fake_cli, state):
+    sc = fake_cli.use(_SiblingScript(_sweep_routes(), [_s("S5", state, ms="M1")]))
+    rc, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    assert rc == 0 and not _patches(sc), state
+    sib = [s for s in sc.sent if s["path"] == "/sprints" and "milestone=M1" in s["qs"]]
+    assert sib and all(set(__import__("urllib.parse").parse.parse_qs(s["qs"])["state"][0].split(",")) ==
+                       {"planned", "active", "closing"} for s in sib)
+    # the control: a sibling that is closed or cancelled does not hold the milestone open
+    for done in ("closed", "cancelled"):
+        sc = fake_cli.use(_SiblingScript(_sweep_routes(), [_s("S5", done, ms="M1")]))
+        assert fake_cli("sprint", "rollover", "--today", TODAY)[0] == 0 and len(_patches(sc)) == 1, done
+
+
+@pytest.mark.parametrize("status,rc,code", [(404, 1, "boom"), (500, 7, "maybe_applied")])
+def test_a_sweep_error_other_than_409_412_429_propagates_and_is_not_reported_as_closed(fake_cli, status, rc, code):
+    sc = fake_cli.use(_sweep({"M1": [_err(status, {"code": "boom"})]}))
+    got, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert got == rc and d["interrupted"] is True and d["error"]["code"] == code
+    assert [s["action"] for s in d["steps"]] == ["close", "start"]  # the finished close survives
+    assert not [s for s in d["steps"] if s["action"] == "close_milestone"]
+    assert [p["path"] for p in _patches(sc)] == ["/milestones/M1"]  # the sweep ended there, M2 was never tried
+
+
+def test_a_run_whose_only_step_is_a_start_with_no_sprint_does_not_sweep(fake_cli):
+    # discovery sees a due planned sprint, the fresh re-read no longer lists it: the only step is start/None
+    sc = fake_cli.use(Script({("GET", "/sprints"): [(200, []), (200, [_s("S2", "planned", start="2027-01-08")]),
+                                                    (200, [])],
+                              ("GET", "/milestones"): [(200, [{"key": "M1", "state": "open", "version": 3}])]}))
+    rc, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert rc == 0 and [(s["action"], s["sprint"], s["reason"]) for s in d["steps"]] == [
+        ("start", None, "next_sprint_not_started")]
+    assert not [s for s in sc.sent if s["path"].startswith("/milestones")]
+
+
+def test_a_run_whose_only_completed_step_is_a_start_does_sweep(fake_cli):
+    s2 = _s("S2", "planned", start="2027-01-08", end="2027-01-21", version=1)
+    sc = fake_cli.use(Script({
+        ("GET", "/sprints"): [(200, []), (200, [s2]), (200, [s2]), (200, [_s("S2", "active", start="2027-01-08",
+                                                                           end="2027-01-21")]), (200, []), (200, [])],
+        ("GET", "/sprints/S2"): [(200, s2)],
+        ("POST", "/sprints/S2/start"): [(200, _s("S2", "active", start="2027-01-08", end="2027-01-21"))],
+        ("GET", "/milestones"): [(200, [{"key": "M1", "state": "open", "version": 3}])],
+        ("GET", "/milestones/M1/progress"): [(200, {"total": 2, "done": 2, "excluded": 0, "open": 0})],
+        ("GET", "/milestones/M1"): [(200, {"key": "M1", "state": "open", "version": 3})],
+        ("PATCH", "/milestones/M1"): [(200, {"key": "M1", "state": "closed"})]}))
+    rc, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert rc == 0 and [(s["action"], s.get("sprint") or s.get("milestone")) for s in d["steps"]] == [
+        ("start", "S2"), ("close_milestone", "M1")]
+    assert len(_patches(sc)) == 1
+
+
+def test_earliest_breaks_a_start_date_tie_by_key():
+    def mk(k, d):
+        return {"key": k, "start_date": d}
+    assert [s["key"] for s in pl.earliest([mk("S11", "2027-01-01"), mk("S10", "2027-01-01")])] == ["S10", "S11"]
+    assert [s["key"] for s in pl.earliest([mk("S3", None), mk("S2", None), mk("S1", "2027-02-01")])] == [
+        "S1", "S2", "S3"]
+
+
+def test_a_409_with_a_string_code_or_a_non_409_on_auto_create_is_never_adopted(fake_cli):
+    for post in (_err(409, {"code": "sprint_key_exists"}), _err(422, {"code": "validation"}), _err(422, {}),
+                 _err(404, {})):
+        sc = fake_cli.use(_autocreate(_s2()))
+        sc.routes[("POST", "/sprints")] = [post]
+        rc, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+        assert rc != 0 and "error" in json.loads(out) and not sc.posts("/close"), post
+        assert not [s for s in sc.sent if s["path"] == "/sprints/S2"]  # the duplicate was never even looked at
+    sc = fake_cli.use(_autocreate(_s2()))  # the control: a bare duplicate whose every field matches IS adopted
+    assert fake_cli("sprint", "rollover", "--today", TODAY)[0] == 0 and sc.posts("/close")
+
+
+def _cip_script(*gets, close, extra=None):
+    routes = {GET1: [(200, g) for g in gets], CLOSE: close, ("GET", "/sprints/S2"): [(200, _s("S2", "planned"))],
+              ("GET", "/sprints"): [(200, [_s("S2", "planned", start="2027-01-08"),
+                                           _s("S3", "planned", start="2027-01-15")])]}
+    routes.update(extra or {})
+    return Script(routes)
+
+
+CIP = _err(409, {"code": "close_in_progress"})
+OK = (200, {**_s("S1", "closed", carry="S2"), "carried": 1})
+
+
+def test_close_in_progress_with_no_recorded_target_is_stuck_closing_and_never_re_sent(fake_cli):
+    sc = fake_cli.use(_cip_script(_s("S1"), _s("S1", "closing", carry=None), close=[CIP]))
+    rc, out, _ = fake_cli("sprint", "close", "S1")
+    b = json.loads(out)["close"]["blocked"]
+    assert rc == 8 and b["reason"] == "stuck_closing" and b["sends"] == 1 and len(sc.posts("/close")) == 1
+    sc = fake_cli.use(_cip_script(_s("S1"), _s("S1", "active", carry=None), close=[CIP]))  # not closing: a conflict
+    rc, out, _ = fake_cli("sprint", "close", "S1")
+    assert rc == 4 and json.loads(out)["error"]["code"] == "close_in_progress" and len(sc.posts("/close")) == 1
+
+
+def test_a_second_close_in_progress_naming_the_same_target_is_stuck_or_a_conflict(fake_cli):
+    sc = fake_cli.use(_cip_script(_s("S1"), _s("S1", "closing", carry="S2"), _s("S1", "closing", carry="S2"),
+                                  close=[CIP]))
+    rc, out, _ = fake_cli("sprint", "close", "S1")
+    b = json.loads(out)["close"]["blocked"]
+    assert rc == 8 and b["reason"] == "stuck_closing" and b["sends"] == 2
+    assert [p["body"] for p in sc.posts("/close")] == [None, {"carry_over_to": "S2"}]
+    fake_cli.use(_cip_script(_s("S1"), _s("S1", "closing", carry="S2"), _s("S1", "active", carry="S2"), close=[CIP]))
+    assert fake_cli("sprint", "close", "S1")[0] == 4
+    # the first one with a usable target is re-sent exactly once and then succeeds
+    sc = fake_cli.use(_cip_script(_s("S1"), _s("S1", "closing", carry="S2"), close=[CIP, OK]))
+    assert fake_cli("sprint", "close", "S1")[0] == 0 and len(sc.posts("/close")) == 2
+
+
+def test_sprint_not_open_twice_on_a_sprint_that_does_not_read_closing_is_a_conflict_not_stuck(fake_cli):
+    NOT_OPEN = _err(409, {"code": "sprint_not_open"})
+    # first read: active with a recorded S2 and NO target of ours: S2 is what was tried, so S3 is next
+    sc = fake_cli.use(_cip_script(_s("S1"), _s("S1", "active", carry="S2"), _s("S1", "active", carry="S3"),
+                                  close=[NOT_OPEN]))
+    rc, out, _ = fake_cli("sprint", "close", "S1")
+    assert rc == 4 and json.loads(out)["error"]["code"] == "sprint_not_open"
+    assert [p["body"] for p in sc.posts("/close")] == [None, {"carry_over_to": "S3"}]
+
+
+def test_a_progressing_202_resets_the_transient_run_and_the_back_off_schedule(fake_cli, no_sleep):
+    sc = fake_cli.use(Script({GET1: [(200, _s("S1"))],
+                              CLOSE: [_err(503), (202, {"complete": False, "carried": 1}), _err(503), _err(503),
+                                      (200, {**_s("S1", "closed"), "carried": 0})]}))
+    rc, out, _ = fake_cli("sprint", "close", "S1")
+    assert rc == 0 and len(sc.posts("/close")) == 5 and json.loads(out)["closed"]["carried"] == 1
+    assert no_sleep == [2.0, 2.0, 4.0]  # 2*n, n restarting after the progress
+
+
+def test_a_409_handled_by_a_re_send_resets_the_transient_run(fake_cli, no_sleep):
+    sc = fake_cli.use(_cip_script(_s("S1"), _s("S1", "closing", carry="S2"),
+                                  close=[_err(503), _err(503), CIP, _err(503), _err(503), OK]))
+    rc, _, _ = fake_cli("sprint", "close", "S1")
+    assert rc == 0 and len(sc.posts("/close")) == 6 and no_sleep == [2.0, 4.0, 2.0, 4.0]
+
+
+def test_the_back_off_is_two_n_seconds_for_503s_and_for_empty_202_pairs(fake_cli, no_sleep):
+    fake_cli.use(Script({GET1: [(200, _s("S1"))], CLOSE: [_err(503)]}))
+    assert fake_cli("sprint", "close", "S1")[0] == 8 and no_sleep == [2.0, 4.0]
+    no_sleep.clear()
+    fake_cli.use(Script({GET1: [(200, _s("S1"))], CLOSE: [(202, {"complete": False, "carried": 0})]}))
+    assert fake_cli("sprint", "close", "S1")[0] == 8 and no_sleep == [2.0, 4.0]
+
+
+def test_a_progressing_202_between_two_empty_ones_resets_the_empty_count(fake_cli, no_sleep):
+    sc = fake_cli.use(Script({GET1: [(200, _s("S1"))],
+                              CLOSE: [(202, {"complete": False, "carried": 0}), (202, {"complete": False,
+                                                                                      "carried": 1}),
+                                      (202, {"complete": False, "carried": 0}),
+                                      (200, {**_s("S1", "closed"), "carried": 0})]}))
+    assert fake_cli("sprint", "close", "S1")[0] == 0 and len(sc.posts("/close")) == 4 and no_sleep == []
+
+
+def _closing(carry="S2", **kw):
+    return pl.sprint_view(_s("S1", "closing", carry=carry, **kw))
+
+
+def test_resume_of_a_closing_sprint_that_reads_closed_fresh_is_already_closed_without_a_post():
+    sc = Script({GET1: [(200, _s("S1", "closed", carry="S2"))]})
+    r = pl.close_sprint(_client(sc), _closing())
+    assert r["already_closed"] is True and r["sends"] == 0 and r["carry_over_to"] == "S2"
+    assert r["resolved_by_read"] is False and not sc.posts("/close")
+
+
+@pytest.mark.parametrize("state", ["active", "planned", "cancelled"])
+def test_resume_of_a_closing_sprint_that_reads_another_state_fresh_is_an_error_without_a_post(state):
+    sc = Script({GET1: [(200, _s("S1", state, carry="S2"))]})
+    with pytest.raises(ValueError):
+        pl.close_sprint(_client(sc), _closing())
+    assert not sc.posts("/close")
+    assert pl.resume_check(_client(Script({GET1: [(200, _s("S1", state))]})), _closing())["state"] == state
+
+
+def test_resume_sends_the_recorded_target_not_the_one_passed():
+    sc = Script({GET1: [(200, _s("S1", "closing", carry="S2"))], ("GET", "/sprints/S2"): [(200, _s("S2", "planned"))],
+                 CLOSE: [OK]})
+    r = pl.close_sprint(_client(sc), _closing(carry="S9"), "S3")
+    assert [p["body"] for p in sc.posts("/close")] == [{"carry_over_to": "S2"}] and r["carry_over_to"] == "S2"
+    # a null recorded target falls back to the one passed
+    sc = Script({GET1: [(200, _s("S1", "closing", carry=None))], CLOSE: [OK]})
+    pl.close_sprint(_client(sc), _closing(carry=None), "S3")
+    assert [p["body"] for p in sc.posts("/close")] == [{"carry_over_to": "S3"}]
+
+
+@pytest.mark.parametrize("state", ["active", "closing"])
+def test_round_blocks_a_current_sprint_with_an_unknown_milestone_before_any_request(state):
+    sc = Script({})
+    steps, notes = [], []
+    cur = pl.sprint_view(_s("S1", state, ms=None))
+    planned = [pl.sprint_view(_s("S2", "planned", ms=None, start="2027-01-08"))]
+    with pytest.raises(pl.Blocked) as ei:
+        ro._round(_client(sc), cur, planned, datetime.date.fromisoformat(TODAY), False, steps, notes)
+    assert ei.value.info["reason"] == "unknown_milestone" and ei.value.info["sprint"] == "S1"
+    assert ei.value.info["milestone"] is None and ei.value.info["state"] == state
+    assert sc.sent == [] and steps == []  # no progress read, no close, no start
+
+
+def test_round_closing_branch_leaves_the_target_to_the_fresh_read():
+    # discovery said closing toward S2; by the time of the close the server records S3 (another instance)
+    sc = Script({GET1: [(200, _s("S1", "closing", carry="S3"))], ("GET", "/sprints/S3"): [(200, _s("S3", "planned"))],
+                 CLOSE: [(200, {**_s("S1", "closed", carry="S3"), "carried": 1})],
+                 ("GET", "/sprints"): [(200, [])]})
+    steps = []
+    ro._round(_client(sc), pl.sprint_view(_s("S1", "closing", carry="S2")), [], datetime.date.fromisoformat(TODAY),
+              False, steps, [])
+    assert [p["body"] for p in sc.posts("/close")] == [{"carry_over_to": "S3"}] and steps[0]["carry_over_to"] == "S3"
+    sc = Script({GET1: [(200, _s("S1", "closing", carry=None))], CLOSE: [(200, {**_s("S1", "closed"), "carried": 0})],
+                 ("GET", "/sprints"): [(200, [])]})  # a stale discovery target is never sent when the server has none
+    ro._round(_client(sc), pl.sprint_view(_s("S1", "closing", carry="S2")), [], datetime.date.fromisoformat(TODAY),
+              False, [], [])
+    assert [p["body"] for p in sc.posts("/close")] == [None]
+
+
+# ---------------------------------------------------------------- the error record after a completed step
+def _after_close(start_answer):
+    """A rollover whose close completed and whose start of S2 then fails as ``start_answer``."""
+    START = ("POST", "/sprints/S2/start")
+    return Script({("GET", "/sprints"): [(200, [_s("S1")]), (200, [_s("S2", "planned", start="2027-01-08")]),
+                                         (200, [_s("S2", "planned", start="2027-01-08")])],
+                   GET1: [(200, _s("S1"))], CLOSE: [(200, {**_s("S1", "closed"), "carried": 0})],
+                   ("GET", "/sprints/S1/progress"): [(200, {"total": 0, "done": 0, "excluded": 0, "open": 0})],
+                   ("GET", "/sprints/S2"): [(200, _s("S2", "planned", version=1))], START: start_answer})
+
+
+@pytest.mark.parametrize("answer,rc,status", [
+    ([_err(412, {"code": 412})], 4, 412),
+    ([_err(503)], 6, 503),
+    ([TimeoutError("read timed out")], 7, 0),
+])
+def test_an_error_after_a_completed_step_keeps_the_cli_exit_code_and_prints_one_object(fake_cli, answer, rc, status):
+    fake_cli.use(_after_close(answer))
+    got, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert len(out.splitlines()) == 1 and got == rc and d["interrupted"] is True
+    assert d["steps"][0]["action"] == "close" and d["error"]["status"] == status
+
+
+def test_a_waf_block_after_a_completed_step_is_exit_5(fake_cli):
+    class Waf(Script):
+        def __call__(self, req, timeout=None):
+            if req.get_method() == "POST" and req.full_url.endswith("/sprints/S2/start"):
+                self.sent.append({"method": "POST", "path": "/sprints/S2/start", "qs": "", "headers": {}, "body": None})
+                raise urllib.error.HTTPError(req.full_url, 403, "x", {"Content-Type": "text/html"},
+                                             io.BytesIO(b"<html>Attention Required! | Cloudflare</html>"))
+            return super().__call__(req, timeout)
+    fake_cli.use(Waf(_after_close([_err(500)]).routes))
+    got, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert got == 5 and d["interrupted"] is True and d["error"]["code"] == "waf_block" and len(out.splitlines()) == 1
+
+
+def test_error_record_maps_every_class_like_the_cli(fake_cli):
+    auth = load_speckeeper("auth")
+    cases = [(api.ApiError(412, None, "m"), 4), (api.ApiError(409, "x", "m"), 4), (api.ApiError(503, None, "m"), 6),
+             (api.ApiError(403, "waf_block", "m", waf=True), 5), (api.ApiError(0, "maybe_applied", "m"), 7),
+             (api.ApiError(500, "boom", "m"), 1), (cli._Usage("nope"), 2), (ValueError("v"), 1), (TypeError("t"), 1),
+             (auth.AuthError("a"), 1)]
+    for exc, code in cases:
+        assert ro._error_record(exc)[1] == code, exc
+    assert ro._error_record(cli._Usage("nope"))[0]["code"] == "usage"
+    assert ro._error_record(api.ApiError(429, "rate", "m", retry_after="9"))[0]["retry_after"] == "9"
+
+
+def test_a_usage_error_after_a_completed_step_is_one_interrupted_object_with_exit_2(fake_cli, monkeypatch):
+    fake_cli.use(_after_close([_err(500)]))
+
+    def boom(c, key, if_match=None):
+        raise cli._Usage("speckeeper: nope")
+    monkeypatch.setattr(pl, "start_sprint", boom)
+    got, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    d = json.loads(out)["rollover"]
+    assert len(out.splitlines()) == 1 and got == 2 and d["interrupted"] is True and d["error"]["code"] == "usage"
+    assert d["steps"][0]["action"] == "close"
+
+
+def test_a_dry_run_error_is_the_clis_own_error_not_an_interrupted_object(fake_cli, monkeypatch):
+    sc = fake_cli.use(_autocreate(_s2()))  # open work, nothing planned: the dry run records create_sprint first
+
+    def boom(*a, **k):
+        raise api.ApiError(503, "unavailable", "down")
+    monkeypatch.setattr(ro, "_close_step", boom)
+    rc, out, _ = fake_cli("sprint", "rollover", "--dry-run", "--today", TODAY)
+    j = json.loads(out)
+    assert rc == 6 and "rollover" not in j and j["error"]["status"] == 503
+    _no_writes(sc)
+
+
+# ---------------------------------------------------------------------------------- cross_milestone options
+def test_cross_milestone_offers_at_most_three_retargets_earliest_first_and_the_slip(fake_cli):
+    other = [_s(f"S{n}", "planned", ms="M2", start=d) for n, d in
+             ((9, "2027-01-20"), (6, "2027-01-17"), (8, "2027-01-19"), (5, "2027-01-16"), (7, "2027-01-18"))]
+    sc = fake_cli.use(Script({("GET", "/sprints"): [(200, [_s("S1")]), (200, other)],
+                              ("GET", "/sprints/S1/progress"): [(200, {"total": 3, "done": 0, "excluded": 0,
+                                                                       "open": 3})]}))
+    rc, out, _ = fake_cli("sprint", "rollover", "--today", TODAY)
+    b = json.loads(out)["rollover"]["blocked"]
+    assert rc == 8 and b["reason"] == "cross_milestone"
+    assert b["options"] == [{"action": "retarget_planned_sprint", "sprint": k, "into_milestone": "M1"}
+                            for k in ("S5", "S6", "S7")] + [{"action": "slip_due_date_and_create_sprint",
+                                                            "milestone": "M1"}]
+    _no_writes(sc)

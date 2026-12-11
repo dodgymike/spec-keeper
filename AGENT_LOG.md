@@ -18540,3 +18540,14 @@ documentation and test-engineer requested changes.
   close and start branches, and the Retry-After cap. Two existing assertions were changed on purpose to match the new
   behaviour (stuck when `closing`; one output object). Four fake scripts gained a GET route for the resume cross-check.
 - **Measured tier.** T3.
+
+**Fix round 2 (gates on `9cae397`).** Reviewer, security, documentation, data-reviewer and reliability-reviewer
+approved `9cae397`. Test-engineer requested changes: its mutation run found surviving mutants in the sweep (the dry-run
+guard, the sibling state filter, error propagation, the trigger), the tie-break in `earliest()`, auto-create duplicate
+adoption, the `close_sprint` 409 and back-off branches, `resume_check`, the `_error_record` mapping and the
+cross-milestone options.
+- **Tests.** Tests were added that kill 36 of the 38 mutants. The 2 survivors are equivalent (`seen_cip` is set only
+  together with `cip`). No existing assertion changed.
+- **One code line** (reliability P3). The closing branch of a real rollover no longer passes the discovery read's
+  `carry_over_to`. Only the target the server recorded, read fresh, is used.
+- **Branch tier.** Stays T3, so all six gates re-confirm the new head.
