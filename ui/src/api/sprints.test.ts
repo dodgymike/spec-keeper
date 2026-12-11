@@ -232,6 +232,13 @@ describe("closeSprint / sprintOf (SPRINT-18 close)", () => {
     expect(JSON.parse(String(initOf(fn, 0).body))).toEqual({ carry_over_to: "backlog", confirm_cross_milestone: true });
   });
 
+  it("sends exactly carry_over_to when the confirmation is false", async () => {
+    const fn = stub(reply(200, { key: "S1", complete: true }));
+    const { closeSprint } = await import("./sprints");
+    await closeSprint("p", { key: "S1", version: 1 }, "S2", false);
+    expect(JSON.parse(String(initOf(fn, 0).body))).toEqual({ carry_over_to: "S2" });
+  });
+
   it("sends no body and no Content-Type when the target is omitted", async () => {
     const fn = stub(reply(200, { key: "S1", complete: true }));
     const { closeSprint } = await import("./sprints");

@@ -45,7 +45,9 @@ backends.
   on either side counts as different), is 409 ``carry_over_cross_milestone``
   unless the request sends ``confirm_cross_milestone``. It is checked on a fresh
   close and on every resume (the confirmation is not recorded), after the
-  If-Match and target-validity checks, and before anything is written. Accepted
+  If-Match and target-validity checks, and before any task or sprint-close
+  state is written (resolving ``backlog`` may create the backlog sprint, as any
+  reference to it does). Accepted
   window: the check is per request (re-run on every Restart and 202 re-send),
   not conditioned inside each chunk transaction, so a PATCH retargeting the
   planned sprint into another milestone DURING one request is not caught for
@@ -168,7 +170,10 @@ def sweeping_state(action: str) -> str:
 
 def default_target(cur, sprints):
     """H-S10 A: the ONE other planned iteration of ``cur``'s milestone, else
-    None (never a guess between several)."""
+    None (never a guess between several). A sprint with no milestone gets no
+    default: two unknown milestones are never the same."""
+    if cur.milestone_key is None:
+        return None
     cands = [s for s in sprints
              if s.kind == SP.KIND_ITERATION and s.state == SP.PLANNED
              and s.milestone_key == cur.milestone_key and s.public_id != cur.public_id]

@@ -10,6 +10,7 @@ import {
   closeTargets,
   pickerGroups,
   resumeTarget,
+  crossMilestoneNote,
   sprintDates,
   stateLabel,
   tasks,
@@ -161,6 +162,9 @@ export function SprintHeader({
   const recordedRaw = resume.recorded ?? resume.stale;
   const recordedClosed = recordedRaw !== null && recorded === null;
   const { targets, preselect } = sprint ? closeTargets(sprint, sprints ?? []) : { targets: [], preselect: "" };
+  // The click that sends `confirm_cross_milestone` is always an informed one: say so first.
+  const leaving = sprint ? (recorded ?? (target === "" ? undefined : target)) : undefined;
+  const crossNote = sprint && leaving !== undefined ? crossMilestoneNote(sprint, leaving, sprints ?? []) : null;
   const openClose = () => {
     if (!sprint) return;
     setNote({ text: "", error: false });
@@ -201,8 +205,9 @@ export function SprintHeader({
       if (outcome.kind === "need_target") {
         // The recorded target (if any) was refused: let the user choose another.
         setOverrideRecorded(true);
-        setTarget("");
-        setTargetError("Choose where the unfinished tasks go.");
+        // A cross-milestone refusal keeps its target selected: the reloaded list shows the "Leaves milestone" line.
+        setTarget(outcome.recordedTarget ?? "");
+        setTargetError(outcome.recordedTarget ? "" : "Choose where the unfinished tasks go.");
         focusNext.current = "target";
       }
       setPhase("close");
@@ -388,7 +393,7 @@ export function SprintHeader({
                       setTargetError("");
                     }}
                     aria-invalid={targetError ? true : undefined}
-                    aria-describedby={targetError ? `${id}-target-error` : undefined}
+                    aria-describedby={[crossNote ? `${id}-cross` : "", targetError ? `${id}-target-error` : ""].filter(Boolean).join(" ") || undefined}
                   >
                     <option value="">{unfinished === 0 ? "Nothing to move" : "Choose a sprint…"}</option>
                     {targets.map((t) => (
@@ -403,6 +408,11 @@ export function SprintHeader({
                     </p>
                   )}
                 </div>
+              )}
+              {crossNote && (
+                <p className="sprint-header__muted" id={`${id}-cross`}>
+                  {crossNote}
+                </p>
               )}
               <div className="sprint-header__actions">
                 <button type="button" className="sprint-header__button sprint-header__button--primary" onClick={() => void confirmClose()}>

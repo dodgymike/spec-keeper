@@ -101,8 +101,8 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
       with the same `carry_over_to`) means report it stuck or blocked; a `close_in_progress` naming a different
       target than last time means another instance retargeted: re-read and stop, and the next dispatch resumes it.
     - A 409 `carry_over_cross_milestone` means the target is the backlog or in another milestone: treat it as the
-      cross-milestone branch below. Never send `confirm_cross_milestone` on your own (a confirmed re-plan makes the
-      target same-milestone, so a rollover never needs it).
+      cross-milestone branch below. Never send `confirm_cross_milestone`: a confirmed re-plan makes the
+      target same-milestone, so a rollover never needs it.
   - If the recorded `carry_over_to` is null, re-send the close with no body (omit the field; a JSON `null` is a
     422): 200 means done; a 422 `carry_over_target_required` (with `state: closing`) means unfinished work needs
     a target. With exactly one same-milestone planned sprint the server defaults to it, so this 422 means zero or

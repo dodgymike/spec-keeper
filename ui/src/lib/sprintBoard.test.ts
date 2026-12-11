@@ -9,7 +9,7 @@ vi.mock("../auth/session", () => ({
 import { ApiError } from "../api/client";
 import type { Sprint } from "../api/sprints";
 import { TaskConflictError, TaskForbiddenError, TaskNetworkError, TaskNotFoundError, TaskVersionConflictError } from "../api/tasksWrite";
-import { isCrossMilestone, resumeTarget, canClose, canStart, closeFailure, closeOutcomeAfterReread, closedMessage, closeTargets, tasks, ALL_SPRINTS, pickDefaultSprint, parseSprintParam, pickerGroups, sprintDates, startFailure, startOutcomeAfterReread, stateLabel } from "./sprintBoard";
+import { crossMilestoneNote, isCrossMilestone, resumeTarget, canClose, canStart, closeFailure, closeOutcomeAfterReread, closedMessage, closeTargets, tasks, ALL_SPRINTS, pickDefaultSprint, parseSprintParam, pickerGroups, sprintDates, startFailure, startOutcomeAfterReread, stateLabel } from "./sprintBoard";
 
 const sp = (key: string, state: string, extra: Partial<Sprint> = {}) =>
   ({ key, name: key, state, kind: "iteration", start_date: null, end_date: null, ...extra }) as unknown as Sprint;
@@ -211,11 +211,28 @@ describe("isCrossMilestone", () => {
     expect(isCrossMilestone(cur, "Z", list)).toBe(true);
     expect(isCrossMilestone(cur, "E", list)).toBe(true);
     expect(isCrossMilestone(cur, "backlog", list)).toBe(true);
-    expect(isCrossMilestone(cur, "gone", list)).toBe(true);
+  });
+  it("fails closed for a target missing from the list, or a list not loaded", () => {
+    expect(isCrossMilestone(cur, "gone", list)).toBe(false);
+    expect(isCrossMilestone(cur, "B", [])).toBe(false);
+    expect(isCrossMilestone(cur, "backlog", [])).toBe(true);
   });
   it("treats two unknown milestones as different", () => {
     const none = sp("N", "active", { milestone: null });
     expect(isCrossMilestone(none, "E", [none, ...list])).toBe(true);
+  });
+});
+
+describe("crossMilestoneNote", () => {
+  const cur = sp("S1", "closing", { milestone: "M1", carry_over_to: "S2" });
+  it("names the milestone a resume into a moved sprint now leaves", () => {
+    // S1 closing into S2; S2 was then PATCHed into M2: the resume view must say so before the click.
+    expect(crossMilestoneNote(cur, "S2", [cur, sp("S2", "planned", { milestone: "M2" })])).toBe("Leaves milestone M1: S2 is in milestone M2.");
+  });
+  it("says Backlog for the backlog, and nothing for a same-milestone or unknown target", () => {
+    expect(crossMilestoneNote(cur, "backlog", [cur])).toBe("Leaves milestone M1: tasks go to Backlog.");
+    expect(crossMilestoneNote(cur, "S2", [cur, sp("S2", "planned", { milestone: "M1" })])).toBeNull();
+    expect(crossMilestoneNote(cur, "S9", [cur])).toBeNull();
   });
 });
 
@@ -252,7 +269,13 @@ describe("closeFailure", () => {
     expect(o.kind).toBe("need_target");
     expect(o.reloadList).toBe(true);
     expect(o.reread).toBe(false);
-    expect(o.message).toContain("another milestone");
+    expect(o.message).toBe("S2 is no longer in S1's milestone. The sprint list has been reloaded: check the target, then close again.");
+    expect(o.recordedTarget).toBe("S2");
+  });
+  it("carry_over_cross_milestone names the target from the body when none was sent, and keeps it", () => {
+    const o = closeFailure(new TaskConflictError("x", { carry_over_to: "S2" }, "carry_over_cross_milestone"), "S1");
+    expect(o.message).toContain("S2 is no longer in S1's milestone");
+    expect(o.recordedTarget).toBe("S2");
   });
   it("sprint_not_active, sprint_is_backlog and 412 re-read", () => {
     expect(closeFailure(new TaskConflictError("x", {}, "sprint_not_active"), "S1").reread).toBe(true);

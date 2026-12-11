@@ -18659,3 +18659,22 @@ product logic changed. Branch tier stays T3, so all six gates re-confirm the new
   `CLAUDE.md` is unchanged, because a confirmed re-plan makes the target same-milestone.
 - **Measured tier.** T3. Gates: reviewer, security, test-engineer, documentation, data-reviewer, reliability-reviewer
   and ui-reviewer.
+
+**Fix round 1 (gates on `638d08a`).** Approved: reviewer, security, data-reviewer and ui-reviewer. Changes requested:
+documentation (the P2 body-fields contradiction), reliability (P2 UI auto-confirmed a cross-milestone resume the human
+never chose) and test-engineer (3 test gaps). What changed: (A) `SprintHeader` shows "Leaves milestone M1: S2 is in
+milestone M2." (or "tasks go to Backlog") before the confirming click, in the target select and the "Finish closing"
+view, linked from the select's `aria-describedby`; `isCrossMilestone` is false for a target missing from the list or a
+list not loaded (the server 409 drives the picker); `closeFailure` for `carry_over_cross_milestone` names the target
+from the body, keeps it selected and uses the new copy. (B) `AGENTS_API.md` body-fields sentence, the `close` body
+example, and the cross-milestone bullet (unknown milestone counts as different, check order, not checked with no target,
+same-milestone default never triggers it); `.claude/agents/spec-keeper.md` drops "on your own". Correction to the
+`638d08a` entries above: "nothing is written" on a refused close means no task or sprint-close state is written;
+resolving `backlog` may create the backlog sprint, as any reference to it does, on both backends (the `sprint_close.py`
+docstring says so too). (C) `default_target` returns None for a sprint with no milestone. (D) New tests: `close_in_progress`
+beats the cross-milestone 409, direct `cross_milestone()` and `default_target()` units, an OpenAPI assertion, JSON null
+as a non-boolean 422, per-task versions asserted on the resume refusals, `closeSprint(..., "S2", false)` body, and the UI
+tests for the line, `closeFailure` and `isCrossMilestone`. Consumer surfaces added: `ui/README.md` close-dialog paragraph
+(the line, the confirmation, the new 409) and its `closeSprint` line; `AGENTS_API.md` body-fields bullet. P3s not fixed
+were filed as follow-ups: plugin mapping of the new 409 to Blocked; an alarm for a sprint stuck closing; binding the
+confirmation to the target milestone. The branch stays T3, so all seven gates re-confirm the new head.

@@ -213,11 +213,23 @@ export function closeTargets(sprint: Pick<Sprint, "key" | "milestone">, sprints:
  * True when closing `sprint` into `target` leaves its milestone: Backlog, or a
  * sprint of another milestone (an unknown milestone on either side counts as
  * different, as on the server). The close then sends `confirm_cross_milestone`.
+ * A target missing from the list (or a list not loaded) is NOT cross-milestone:
+ * fail closed, no confirmation is sent and the server's 409 drives the picker.
  */
 export function isCrossMilestone(sprint: Pick<Sprint, "milestone">, target: string, sprints: ReadonlyArray<Sprint>): boolean {
   if (target === BACKLOG_SPRINT) return true;
   const t = sprints.find((s) => s.key === target);
-  return t === undefined || t.kind === "backlog" || sprint.milestone === null || t.milestone === null || t.milestone !== sprint.milestone;
+  return t !== undefined && (t.kind === "backlog" || sprint.milestone === null || t.milestone === null || t.milestone !== sprint.milestone);
+}
+
+/** The line shown before a close that leaves the milestone, or null when it does not. */
+export function crossMilestoneNote(sprint: Pick<Sprint, "milestone">, target: string, sprints: ReadonlyArray<Sprint>): string | null {
+  if (!isCrossMilestone(sprint, target, sprints)) return null;
+  const from = sprint.milestone ? `milestone ${sprint.milestone}` : "its milestone";
+  if (target === BACKLOG_SPRINT) return `Leaves ${from}: tasks go to Backlog.`;
+  const t = sprints.find((s) => s.key === target);
+  if (t === undefined || t.kind === "backlog") return `Leaves ${from}: tasks go to Backlog.`;
+  return `Leaves ${from}: ${t.key} is in ${t.milestone ? `milestone ${t.milestone}` : "no milestone"}.`;
 }
 
 /** Plain-word count: "1 task", "7 tasks". */
@@ -273,10 +285,14 @@ export function closeFailure(err: unknown, key: string, target?: string): CloseO
       };
     }
     if (err.code === "carry_over_cross_milestone") {
-      // A stale list: the target is now in another milestone (the UI confirms the ones it knew about).
+      // A stale list: the target is now in another milestone. Keep it preselected: the reloaded list shows
+      // the "Leaves milestone" line and the next click confirms knowingly.
+      const body = err.body as Record<string, unknown> | null;
+      const named = target ?? (typeof body?.carry_over_to === "string" && KEY.test(body.carry_over_to) ? body.carry_over_to : undefined);
       return {
         kind: "need_target",
-        message: `${targetName(target)} is now in another milestone. The sprint list has been reloaded: choose the target again.`,
+        message: `${targetName(named)} is no longer in ${key}'s milestone. The sprint list has been reloaded: check the target, then close again.`,
+        recordedTarget: named,
         reread: false,
         reloadList: true,
       };

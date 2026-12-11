@@ -10,6 +10,7 @@ cancellations, a Postgres deadlock) and a close racing task moves.
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 from boto3.dynamodb.conditions import Key
@@ -848,6 +849,15 @@ def test_non_boolean_confirmation_is_422(client, plan, bad):
     _untouched(client, plan)
 
 
+def test_null_confirmation_is_422(client, plan):
+    # Sent raw: ``_close(confirm=None)`` omits the field.
+    r = client.post(f"{API}/sprints/S1/close",
+                    json={"carry_over_to": "backlog", "confirm_cross_milestone": None})
+    assert r.status_code == 422, r.get_json()
+    assert "confirm_cross_milestone" in str(r.get_json())
+    _untouched(client, plan)
+
+
 def test_cancel_does_not_take_the_field(client, project):
     _milestone(client)
     _sprint(client, "S1")
@@ -873,7 +883,7 @@ def test_resume_into_a_retargeted_sprint_needs_confirmation_again(app, client, p
     _refused(_close(client, "S1"), "S2", "M2")
     got = _get(client, "/sprints/S1")
     assert (got["state"], got["carry_over_to"], got["version"]) == ("closing", "S2", v)
-    assert _titles(client, "sprint=S1") == ["blocked", "done", "gone", "open1", "open2"]
+    _untouched(client, plan, state="closing", version=v)
     r = _close(client, "S1", confirm=True)
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["carry_over_to"] == "S2" and r.get_json()["carried"] == 3
@@ -887,3 +897,58 @@ def test_resume_to_a_replacement_backlog_target_needs_confirmation(app, client, 
     _refused(_close(client, "S1", "backlog"), "backlog", None)
     got = _get(client, "/sprints/S1")
     assert (got["state"], got["carry_over_to"]) == ("closing", "S2")
+    _untouched(client, plan, state="closing")
+
+
+def test_close_in_progress_wins_over_the_cross_milestone_409(app, client, plan):
+    first = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=0)
+    assert first.sprint.state == "closing"
+    r = _close(client, "S1", "backlog")
+    assert r.status_code == 409, r.get_json()
+    assert r.get_json()["code"] == "close_in_progress"
+    assert r.get_json()["carry_over_to"] == "S2"
+    _untouched(client, plan, state="closing")
+
+
+def test_openapi_documents_the_confirmation_on_close_only(client):
+    spec = client.get("/openapi.json").get_json()
+
+    def body_schema(op):
+        content = spec["paths"][f"/api/v1/projects/{{slug}}/sprints/{{key}}/{op}"]["post"][
+            "requestBody"]["content"]["application/json"]["schema"]
+        if "$ref" in content:
+            content = spec["components"]["schemas"][content["$ref"].rsplit("/", 1)[1]]
+        return content
+
+    assert body_schema("close")["properties"]["confirm_cross_milestone"]["type"] == "boolean"
+    assert "confirm_cross_milestone" not in body_schema("cancel")["properties"]
+    close = spec["paths"]["/api/v1/projects/{slug}/sprints/{key}/close"]["post"]
+    assert "carry_over_cross_milestone" in close["responses"]["409"]["description"]
+
+
+def _s(kind="iteration", milestone_key="M1"):
+    return SimpleNamespace(kind=kind, milestone_key=milestone_key)
+
+
+@pytest.mark.parametrize("cur, target, expected", [
+    (_s(), _s(), False),
+    (_s(), _s(milestone_key="M2"), True),
+    (_s(milestone_key=None), _s(milestone_key=None), True),
+    (_s(), _s(milestone_key=None), True),
+    (_s(milestone_key=None), _s(), True),
+    (_s(), _s(kind="backlog"), True),
+])
+def test_cross_milestone_unit(cur, target, expected):
+    assert SC_.cross_milestone(cur, target) is expected
+
+
+def test_default_target_unit_gives_a_milestone_less_sprint_nothing():
+    def sp(pid, milestone_key):
+        return SimpleNamespace(public_id=pid, kind="iteration", state="planned",
+                               milestone_key=milestone_key)
+
+    cur = sp("a", None)
+    assert SC_.default_target(cur, [cur, sp("b", None)]) is None
+    cur = sp("a", "M1")
+    other = sp("b", "M1")
+    assert SC_.default_target(cur, [cur, other]) is other
