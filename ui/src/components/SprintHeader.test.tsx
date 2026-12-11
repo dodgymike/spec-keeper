@@ -142,3 +142,41 @@ describe("SprintHeader SPRINT-22", () => {
     expect(h).not.toContain("sprint-header__button--primary");
   });
 });
+
+// The SSR harness cannot click, so `initialPhase="close"` opens the close panel (a test seam). It reaches the
+// panel directly: the panel needs no effect-loaded state (`unfinished` is a prop, the list a prop).
+describe("SprintHeader close panel: the 'Leaves milestone' line precedes the confirming click", () => {
+  const closing = (target: string, targetMilestone: string | null) => [
+    sp("S1", "closing", { milestone: "M1", carry_over_to: target }),
+    sp("S2", "planned", { milestone: targetMilestone }),
+  ];
+  const open = (sprints: Sprint[], extra: Partial<SprintHeaderProps> = {}) =>
+    render({ sprints, selected: "S1", onClose: vi.fn(), initialPhase: "close", ...extra });
+
+  it("(a) a closing sprint whose recorded target left the milestone shows the line with Finish closing", () => {
+    const h = open(closing("S2", "M2"));
+    expect(h).toContain("Leaves milestone M1: S2 is in milestone M2.");
+    expect(h).toContain("Finish closing S1");
+  });
+  it("(a') a recorded Backlog target shows the Backlog line", () => {
+    expect(open([sp("S1", "closing", { milestone: "M1", carry_over_to: "backlog" })])).toContain("Leaves milestone M1: tasks go to Backlog.");
+  });
+  it("(c) a same-milestone recorded target shows no line", () => {
+    const h = open(closing("S2", "M1"));
+    expect(h).toContain("Finish closing S1");
+    expect(h).not.toContain("Leaves milestone");
+  });
+  it("(b) active sprint: the select is shown with no line and no aria-describedby before a target is chosen", () => {
+    // A cross-milestone target can only be chosen by a click (the server's preselect is always same-milestone),
+    // so the aria-describedby wiring to the line is unreachable in SSR; see the report.
+    const h = open([sp("S1", "active", { milestone: "M1" }), sp("S2", "planned", { milestone: "M2" })], { unfinished: 2 });
+    expect(h).toContain("Move unfinished tasks to");
+    expect(h).toContain("Close S1");
+    expect(h).not.toContain("Leaves milestone");
+    expect(h).not.toMatch(/<select[^>]*aria-describedby=[^>]*-cross/);
+  });
+  it("renders the line outside the recorded-target branch too (no select when a target is recorded)", () => {
+    const h = open(closing("S2", "M2"));
+    expect(h).not.toContain("Move unfinished tasks to");
+  });
+});

@@ -232,6 +232,28 @@ export function crossMilestoneNote(sprint: Pick<Sprint, "milestone">, target: st
   return `Leaves ${from}: ${t.key} is in ${t.milestone ? `milestone ${t.milestone}` : "no milestone"}.`;
 }
 
+/**
+ * THE decision to send `confirm_cross_milestone`, and the line that must be visible first: one object, so
+ * `confirm === (note !== null)` by construction. `chosen` is the target the click will send (undefined: none).
+ */
+export function closeConfirmation(
+  sprint: Pick<Sprint, "milestone">,
+  chosen: string | undefined,
+  sprints: ReadonlyArray<Sprint>,
+): { confirm: boolean; note: string | null } {
+  const note = chosen === undefined ? null : crossMilestoneNote(sprint, chosen, sprints);
+  return { confirm: note !== null, note };
+}
+
+/** The trailing arguments of the header's `onClose` after the sprint: target, then (via the caller) progress, then confirm. */
+export function closeCallArgs(
+  chosen: string | undefined,
+  confirmation: { confirm: boolean },
+  progress: (text: string) => void,
+): [string | undefined, (text: string) => void, boolean] {
+  return [chosen, progress, confirmation.confirm];
+}
+
 /** Plain-word count: "1 task", "7 tasks". */
 export function tasks(n: number): string {
   return `${n} ${n === 1 ? "task" : "tasks"}`;
@@ -291,7 +313,7 @@ export function closeFailure(err: unknown, key: string, target?: string): CloseO
       const named = target ?? (typeof body?.carry_over_to === "string" && KEY.test(body.carry_over_to) ? body.carry_over_to : undefined);
       return {
         kind: "need_target",
-        message: `${targetName(named)} is no longer in ${key}'s milestone. The sprint list has been reloaded: check the target, then close again.`,
+        message: `${targetName(named)} is no longer in ${key}'s milestone. Reloading the sprint list: check the target, then close again.`,
         recordedTarget: named,
         reread: false,
         reloadList: true,

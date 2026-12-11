@@ -10,7 +10,8 @@ import {
   closeTargets,
   pickerGroups,
   resumeTarget,
-  crossMilestoneNote,
+  closeCallArgs,
+  closeConfirmation,
   sprintDates,
   stateLabel,
   tasks,
@@ -35,9 +36,10 @@ export interface SprintHeaderProps {
    * A writer's Close (SPRINT-9): `target` is a sprint key, `backlog`, or
    * undefined when nothing has to move. The caller re-sends while the server
    * reports "out of time" and calls `progress` with a line to show meanwhile.
+   * `confirm` is `confirm_cross_milestone`: true exactly when the "Leaves milestone" line was shown for `target`.
    * Absent for a reader: no Close control.
    */
-  onClose?: (sprint: Sprint, target: string | undefined, progress: (text: string) => void) => Promise<CloseOutcome>;
+  onClose?: (sprint: Sprint, target: string | undefined, progress: (text: string) => void, confirm: boolean) => Promise<CloseOutcome>;
   /** Unfinished tasks of the chosen sprint on this board (they would move), or null when unknown. */
   unfinished?: number | null;
   /** SPRINT-19: where a milestone's progress lives; the header's "Milestone <key>" links there. */
@@ -46,6 +48,8 @@ export interface SprintHeaderProps {
   onEdit?: (sprint: Sprint) => void;
   /** SPRINT-22: the sprint this page just created. While it is chosen, the header says so and focuses Start. */
   justCreated?: string | null;
+  /** TEST SEAM (the SSR harness cannot click): render with the close panel already open. Never set in the app. */
+  initialPhase?: "close";
 }
 
 /**
@@ -66,9 +70,10 @@ export function SprintHeader({
   milestoneHref,
   onEdit,
   justCreated = null,
+  initialPhase,
 }: SprintHeaderProps) {
   const id = useId();
-  const [phase, setPhase] = useState<"idle" | "confirm" | "starting" | "close" | "closing">("idle");
+  const [phase, setPhase] = useState<"idle" | "confirm" | "starting" | "close" | "closing">(initialPhase ?? "idle");
   const [target, setTarget] = useState("");
   const [targetError, setTargetError] = useState("");
   const [overrideRecorded, setOverrideRecorded] = useState(false);
@@ -163,8 +168,10 @@ export function SprintHeader({
   const recordedClosed = recordedRaw !== null && recorded === null;
   const { targets, preselect } = sprint ? closeTargets(sprint, sprints ?? []) : { targets: [], preselect: "" };
   // The click that sends `confirm_cross_milestone` is always an informed one: say so first.
-  const leaving = sprint ? (recorded ?? (target === "" ? undefined : target)) : undefined;
-  const crossNote = sprint && leaving !== undefined ? crossMilestoneNote(sprint, leaving, sprints ?? []) : null;
+  // The line and the flag come from ONE object, computed once per render: what is shown is what is confirmed.
+  const chosen = sprint ? (recorded ?? (target === "" ? undefined : target)) : undefined;
+  const confirmation = sprint ? closeConfirmation(sprint, chosen, sprints ?? []) : { confirm: false, note: null };
+  const crossNote = confirmation.note;
   const openClose = () => {
     if (!sprint) return;
     setNote({ text: "", error: false });
@@ -179,7 +186,6 @@ export function SprintHeader({
   };
   const confirmClose = async () => {
     if (!sprint || !onClose || phase === "closing") return;
-    const chosen = recorded ?? (target === "" ? undefined : target);
     if (chosen === undefined && unfinished !== 0) {
       setTargetError("Choose where the unfinished tasks go.");
       targetRef.current?.focus();
@@ -189,9 +195,12 @@ export function SprintHeader({
     setPhase("closing");
     startingFor.current = sprint.key;
     setNote({ text: `Closing ${sprint.key}…`, error: false });
-    const outcome = await onClose(sprint, chosen, (text) => {
-      if (mounted.current && startingFor.current === sprint.key) setNote({ text, error: false });
-    });
+    const outcome = await onClose(
+      sprint,
+      ...closeCallArgs(chosen, confirmation, (text) => {
+        if (mounted.current && startingFor.current === sprint.key) setNote({ text, error: false });
+      }),
+    );
     if (!mounted.current || startingFor.current !== sprint.key || selectedRef.current !== sprint.key) return;
     if (outcome.kind === "closed") {
       setPhase("idle");
@@ -200,13 +209,13 @@ export function SprintHeader({
       return;
     }
     if (outcome.kind === "need_target" || outcome.recordedTarget) {
-      if (outcome.recordedTarget) setTarget(outcome.recordedTarget);
       setNote({ text: outcome.message, error: true });
       if (outcome.kind === "need_target") {
         // The recorded target (if any) was refused: let the user choose another.
         setOverrideRecorded(true);
         // A cross-milestone refusal keeps its target selected: the reloaded list shows the "Leaves milestone" line.
-        setTarget(outcome.recordedTarget ?? "");
+        // Keep it only if the select still offers it, else the select would show a value it cannot display.
+        setTarget(outcome.recordedTarget && targets.some((t) => t.value === outcome.recordedTarget) ? outcome.recordedTarget : "");
         setTargetError(outcome.recordedTarget ? "" : "Choose where the unfinished tasks go.");
         focusNext.current = "target";
       }
